@@ -5,6 +5,70 @@ create a network interface.
 
 Tested on Linux x86-64. The macOS interface setup compiles but has not been run.
 
+## The quick way: the setup wizards
+
+The wizards ask a few questions and write everything described in the rest of
+this page.
+
+```
+ server                                  device
+ ──────                                  ──────
+ snakey setup server
+   → server.json, server key
+   → prints an invite ───────────────▶  snakey setup client
+                                           (name, paste the invite)
+                                           → device key, client.json
+ snakey device add -name phone  ◀──────── prints the device's pin
+   (paste the pin)
+ snakey server -config …                 snakey client -config …
+```
+
+On the server:
+
+```
+snakey setup server
+```
+
+It asks which transports to offer (fast UDP, WebSocket behind Cloudflare or a
+CDN, WebSocket straight to the server), the name devices dial, the tunnel's
+network, and what devices may reach. It writes a `snakey-server` folder, lists
+what is left to do by hand (firewall, forwarding, pointing the tunnel at the
+local port), and prints an **invite**: one line that tells a device where the
+server is. The invite is the same for every device. Keep it private; it does
+not let anyone in by itself.
+
+On each device:
+
+```
+snakey setup client
+```
+
+It asks for a name and the invite, makes the device's key on the device, writes
+a `snakey-client` folder and prints the device's **pin**. Without an invite it
+asks for the server's details one by one.
+
+Back on the server, allow the device and restart the server:
+
+```
+snakey device add -name phone      # paste the pin when asked
+```
+
+Other device commands (all take `-dir`, default `snakey-server`):
+
+```
+snakey device list
+snakey device remove -name phone
+snakey device invite               # print the invite again
+snakey device add -name tv         # press Enter at the pin question to make
+                                   # the key on the server instead: it writes
+                                   # devices/tv/ to copy to the device
+```
+
+The server reads its config when it starts, so restart it after adding or
+removing a device.
+
+The rest of this page is the same setup by hand.
+
 ## 1. Make the keys
 
 On the server:

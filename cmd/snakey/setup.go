@@ -1,0 +1,875 @@
+package main
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/irisariuan/snakey-protocol/snakey/auth"
+)
+
+// wizard asks questions on out and reads answers from in.
+type wizard struct {
+	in  *bufio.Reader
+	out io.Writer
+}
+
+// newWizard reuses a buffered reader, so that input already read ahead by
+// an earlier question is not lost.
+func newWizard(in io.Reader, out io.Writer) *wizard {
+	br, ok := in.(*bufio.Reader)
+	if !ok {
+		br = bufio.NewReader(in)
+	}
+	return &wizard{in: br, out: out}
+}
+
+func (w *wizard) say(format string, args ...any) { fmt.Fprintf(w.out, format+"\n", args...) }
+
+// ask prints a question with its default and returns the answer, or the
+// default when the answer is empty.
+func (w *wizard) ask(question, def string) (string, error) {
+	if def != "" {
+		fmt.Fprintf(w.out, "%s [%s]: ", question, def)
+	} else {
+		fmt.Fprintf(w.out, "%s: ", question)
+	}
+	line, err := w.in.ReadString('\n')
+	if err != nil && (err != io.EOF || line == "") {
+		return "", errors.New("setup stopped: no more input")
+	}
+	if line = strings.TrimSpace(line); line == "" {
+		return def, nil
+	}
+	return line, nil
+}
+
+// askValid repeats a question until check accepts the answer.
+func (w *wizard) askValid(question, def string, check func(string) error) (string, error) {
+	for {
+		a, err := w.ask(question, def)
+		if err != nil {
+			return "", err
+		}
+		if err := check(a); err != nil {
+			w.say("  %v", err)
+			continue
+		}
+		return a, nil
+	}
+}
+
+func (w *wizard) yesNo(question string, def bool) (bool, error) {
+	d := "y"
+	if !def {
+		d = "n"
+	}
+	a, err := w.askValid(question+" (y/n)", d, func(s string) error {
+		switch strings.ToLower(s) {
+		case "y", "yes", "n", "no":
+			return nil
+		}
+		return errors.New("answer y or n")
+	})
+	return strings.HasPrefix(strings.ToLower(a), "y"), err
+}
+
+// choose shows numbered options and returns the index of the chosen one.
+func (w *wizard) choose(question string, options []string, def int) (int, error) {
+	w.say("%s", question)
+	for i, o := range options {
+		w.say("  %d) %s", i+1, o)
+	}
+	a, err := w.askValid("Choose", strconv.Itoa(def+1), func(s string) error {
+		if n, err := strconv.Atoi(s); err != nil || n < 1 || n > len(options) {
+			return fmt.Errorf("type a number from 1 to %d", len(options))
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	n, _ := strconv.Atoi(a)
+	return n - 1, nil
+}
+
+func checkPort(s string) error {
+	if n, err := strconv.Atoi(s); err != nil || n < 1 || n > 65535 {
+		return errors.New("type a port number from 1 to 65535")
+	}
+	return nil
+}
+
+func checkHost(s string) error {
+	if s == "" || strings.ContainsAny(s, " /:") && net.ParseIP(s) == nil {
+		return errors.New("type a host name or an IP address, without a port or a path")
+	}
+	return nil
+}
+
+func checkName(s string) error {
+	if s == "" || len(s) > 40 {
+		return errors.New("type a short name")
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+			return errors.New("use only letters, digits, - and _")
+		}
+	}
+	if s == "server" {
+		return errors.New(`"server" is taken by the server's own key`)
+	}
+	return nil
+}
+
+func randomPath() (string, error) {
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return "/" + base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// endpoints is what a device needs to know to reach the server. It is
+// stored beside the server config so that devices can be added later.
+type endpoints struct {
+	// QUICAddr is the host:port devices dial for the fast path.
+	QUICAddr string `json:"quic_addr,omitempty"`
+	// WSURL is the WebSocket URL devices dial.
+	WSURL string `json:"ws_url,omitempty"`
+	// PinOuter is set when the WebSocket's outer TLS uses the server's
+	// own key (no CDN).
+	PinOuter bool `json:"pin_outer,omitempty"`
+	// Order is the transport order written into device configs.
+	Order []string `json:"order"`
+}
+
+const (
+	serverFile    = "server.json"
+	endpointsFile = "endpoints.json"
+)
+
+func writeJSON(path string, v any, mode os.FileMode) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(b, '\n'), mode)
+}
+
+func setup(args []string) error {
+	role := ""
+	if len(args) > 0 && (args[0] == "server" || args[0] == "client") {
+		role, args = args[0], args[1:]
+	}
+	fs := flag.NewFlagSet("setup", flag.ExitOnError)
+	dir := fs.String("dir", "", "directory to write the files into (default snakey-server or snakey-client)")
+	fs.Parse(args)
+	in := bufio.NewReader(os.Stdin)
+	if role == "" {
+		w := &wizard{in: in, out: os.Stdout}
+		i, err := w.choose("What is this machine?", []string{
+			"The server: the machine devices connect to",
+			"A device: it connects to a server that is already set up",
+		}, 0)
+		if err != nil {
+			return err
+		}
+		role = []string{"server", "client"}[i]
+		w.say("")
+	}
+	if *dir == "" {
+		*dir = "snakey-" + role
+	}
+	if role == "client" {
+		return runClientSetup(in, os.Stdout, *dir)
+	}
+	return runSetup(in, os.Stdout, *dir)
+}
+
+// invitePrefix starts an invite: everything a device needs to know about a
+// server, as one line to copy. It holds the knock key and the WebSocket
+// path, so it is a secret, but it holds no private key and is the same for
+// every device.
+const invitePrefix = "snakey-invite:"
+
+type invite struct {
+	Version   int       `json:"v"`
+	ServerPin string    `json:"server_pin"`
+	KnockKey  string    `json:"knock_key,omitempty"`
+	Endpoints endpoints `json:"endpoints"`
+}
+
+func (i invite) String() string {
+	b, _ := json.Marshal(i)
+	return invitePrefix + base64.RawURLEncoding.EncodeToString(b)
+}
+
+func parseInvite(s string) (invite, error) {
+	var i invite
+	rest, ok := strings.CutPrefix(strings.TrimSpace(s), invitePrefix)
+	if !ok {
+		return i, errors.New("an invite starts with " + invitePrefix)
+	}
+	b, err := base64.RawURLEncoding.DecodeString(rest)
+	if err != nil || json.Unmarshal(b, &i) != nil {
+		return i, errors.New("the invite is damaged; copy the whole line")
+	}
+	if i.Version != 1 {
+		return i, fmt.Errorf("this invite is version %d; this program understands version 1", i.Version)
+	}
+	if !auth.ValidPin(i.ServerPin) {
+		return i, errors.New("the invite has no valid server pin")
+	}
+	if i.Endpoints.QUICAddr == "" && i.Endpoints.WSURL == "" {
+		return i, errors.New("the invite names no way to reach the server")
+	}
+	if i.Endpoints.QUICAddr != "" {
+		if _, err := auth.ParseKnockKey(i.KnockKey); err != nil {
+			return i, errors.New("the invite has no valid knock key")
+		}
+	}
+	return i, nil
+}
+
+// runClientSetup is the device's wizard.
+func runClientSetup(in io.Reader, out io.Writer, dir string) error {
+	w := newWizard(in, out)
+	if _, err := os.Stat(filepath.Join(dir, "client.json")); err == nil {
+		return fmt.Errorf("%s already holds a device setup; pick another -dir or remove it first", dir)
+	}
+	w.say("snakey device setup")
+	w.say("This makes this device's key and writes its config.")
+	w.say("Press Enter to take the answer in [brackets].")
+	w.say("")
+
+	name, err := w.askValid("Name for this device (the server will list it under this name)", "", checkName)
+	if err != nil {
+		return err
+	}
+
+	var inv invite
+	w.say("")
+	w.say("The server prints an invite at the end of its setup, and again with:")
+	w.say("  snakey device invite")
+	raw, err := w.askValid("Paste the invite (Enter to type the server's details by hand)", "", func(s string) error {
+		if s == "" {
+			return nil
+		}
+		var err error
+		inv, err = parseInvite(s)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if raw == "" {
+		if inv, err = askServerDetails(w); err != nil {
+			return err
+		}
+	}
+	ep := inv.Endpoints
+
+	cc := clientConfig{
+		Identity:  identityConfig{Cert: name + ".crt", Key: name + ".key"},
+		ServerPin: inv.ServerPin,
+	}
+	if ep.QUICAddr != "" {
+		cc.QUIC = &quicClientConfig{Addr: ep.QUICAddr, KnockKey: inv.KnockKey}
+	}
+	if ep.WSURL != "" {
+		cc.WS = &wsClientConfig{URL: ep.WSURL, PinOuter: ep.PinOuter}
+	}
+	switch {
+	case cc.QUIC != nil && cc.WS != nil:
+		def := 0
+		if len(ep.Order) == 1 && ep.Order[0] == "ws" {
+			def = 1
+		}
+		w.say("")
+		i, err := w.choose("This server offers two ways in. Which should this device use?", []string{
+			"Fast UDP first, WebSocket if UDP does not work",
+			"WebSocket only (slower; this device never contacts the server's own address)",
+			"Fast UDP only",
+		}, def)
+		if err != nil {
+			return err
+		}
+		cc.Transports = [][]string{{"quic", "ws"}, {"ws"}, {"quic"}}[i]
+	case cc.QUIC != nil:
+		cc.Transports = []string{"quic"}
+	default:
+		cc.Transports = []string{"ws"}
+	}
+	w.say("")
+	routes, err := w.yesNo("Let the server decide which traffic goes through the tunnel?", true)
+	if err != nil {
+		return err
+	}
+	cc.NoRoutes = !routes
+
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	certPEM, keyPEM, pin, err := auth.GenerateIdentity(name)
+	if err != nil {
+		return err
+	}
+	if err := writeNew(filepath.Join(dir, name+".key"), keyPEM, 0o600); err != nil {
+		return err
+	}
+	if err := writeNew(filepath.Join(dir, name+".crt"), certPEM, 0o644); err != nil {
+		return err
+	}
+	if err := writeJSON(filepath.Join(dir, "client.json"), cc, 0o600); err != nil {
+		return err
+	}
+	var check clientConfig
+	if _, err := loadConfig(filepath.Join(dir, "client.json"), &check); err != nil {
+		return err
+	}
+
+	w.say("")
+	w.say("Done. Files are in %s. The private key stays on this device.", dir)
+	w.say("")
+	w.say("1. On the server, allow this device:")
+	w.say("     snakey device add -name %s", name)
+	w.say("   and when it asks for the pin, paste:")
+	w.say("     %s", pin)
+	w.say("   then restart the server.")
+	w.say("2. Here, connect (as root, it creates a network interface):")
+	w.say("     snakey client -config %s", filepath.Join(dir, "client.json"))
+	w.say("")
+	w.say("Until step 1 is done the server refuses this device.")
+	return nil
+}
+
+// askServerDetails is the long way round for a device without an invite.
+func askServerDetails(w *wizard) (invite, error) {
+	inv := invite{Version: 1}
+	var err error
+	if inv.ServerPin, err = w.askValid("Server's pin (sha256:…, shown when the server starts)", "", func(s string) error {
+		if !auth.ValidPin(s) {
+			return errors.New("a pin looks like sha256:… followed by 43 characters")
+		}
+		return nil
+	}); err != nil {
+		return inv, err
+	}
+	for inv.Endpoints.QUICAddr == "" && inv.Endpoints.WSURL == "" {
+		fast, err := w.yesNo("Does the server offer the fast UDP path?", true)
+		if err != nil {
+			return inv, err
+		}
+		if fast {
+			if inv.Endpoints.QUICAddr, err = w.askValid("Server's address and UDP port (for example home.example.com:443)", "", func(s string) error {
+				if _, _, err := net.SplitHostPort(s); err != nil {
+					return errors.New("type host:port")
+				}
+				return nil
+			}); err != nil {
+				return inv, err
+			}
+			if inv.KnockKey, err = w.askValid("Knock key (knock_key in the server's config)", "", func(s string) error {
+				_, err := auth.ParseKnockKey(s)
+				return err
+			}); err != nil {
+				return inv, err
+			}
+		}
+		ws, err := w.yesNo("Does the server offer the WebSocket path?", !fast)
+		if err != nil {
+			return inv, err
+		}
+		if ws {
+			if inv.Endpoints.WSURL, err = w.askValid("WebSocket URL (wss://host/path)", "", func(s string) error {
+				if !strings.HasPrefix(s, "wss://") || len(s) < len("wss://a/b") {
+					return errors.New("type a URL that starts with wss://")
+				}
+				return nil
+			}); err != nil {
+				return inv, err
+			}
+			direct, err := w.yesNo("Does that URL go straight to the server, with no Cloudflare or other CDN in front?", false)
+			if err != nil {
+				return inv, err
+			}
+			inv.Endpoints.PinOuter = direct
+		}
+		if !fast && !ws {
+			w.say("  The server must offer at least one of the two.")
+		}
+	}
+	return inv, nil
+}
+
+func runSetup(in io.Reader, out io.Writer, dir string) error {
+	w := newWizard(in, out)
+	if _, err := os.Stat(filepath.Join(dir, serverFile)); err == nil {
+		return fmt.Errorf("%s already holds a server; add devices with: snakey device add -dir %s", dir, dir)
+	}
+
+	w.say("snakey server setup")
+	w.say("This writes a server config, the server's key, and one folder per device.")
+	w.say("Press Enter to take the answer in [brackets].")
+	w.say("")
+
+	var (
+		c  serverConfig
+		ep endpoints
+	)
+
+	// 1. Transports.
+	w.say("1. How devices connect")
+	mode, err := w.choose("Which transports should the server offer?", []string{
+		"Both: fast UDP, and WebSocket as the hidden or fallback way",
+		"Fast UDP only (fastest; devices dial this server's address)",
+		"WebSocket only (slower; can sit behind Cloudflare so the address stays hidden)",
+	}, 0)
+	if err != nil {
+		return err
+	}
+	useQUIC, useWS := mode != 2, mode != 1
+
+	if useQUIC {
+		port, err := w.askValid("UDP port for the fast path", "443", checkPort)
+		if err != nil {
+			return err
+		}
+		host, err := w.askValid("Name or IP address devices use to reach this server", "", checkHost)
+		if err != nil {
+			return err
+		}
+		c.QUICListen = ":" + port
+		ep.QUICAddr = net.JoinHostPort(host, port)
+		knock, err := auth.NewKnockKey()
+		if err != nil {
+			return err
+		}
+		c.KnockKey = knock.String()
+	}
+	if useWS {
+		front, err := w.choose("What is in front of the WebSocket?", []string{
+			"A Cloudflare Tunnel or another CDN (hides this server's address)",
+			"Nothing: devices connect straight to this server over TLS",
+		}, 0)
+		if err != nil {
+			return err
+		}
+		if c.WSPath, err = randomPath(); err != nil {
+			return err
+		}
+		if front == 0 {
+			port, err := w.askValid("Local TCP port the tunnel or CDN forwards to", "8443", checkPort)
+			if err != nil {
+				return err
+			}
+			host, err := w.askValid("Public host name of the tunnel or CDN (for example tunnel.example.com)", "", checkHost)
+			if err != nil {
+				return err
+			}
+			c.WSListen = "127.0.0.1:" + port
+			ep.WSURL = "wss://" + host + c.WSPath
+		} else {
+			port, err := w.askValid("TCP port for the WebSocket", "443", checkPort)
+			if err != nil {
+				return err
+			}
+			def := ""
+			if h, _, err := net.SplitHostPort(ep.QUICAddr); err == nil {
+				def = h
+			}
+			host, err := w.askValid("Name or IP address devices use to reach this server", def, checkHost)
+			if err != nil {
+				return err
+			}
+			c.WSListen = ":" + port
+			c.WSTLS = true
+			ep.PinOuter = true
+			ep.WSURL = "wss://" + net.JoinHostPort(host, port) + c.WSPath
+		}
+	}
+	switch {
+	case useQUIC && useWS:
+		pref, err := w.choose("Which should devices try first?", []string{
+			"Fast UDP, then WebSocket if UDP does not work",
+			"WebSocket only by default (the fast path stays available, devices opt in)",
+		}, 0)
+		if err != nil {
+			return err
+		}
+		ep.Order = []string{"quic", "ws"}
+		if pref == 1 {
+			ep.Order = []string{"ws"}
+		}
+	case useQUIC:
+		ep.Order = []string{"quic"}
+	default:
+		ep.Order = []string{"ws"}
+	}
+
+	// 2. Addresses.
+	w.say("")
+	w.say("2. The tunnel's own network")
+	w.say("Pick a private range that is not used at home or where the devices roam.")
+	var gw netip.Prefix
+	if _, err := w.askValid("Server's address in the tunnel, with prefix length", "10.99.0.1/24", func(s string) error {
+		p, err := netip.ParsePrefix(s)
+		if err != nil || !p.Addr().Is4() || p.Bits() > 30 || p.Bits() < 8 {
+			return errors.New("type an IPv4 address with a prefix length from 8 to 30, like 10.99.0.1/24")
+		}
+		if p.Addr() == p.Masked().Addr() {
+			return errors.New("that is the network's own address; use a host address such as .1")
+		}
+		gw = p
+		return nil
+	}); err != nil {
+		return err
+	}
+	c.Addresses = []netip.Prefix{gw}
+
+	reach, err := w.choose("What should devices reach through the tunnel?", []string{
+		"The server's local network (for example the home LAN)",
+		"Everything: all of a device's IPv4 traffic goes through the server",
+		"Only the server itself",
+	}, 0)
+	if err != nil {
+		return err
+	}
+	switch reach {
+	case 0:
+		var lan netip.Prefix
+		if _, err := w.askValid("Local network to reach (for example 192.168.1.0/24)", "", func(s string) error {
+			p, err := netip.ParsePrefix(s)
+			if err != nil || !p.Addr().Is4() {
+				return errors.New("type an IPv4 network like 192.168.1.0/24")
+			}
+			if p.Masked().Overlaps(gw.Masked()) {
+				return errors.New("that overlaps the tunnel's own network; pick another range for the tunnel or for this")
+			}
+			lan = p.Masked()
+			return nil
+		}); err != nil {
+			return err
+		}
+		c.Routes = []netip.Prefix{gw.Masked(), lan}
+	case 1:
+		c.Routes = []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}
+	}
+	if _, err := w.askValid("DNS server for devices inside the tunnel (Enter for none)", "", func(s string) error {
+		if s == "" {
+			return nil
+		}
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			return errors.New("type an IP address, or press Enter")
+		}
+		c.DNS = []netip.Addr{a}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	// 3. Keys and files.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	certPEM, keyPEM, serverPin, err := auth.GenerateIdentity("server")
+	if err != nil {
+		return err
+	}
+	if err := writeNew(filepath.Join(dir, "server.key"), keyPEM, 0o600); err != nil {
+		return err
+	}
+	if err := writeNew(filepath.Join(dir, "server.crt"), certPEM, 0o644); err != nil {
+		return err
+	}
+	c.Identity = identityConfig{Cert: "server.crt", Key: "server.key"}
+
+	// 4. Devices.
+	w.say("")
+	w.say("3. Devices")
+	w.say("Each device gets its own key. Add more later with: snakey device add -dir %s", dir)
+	w.say("A device can also set itself up with: snakey setup client")
+	var made []string
+	for {
+		name, err := w.askValid("Name of a device to add now (Enter to finish)", "", func(s string) error {
+			if s == "" {
+				return nil
+			}
+			return checkDeviceName(&c, s)
+		})
+		if err != nil {
+			return err
+		}
+		if name == "" {
+			break
+		}
+		if err := enroll(w, dir, &c, ep, serverPin, name); err != nil {
+			return err
+		}
+		made = append(made, name)
+	}
+
+	if err := writeJSON(filepath.Join(dir, endpointsFile), ep, 0o600); err != nil {
+		return err
+	}
+	if err := writeJSON(filepath.Join(dir, serverFile), c, 0o600); err != nil {
+		return err
+	}
+	// Read it back the way the server will, so a config the server would
+	// refuse is caught here.
+	var check serverConfig
+	if _, err := loadConfig(filepath.Join(dir, serverFile), &check); err != nil {
+		return err
+	}
+	if _, _, _, _, err := check.build(); err != nil {
+		return err
+	}
+
+	w.say("")
+	w.say("Done. Files are in %s", dir)
+	w.say("")
+	w.say("Start the server (as root, it creates a network interface):")
+	w.say("  snakey server -config %s", filepath.Join(dir, serverFile))
+	w.say("")
+	w.say("Still to do by hand:")
+	n := 1
+	if useQUIC {
+		w.say("  %d. Let UDP port %s in through the firewall, and forward it if the server is behind a router.", n, c.QUICListen[1:])
+		n++
+	}
+	if useWS && !c.WSTLS {
+		w.say("  %d. Point the tunnel or CDN host name at http://%s", n, c.WSListen)
+		w.say("     (WebSockets must be allowed; nothing has to be opened on the firewall for a Cloudflare Tunnel).")
+		n++
+	}
+	if useWS && c.WSTLS {
+		w.say("  %d. Let TCP port %s in through the firewall, and forward it if the server is behind a router.", n, c.WSListen[1:])
+		n++
+	}
+	if reach != 2 {
+		w.say("  %d. Let the server pass traffic on. On Linux:", n)
+		w.say("       sysctl -w net.ipv4.ip_forward=1")
+		w.say("       iptables -t nat -A POSTROUTING -s %s -j MASQUERADE", gw.Masked())
+		n++
+	}
+	if len(made) > 0 {
+		w.say("  %d. Copy each device's folder to that device, then run there:", n)
+		for _, name := range made {
+			w.say("       snakey client -config %s", filepath.Join(name, "client.json"))
+		}
+		w.say("     The folders under %s hold private keys: move them, do not leave copies.", filepath.Join(dir, "devices"))
+		n++
+	}
+	w.say("  %d. For any other device, run this on the device and paste the invite below:", n)
+	w.say("       snakey setup client")
+	w.say("")
+	w.say("Invite (keep it private: it lets a device find and knock on this server,")
+	w.say("but a device still needs its key allowed with snakey device add):")
+	w.say("%s", invite{Version: 1, ServerPin: serverPin, KnockKey: c.KnockKey, Endpoints: ep})
+	return nil
+}
+
+func checkDeviceName(c *serverConfig, s string) error {
+	if err := checkName(s); err != nil {
+		return err
+	}
+	for _, d := range c.Devices {
+		if d.Name == s {
+			return errors.New("that name is already used")
+		}
+	}
+	return nil
+}
+
+// nextAddress returns the lowest free host address in the tunnel network.
+func nextAddress(c *serverConfig) (netip.Addr, error) {
+	if len(c.Addresses) == 0 {
+		return netip.Addr{}, errors.New("the server config has no tunnel address")
+	}
+	network := c.Addresses[0].Masked()
+	used := map[netip.Addr]bool{c.Addresses[0].Addr(): true}
+	for _, d := range c.Devices {
+		for _, a := range d.Addresses {
+			used[a] = true
+		}
+	}
+	a := network.Addr().Next()
+	for ; network.Contains(a); a = a.Next() {
+		// Skip the broadcast address: the last one of the network.
+		if !network.Contains(a.Next()) {
+			break
+		}
+		if !used[a] {
+			return a, nil
+		}
+	}
+	return netip.Addr{}, errors.New("the tunnel network has no free address left")
+}
+
+// enroll adds one device to the server config and writes its folder. The
+// device's key is either made here, or made on the device, in which case
+// only its pin comes in.
+func enroll(w *wizard, dir string, c *serverConfig, ep endpoints, serverPin, name string) error {
+	addr, err := nextAddress(c)
+	if err != nil {
+		return err
+	}
+	pin, err := w.askValid(
+		fmt.Sprintf("  Pin of %s, if the device ran snakey setup client (Enter to make its key here instead)", name),
+		"", func(s string) error {
+			if s != "" && !auth.ValidPin(s) {
+				return errors.New("a pin looks like sha256:… and is printed by snakey setup client")
+			}
+			for _, d := range c.Devices {
+				if s != "" && d.Pin == s {
+					return fmt.Errorf("device %q already has that pin", d.Name)
+				}
+			}
+			return nil
+		})
+	if err != nil {
+		return err
+	}
+	if pin != "" {
+		// The device made its own key and config with snakey setup
+		// client; the server only needs to list it.
+		c.Devices = append(c.Devices, deviceConfig{Name: name, Pin: pin, Addresses: []netip.Addr{addr}})
+		w.say("  %s: allowed, address %s", name, addr)
+		return nil
+	}
+	devDir := filepath.Join(dir, "devices", name)
+	if err := os.MkdirAll(devDir, 0o700); err != nil {
+		return err
+	}
+	certPEM, keyPEM, pin, err := auth.GenerateIdentity(name)
+	if err != nil {
+		return err
+	}
+	if err := writeNew(filepath.Join(devDir, name+".key"), keyPEM, 0o600); err != nil {
+		return err
+	}
+	if err := writeNew(filepath.Join(devDir, name+".crt"), certPEM, 0o644); err != nil {
+		return err
+	}
+	cc := clientConfig{
+		Identity:   identityConfig{Cert: name + ".crt", Key: name + ".key"},
+		ServerPin:  serverPin,
+		Transports: ep.Order,
+	}
+	if ep.QUICAddr != "" {
+		cc.QUIC = &quicClientConfig{Addr: ep.QUICAddr, KnockKey: c.KnockKey}
+	}
+	if ep.WSURL != "" {
+		cc.WS = &wsClientConfig{URL: ep.WSURL, PinOuter: ep.PinOuter}
+	}
+	if err := writeJSON(filepath.Join(devDir, "client.json"), cc, 0o600); err != nil {
+		return err
+	}
+	c.Devices = append(c.Devices, deviceConfig{Name: name, Pin: pin, Addresses: []netip.Addr{addr}})
+	w.say("  %s: address %s, key and config written to %s", name, addr, devDir)
+	return nil
+}
+
+// device handles "snakey device add|remove|list".
+func device(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: snakey device add|remove|list|invite [-dir DIR] [-name NAME]")
+	}
+	fs := flag.NewFlagSet("device "+args[0], flag.ExitOnError)
+	dir := fs.String("dir", "snakey-server", "the server's directory, as given to snakey setup")
+	name := fs.String("name", "", "device name")
+	fs.Parse(args[1:])
+	return runDevice(os.Stdin, os.Stdout, args[0], *dir, *name)
+}
+
+func runDevice(in io.Reader, out io.Writer, verb, dir, name string) error {
+	w := newWizard(in, out)
+	path := filepath.Join(dir, serverFile)
+	var c serverConfig
+	if _, err := loadConfig(path, &c); err != nil {
+		return err
+	}
+	switch verb {
+	case "list":
+		if len(c.Devices) == 0 {
+			w.say("No devices yet.")
+		}
+		for _, d := range c.Devices {
+			w.say("%-20s %-16s %s", d.Name, d.Addresses[0], d.Pin)
+		}
+		return nil
+	case "invite":
+		var ep endpoints
+		if _, err := loadConfig(filepath.Join(dir, endpointsFile), &ep); err != nil {
+			return fmt.Errorf("%w (it is written by snakey setup server)", err)
+		}
+		id, err := c.Identity.load(dir)
+		if err != nil {
+			return err
+		}
+		serverPin, err := auth.IdentityPin(id)
+		if err != nil {
+			return err
+		}
+		w.say("%s", invite{Version: 1, ServerPin: serverPin, KnockKey: c.KnockKey, Endpoints: ep})
+		return nil
+	case "add":
+		var ep endpoints
+		if _, err := loadConfig(filepath.Join(dir, endpointsFile), &ep); err != nil {
+			return fmt.Errorf("%w (it is written by snakey setup)", err)
+		}
+		id, err := c.Identity.load(dir)
+		if err != nil {
+			return err
+		}
+		serverPin, err := auth.IdentityPin(id)
+		if err != nil {
+			return err
+		}
+		if name == "" {
+			if name, err = w.askValid("Name of the device", "", func(s string) error { return checkDeviceName(&c, s) }); err != nil {
+				return err
+			}
+		} else if err := checkDeviceName(&c, name); err != nil {
+			return err
+		}
+		if err := enroll(w, dir, &c, ep, serverPin, name); err != nil {
+			return err
+		}
+	case "remove":
+		kept := c.Devices[:0]
+		for _, d := range c.Devices {
+			if d.Name != name {
+				kept = append(kept, d)
+			}
+		}
+		if name == "" || len(kept) == len(c.Devices) {
+			return fmt.Errorf("no device named %q", name)
+		}
+		c.Devices = kept
+		w.say("Removed %s. Its key is refused from the next start on.", name)
+	default:
+		return fmt.Errorf("unknown device command %q", verb)
+	}
+	if _, _, _, _, err := c.build(); err != nil {
+		return err
+	}
+	if err := writeJSON(path, c, 0o600); err != nil {
+		return err
+	}
+	w.say("Restart the server for this to take effect.")
+	return nil
+}

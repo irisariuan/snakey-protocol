@@ -127,7 +127,8 @@ kill $SPID
 wait $SPID 2>/dev/null || true
 sed -i 's|"routes": .*|"routes": ["0.0.0.0/0"],|' server.json
 ip netns exec $S "$BIN" server -config server.json 2> server.log &
-PIDS="$PIDS $!"
+SPID=$!
+PIDS="$PIDS $SPID"
 sleep 1
 client_config quic
 ip netns exec $C "$BIN" client -config client.json 2> client.log &
@@ -149,6 +150,47 @@ kill $CPID
 wait $CPID 2>/dev/null || true
 if ip -n $C route | grep -q "172.31.0.1 "; then fail "default route: the host route was left behind"; fi
 echo "   ok"
+
+# The setup wizards: everything below uses only files they wrote.
+echo "== setup wizards"
+kill $SPID
+wait $SPID 2>/dev/null || true
+# Server: both transports, UDP 443, WebSocket straight to the server on TCP
+# 8443, fast path first, default tunnel network, reach 192.168.77.0/24, no
+# DNS, no devices made on the server.
+printf '%s\n' 1 443 172.31.0.1 2 8443 "" 1 "" 1 192.168.77.0/24 "" "" |
+	"$BIN" setup server -dir wiz-server > wiz-server.out || fail "server wizard"
+INVITE=$(grep '^snakey-invite:' wiz-server.out)
+[ -n "$INVITE" ] || fail "the server wizard printed no invite"
+# Two devices set themselves up from the invite: one per transport.
+printf '%s\n' phone "$INVITE" 3 y | "$BIN" setup client -dir wiz-phone > wiz-phone.out || fail "client wizard (phone)"
+printf '%s\n' pad "$INVITE" 2 y | "$BIN" setup client -dir wiz-pad > wiz-pad.out || fail "client wizard (pad)"
+for D in phone pad; do
+	PIN=$(grep -o 'sha256:[A-Za-z0-9+/]*' wiz-$D.out | head -1)
+	printf '%s\n' "$PIN" | "$BIN" device add -dir wiz-server -name $D >/dev/null || fail "device add $D"
+done
+"$BIN" device list -dir wiz-server | grep -q pad || fail "device list"
+ip netns exec $S "$BIN" server -config wiz-server/server.json 2> server.log &
+PIDS="$PIDS $!"
+sleep 1
+for D in phone:quic pad:ws; do
+	T=${D#*:}
+	D=${D%:*}
+	ip netns exec $C "$BIN" client -config wiz-$D/client.json 2> client.log &
+	CPID=$!
+	PIDS="$PIDS $CPID"
+	i=0
+	until grep -q "tunnel up" client.log 2>/dev/null; do
+		i=$((i + 1))
+		[ $i -lt 100 ] || fail "wizard files ($D): the tunnel did not come up"
+		sleep 0.1
+	done
+	grep -q "transport=$T" client.log || fail "wizard files ($D): wrong transport"
+	ip netns exec $C ping -c 3 -W 2 -q 192.168.77.1 >/dev/null || fail "wizard files ($D): ping"
+	kill $CPID
+	wait $CPID 2>/dev/null || true
+	echo "   $D over $T: ok"
+done
 
 # The fast path must be silent to a stranger: a plain UDP probe gets no reply.
 if command -v python3 >/dev/null; then

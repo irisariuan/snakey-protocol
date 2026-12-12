@@ -93,9 +93,23 @@ type serverConfig struct {
 	Routes []netip.Prefix `json:"routes,omitempty"`
 	DNS    []netip.Addr   `json:"dns,omitempty"`
 	MTU    int            `json:"mtu,omitempty"`
-	Shape  shapeConfig    `json:"shape,omitempty"`
+	Shape  shapeConfig    `json:"shape,omitzero"`
 
 	Devices []deviceConfig `json:"devices"`
+}
+
+type quicClientConfig struct {
+	Addr       string `json:"addr"`
+	ServerName string `json:"server_name,omitempty"`
+	KnockKey   string `json:"knock_key"`
+}
+
+type wsClientConfig struct {
+	URL string `json:"url"`
+	// PinOuter checks the outer TLS against server_pin instead of the
+	// public certificate authorities. Use it with a server that sets
+	// ws_tls, never with a CDN.
+	PinOuter bool `json:"pin_outer,omitempty"`
 }
 
 type clientConfig struct {
@@ -104,22 +118,12 @@ type clientConfig struct {
 	ServerPin string `json:"server_pin"`
 	// Transports is the order to try: "quic", "ws". Empty means every
 	// configured transport, fast path first.
-	Transports []string `json:"transports,omitempty"`
-	QUIC       *struct {
-		Addr       string `json:"addr"`
-		ServerName string `json:"server_name,omitempty"`
-		KnockKey   string `json:"knock_key"`
-	} `json:"quic,omitempty"`
-	WS *struct {
-		URL string `json:"url"`
-		// PinOuter checks the outer TLS against server_pin instead of
-		// the public certificate authorities. Use it with a server
-		// that sets ws_tls, never with a CDN.
-		PinOuter bool `json:"pin_outer,omitempty"`
-	} `json:"ws,omitempty"`
-	TUN   string      `json:"tun,omitempty"`
-	MTU   int         `json:"mtu,omitempty"`
-	Shape shapeConfig `json:"shape,omitempty"`
+	Transports []string          `json:"transports,omitempty"`
+	QUIC       *quicClientConfig `json:"quic,omitempty"`
+	WS         *wsClientConfig   `json:"ws,omitempty"`
+	TUN        string            `json:"tun,omitempty"`
+	MTU        int               `json:"mtu,omitempty"`
+	Shape      shapeConfig       `json:"shape,omitzero"`
 	// NoRoutes leaves the routing table alone: the interface gets its
 	// address and nothing else.
 	NoRoutes bool `json:"no_routes,omitempty"`

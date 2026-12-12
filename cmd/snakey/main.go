@@ -1,6 +1,8 @@
 // Command snakey is the standalone snakey program. It runs as a server or
 // as a client and creates the keys both need.
 //
+//	snakey setup [server|client]          set a server or a device up, step by step
+//	snakey device add|remove|list|invite  manage a server's devices
 //	snakey keygen -name NAME [-dir DIR]   create a key pair, print its pin
 //	snakey knockkey                       create a knock key for the fast path
 //	snakey server -config FILE            run a server
@@ -41,6 +43,10 @@ func main() {
 		err = keygen(os.Args[2:])
 	case "knockkey":
 		err = knockkey()
+	case "setup":
+		err = setup(os.Args[2:])
+	case "device":
+		err = device(os.Args[2:])
 	case "server":
 		err = server(os.Args[2:])
 	case "client":
@@ -56,6 +62,8 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
+  snakey setup [server|client] [-dir DIR]  set a server or a device up, step by step
+  snakey device add|remove|list|invite [-dir DIR] [-name NAME]
   snakey keygen -name NAME [-dir DIR]
   snakey knockkey
   snakey server -config FILE

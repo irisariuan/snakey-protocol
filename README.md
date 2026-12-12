@@ -36,9 +36,19 @@ snakey/cdn         WebSocket path with inner TLS
 snakey/shape       padding at the start of a connection
 snakey/tunnel      what both transports share: session, device, router
 snakey/tun         the operating system's TUN interface (Linux, macOS)
-cmd/snakey         the program: keygen, knockkey, server, client
+cmd/snakey         the program: setup wizards, device management, server, client
 scripts/e2e.sh     end-to-end test over real interfaces (Linux, root)
 ```
+
+## Quick start
+
+```
+snakey setup server      # on the server: asks a few questions, prints an invite
+snakey setup client      # on each device: paste the invite, get a pin
+snakey device add -name phone    # on the server: paste the pin
+```
+
+Details in [docs/USAGE.md](docs/USAGE.md).
 
 ## Build and test
 

@@ -355,6 +355,21 @@ First real test targets (the client's answer: **both**):
 
 The protocol is identical in both directions; only the test setup differs.
 
+### Deployment modes (kept, user selects per situation)
+
+Both transports ship and the operator chooses per situation; neither is removed:
+
+- **Fast UDP** — direct HTTP/3 / QUIC to the server. Lowest latency and highest
+  throughput. Exposes the server's IP and needs an open port 443. Use on trusted
+  networks and when speed matters most.
+- **Slower WS** — WebSocket over TLS behind a CDN (Cloudflare), ideally via
+  Cloudflare Tunnel so no inbound port is open and the server's IP is never
+  exposed. TCP-speed, with the inner encrypted channel ([§6.5](#65-cdn-mode-inner-layer))
+  so the CDN cannot read the tunnel. Use when the home IP must stay off the
+  public radar.
+
+The client can be configured with both endpoints and pick, or prefer one.
+
 ---
 
 ## 11. Compatibility with existing tools

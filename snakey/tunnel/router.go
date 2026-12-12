@@ -6,7 +6,14 @@ import (
 	"log/slog"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 )
+
+// QueueLen is how many packets may wait for one session. Each session
+// sends from its own queue, so a session whose transport stalls (a
+// WebSocket behind a slow CDN link blocks for up to a minute) only loses
+// its own packets when its queue is full; the other sessions go on.
+const QueueLen = 512
 
 // Router is the server's data path. It owns the server's device, keeps one
 // session per client address, sends packets read from the device to the
@@ -20,7 +27,17 @@ type Router struct {
 	log *slog.Logger
 
 	mu       sync.RWMutex
-	sessions map[netip.Addr]Session
+	sessions map[netip.Addr]*queued
+
+	bufs    sync.Pool
+	dropped atomic.Uint64
+}
+
+// queued is a session with its send queue.
+type queued struct {
+	s    Session
+	q    chan []byte
+	done chan struct{}
 }
 
 // NewRouter returns a router for dev.
@@ -28,7 +45,9 @@ func NewRouter(dev Device, log *slog.Logger) *Router {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Router{dev: dev, log: log, sessions: make(map[netip.Addr]Session)}
+	r := &Router{dev: dev, log: log, sessions: make(map[netip.Addr]*queued)}
+	r.bufs.New = func() any { return make([]byte, MaxMTU+64) }
+	return r
 }
 
 // Serve attaches a session and blocks, forwarding its packets, until the
@@ -40,28 +59,33 @@ func (r *Router) Serve(s Session) error {
 	if len(addrs) == 0 {
 		return errors.New("tunnel: session has no addresses")
 	}
+	qs := &queued{s: s, q: make(chan []byte, QueueLen), done: make(chan struct{})}
 	var old []Session
 	r.mu.Lock()
 	for _, p := range addrs {
 		a := p.Addr().Unmap()
-		if prev, ok := r.sessions[a]; ok && prev != s {
-			old = append(old, prev)
+		if prev, ok := r.sessions[a]; ok && prev.s != s {
+			old = append(old, prev.s)
 		}
-		r.sessions[a] = s
+		r.sessions[a] = qs
 	}
 	r.mu.Unlock()
 	for _, o := range old {
 		o.Close()
 	}
+	go r.send(qs)
 	defer func() {
 		r.mu.Lock()
 		for _, p := range addrs {
 			a := p.Addr().Unmap()
-			if r.sessions[a] == s {
+			if r.sessions[a] == qs {
 				delete(r.sessions, a)
 			}
 		}
 		r.mu.Unlock()
+		// The queue is not closed: Run may still hold qs and send to it.
+		// send stops on done, and leftover buffers are dropped.
+		close(qs.done)
 		s.Close()
 	}()
 
@@ -91,36 +115,59 @@ func owns(addrs []netip.Prefix, a netip.Addr) bool {
 	return false
 }
 
-// Run reads packets from the device and sends each to the session that
-// owns its destination. It returns when the device fails or is closed.
+// Run reads packets from the device and queues each for the session
+// that owns its destination. It never waits for a session: when a
+// session's queue is full the packet is dropped, as a congested link
+// would. It returns when the device fails or is closed.
 func (r *Router) Run() error {
-	buf := make([]byte, MaxMTU+64)
 	for {
+		buf := r.bufs.Get().([]byte)
 		n, err := r.dev.Read(buf)
 		if err != nil {
+			r.bufs.Put(buf)
 			return fmt.Errorf("tunnel: device read: %w", err)
 		}
 		_, dst, ok := Addrs(buf[:n])
 		if !ok {
+			r.bufs.Put(buf)
 			continue
 		}
 		r.mu.RLock()
-		s := r.sessions[dst.Unmap()]
+		qs := r.sessions[dst.Unmap()]
 		r.mu.RUnlock()
-		if s == nil || n > mtuOf(s) {
+		if qs == nil || n > mtuOf(qs.s) {
+			r.bufs.Put(buf)
 			continue
 		}
-		icmp, err := s.WritePacket(buf[:n])
-		if err != nil {
-			// The session's own read loop notices the failure and
-			// detaches it.
-			continue
-		}
-		if len(icmp) > 0 {
-			r.dev.Write(icmp)
+		select {
+		case qs.q <- buf[:n]:
+		default:
+			r.dropped.Add(1)
+			r.bufs.Put(buf)
 		}
 	}
 }
+
+// send writes one session's queued packets until the session ends.
+func (r *Router) send(qs *queued) {
+	for {
+		select {
+		case <-qs.done:
+			return
+		case pkt := <-qs.q:
+			icmp, err := qs.s.WritePacket(pkt)
+			if err == nil && len(icmp) > 0 {
+				r.dev.Write(icmp)
+			}
+			// On an error the session's own read loop notices the
+			// failure and detaches it.
+			r.bufs.Put(pkt[:cap(pkt)])
+		}
+	}
+}
+
+// Dropped counts the packets dropped because a session's queue was full.
+func (r *Router) Dropped() uint64 { return r.dropped.Load() }
 
 func mtuOf(s Session) int {
 	if m := s.Params().MTU; m > 0 {

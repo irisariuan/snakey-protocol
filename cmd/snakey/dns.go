@@ -1,0 +1,109 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"sync"
+)
+
+// systemDNS points the system's resolver at the server's DNS servers while
+// the client runs, so name lookups go through the tunnel instead of to the
+// local network's resolver. What it changed is written to a backup file
+// first, so a client that was killed puts the old settings back on its
+// next start.
+type systemDNS struct {
+	mu     sync.Mutex
+	backup string // file holding what to restore
+	iface  string
+	now    []netip.Addr // servers in place, nil when nothing is changed
+}
+
+// dnsBackup is what was changed. Only the fields of the method used are
+// set.
+type dnsBackup struct {
+	Method string `json:"method"`
+	// ResolvConf is the old content of /etc/resolv.conf.
+	ResolvConf string `json:"resolv_conf,omitempty"`
+	// Services maps a macOS network service to its old DNS servers
+	// ("Empty" for none, as networksetup spells it).
+	Services map[string][]string `json:"services,omitempty"`
+}
+
+// set points the system at servers. Calling it again with the same list
+// does nothing.
+func (d *systemDNS) set(servers []netip.Addr) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(servers) == 0 || slices.Equal(d.now, servers) {
+		return nil
+	}
+	if err := setDNS(d, servers); err != nil {
+		return err
+	}
+	d.now = slices.Clone(servers)
+	return nil
+}
+
+// restore puts back what set changed, also after a crash: it reads the
+// backup file, not memory.
+func (d *systemDNS) restore() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	b, err := os.ReadFile(d.backup)
+	if errors.Is(err, os.ErrNotExist) {
+		d.now = nil
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var bk dnsBackup
+	if err := json.Unmarshal(b, &bk); err != nil {
+		os.Remove(d.backup)
+		return err
+	}
+	if err := restoreDNS(d, bk); err != nil {
+		return err
+	}
+	d.now = nil
+	return os.Remove(d.backup)
+}
+
+// saveBackup writes the backup unless one exists already: then it holds
+// the settings from before snakey, which must win over snakey's own.
+func (d *systemDNS) saveBackup(bk dnsBackup) error {
+	if _, err := os.Stat(d.backup); err == nil {
+		return nil
+	}
+	return writeJSON(d.backup, bk, 0o600)
+}
+
+func addrStrings(a []netip.Addr) []string {
+	s := make([]string, len(a))
+	for i, x := range a {
+		s[i] = x.String()
+	}
+	return s
+}
+
+func command(name string, args ...string) (string, error) {
+	out, err := exec.Command(name, args...).CombinedOutput()
+	if err != nil {
+		return string(out), errors.New(name + " " + strings.Join(args, " ") + ": " + strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}
+
+func (d *systemDNS) nowOrNil() []netip.Addr {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.now)
+}

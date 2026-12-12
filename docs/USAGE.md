@@ -125,6 +125,8 @@ snakey server -config server.json
 - `routes` is what devices reach through the tunnel. `["0.0.0.0/0"]` sends all
   of a device's IPv4 traffic through it. Left out, devices reach only the
   tunnel network.
+- `dns` are the resolvers devices are told to use. Devices reach them through
+  the tunnel: an address outside `routes` gets its own route.
 - To remove a device, delete its entry and restart the server.
 
 snakey only moves packets between the tunnel and the server's network stack.
@@ -181,7 +183,18 @@ snakey client -config client.json
   `["quic"]` never uses the CDN.
 - The device gets its address and routes from the server. Add
   `"no_routes": true` to get the interface without any routes.
-- The server's DNS resolvers are logged but not applied to the system.
+- **DNS.** While the client runs, the system uses the server's `dns`
+  resolvers, through the tunnel, so name lookups do not go to the local
+  network's resolver. On Linux with systemd-resolved (when /etc/resolv.conf
+  names only its 127.0.0.53 stub) the tunnel interface gets the servers and
+  the `~.` domain; otherwise /etc/resolv.conf is rewritten. On macOS every
+  network service gets them with `networksetup`, as wg-quick does. The old
+  settings are saved next to the config (`<config>.dns-backup.json`) and come
+  back when the client stops, or at its next start if it was killed.
+  `"no_server_dns": true` leaves the system's DNS alone; `no_routes` does too.
+  With the kill switch on, the server's DNS stays in place while the tunnel is
+  down, so lookups are dropped rather than sent to the local resolver.
+  DNS over HTTPS or TLS that an app or browser does by itself is not affected.
 - If the tunnel drops, the client reconnects, waiting 1 to 30 seconds between
   attempts.
 

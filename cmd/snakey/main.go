@@ -301,6 +301,13 @@ func client(args []string) error {
 		statePath: strings.TrimSuffix(*path, filepath.Ext(*path)) + ".state.json"}
 	defer r.close()
 	d.Protect = r.protect
+	if !c.NoServerDNS && !c.NoRoutes {
+		r.dns = &systemDNS{backup: strings.TrimSuffix(*path, filepath.Ext(*path)) + ".dns-backup.json", iface: c.TUN}
+		// A client that was killed left its DNS settings in place.
+		if err := r.dns.restore(); err != nil {
+			log.Warn("could not restore the DNS settings from last run", "err", err)
+		}
+	}
 	if err := r.block(ctx); err != nil {
 		return err
 	}
@@ -348,6 +355,7 @@ type clientRunner struct {
 	dev     *tun.Device
 	held    *heldDevice
 	applied tun.Settings
+	dns     *systemDNS // nil when the system's DNS is left alone
 }
 
 // clientState is what a client remembers between runs, so that the next
@@ -358,6 +366,9 @@ type clientState struct {
 	Routes    []netip.Prefix          `json:"routes"`
 	MTU       int                     `json:"mtu"`
 	Servers   map[string][]netip.Addr `json:"servers,omitempty"`
+	// DNS are the server's DNS servers, put in place at the next start
+	// together with the kill switch.
+	DNS []netip.Addr `json:"dns,omitempty"`
 }
 
 var (
@@ -452,6 +463,9 @@ func (r *clientRunner) block(ctx context.Context) error {
 		return fmt.Errorf("kill switch: %w", err)
 	}
 	r.log.Info("kill switch on before connecting", "tun", dev.Name(), "blocking", what)
+	// The server's DNS from last time, so lookups made before the
+	// tunnel is up do not go to the local resolver either.
+	r.setDNS(st.DNS)
 	return nil
 }
 
@@ -472,7 +486,7 @@ func (r *clientRunner) saveState(p tunnel.Params) {
 	if r.cfg.NoKillSwitch || r.cfg.NoRoutes {
 		return
 	}
-	st := clientState{Addresses: p.Addresses, Routes: p.Routes, MTU: p.MTU, Servers: r.dialer.Known()}
+	st := clientState{Addresses: p.Addresses, Routes: p.Routes, MTU: p.MTU, Servers: r.dialer.Known(), DNS: p.DNS}
 	if err := writeJSON(r.statePath, st, 0o600); err != nil {
 		r.log.Warn("could not save the client state", "err", err)
 	}
@@ -491,6 +505,7 @@ func (r *clientRunner) protect(a netip.Addr) error {
 }
 
 func (r *clientRunner) close() {
+	r.restoreDNS()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.dev != nil {
@@ -513,11 +528,13 @@ func (r *clientRunner) runOnce(ctx context.Context) (woke bool, err error) {
 		return false, err
 	}
 	r.saveState(p)
+	r.setDNS(p.DNS)
 	r.log.Info("tunnel up", "transport", s.Transport(), "server", s.Peer(), "tun", dev.Name(),
 		"addresses", p.Addresses, "routes", p.Routes, "dns", p.DNS, "mtu", p.MTU)
 
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	go r.followDNS(sctx, s)
 	var wokeFlag atomic.Bool
 	go watchWake(sctx, time.Now, wakeTick, func(gap time.Duration) {
 		// A sleep shorter than the session's idle limit may have left
@@ -573,5 +590,57 @@ func watchWake(ctx context.Context, now func() time.Time, tick time.Duration, on
 			onGap(gap)
 		}
 		last = cur
+	}
+}
+
+// setDNS points the system at the server's DNS servers.
+func (r *clientRunner) setDNS(servers []netip.Addr) {
+	if r.dns == nil || len(servers) == 0 {
+		return
+	}
+	r.mu.Lock()
+	if r.dev != nil {
+		r.dns.iface = r.dev.Name()
+	}
+	r.mu.Unlock()
+	if slices.Equal(r.dns.nowOrNil(), servers) {
+		return
+	}
+	if err := r.dns.set(servers); err != nil {
+		r.log.Warn("could not switch the system to the server's DNS", "err", err)
+		return
+	}
+	r.log.Info("system DNS switched to the server's", "dns", servers)
+}
+
+func (r *clientRunner) restoreDNS() {
+	if r.dns == nil || r.dns.nowOrNil() == nil {
+		return
+	}
+	if err := r.dns.restore(); err != nil {
+		r.log.Warn("could not restore the DNS settings", "err", err)
+		return
+	}
+	r.log.Info("system DNS restored")
+}
+
+// followDNS takes the server's DNS servers when they come later than the
+// session (on the fast path they arrive in their own message) or change.
+func (r *clientRunner) followDNS(ctx context.Context, s tunnel.Session) {
+	if r.dns == nil {
+		return
+	}
+	t := time.NewTicker(200 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		if dns := s.Params().DNS; len(dns) > 0 && !slices.Equal(dns, r.dns.nowOrNil()) {
+			r.setDNS(dns)
+			r.saveState(s.Params())
+		}
 	}
 }

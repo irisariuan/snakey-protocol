@@ -1,0 +1,142 @@
+# Mamba
+
+Mamba is snakey's plain-UDP protocol. It was asked for with three goals:
+authorization in the first packet (no extra round trip), data in that same
+packet, and asymmetric keys. On top of that, the smallest header we could get.
+
+## Does this exist already?
+
+Partly, and that shaped the design:
+
+- **WireGuard** authenticates in its first packet with public keys
+  (`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`), but that packet carries no
+  data: "the initiator may then send encrypted session packets" only after
+  the response ([wireguard.com/protocol](https://www.wireguard.com/protocol/)).
+- **Viper** (snakey's HTTP/3 path) has a knock in the first packet, but the
+  knock is a shared secret, and data waits for the TLS handshake and the
+  CONNECT-IP request.
+- **The Noise framework** allows exactly what was asked: in a pattern where
+  the initiator already knows the responder's static key (`IK`), the first
+  message's payload is encrypted ("zero-RTT encryption"; [noise.md
+  §7.7](https://noiseprotocol.org/noise.html), payload security properties:
+  source 1, destination 2).
+
+So Mamba is Noise `IK` with the first IP packet inside message 1, which no
+deployed protocol we found does.
+
+## Handshake
+
+`Noise_IK_25519_ChaChaPoly_BLAKE2s`, prologue `snakey-mamba/1`, implemented by
+[github.com/flynn/noise](https://github.com/flynn/noise) v1.1.0.
+
+```
+client -> server  msg1 = e (32) | s (32+16) | payload (9 + packet, +16) | mac1 (16)
+                  payload = version (1) | timestamp (8, Unix ns) | first IP packet [+ padding]
+server -> client  msg2 = e (32) | payload (params JSON, +16) | mac1 (16)
+```
+
+- Each device and the server have an X25519 key pair used only for Mamba
+  (separate from the TLS keys Viper and Boa use). The server learns which
+  device is calling from the static key inside message 1.
+- **mac1**, as in WireGuard: keyed BLAKE2s-128 over the message, keyed by
+  BLAKE2s-256("snakey-mamba mac1" ‖ receiver's public key). A server checks it
+  before any public-key work and drops packets without it.
+- **Silent server:** no answer to anything that does not check out: bad
+  mac1, unknown device key, replayed timestamp. Tested in
+  `TestServerIsSilentToStrangers` and in `scripts/e2e.sh` with random probes.
+- **Replay:** message 1 must carry a timestamp newer than the last one from
+  that device (WireGuard's rule), so a recorded message 1 is refused while the
+  server runs. A server forgets timestamps when it restarts, so the IP packet
+  inside message 1 is passed on only if the timestamp is within a minute of
+  the server's clock; an older message 1 still starts a session (a device
+  with a wrong clock can still connect) but its packet is dropped.
+- **What zero-RTT costs** (Noise's own terms): the first packet has no
+  forward secrecy against a later theft of the *server's* Mamba private key,
+  and it is open to key-compromise impersonation if the *server's* key is
+  stolen. Everything after message 2 has full forward secrecy. WireGuard
+  avoids this by sending no data in its first message.
+- Message 2 carries the session parameters (addresses, routes, DNS, MTU).
+- The client retries message 1 every second, with a fresh one each time.
+  A message 1 that would not fit a 1500-byte path keeps its packet back and
+  sends it right after message 2.
+
+## Data packets
+
+```
+counter (4) | ChaCha20-Poly1305( IP packet [+ padding] ) | tag (16)
+```
+
+20 bytes per packet. What was left out, and why it is safe:
+
+| WireGuard has | Mamba | How Mamba does without it |
+|---|---|---|
+| type (1) + reserved (3) | nothing | handshake messages are told apart by their mac1, data by decrypting |
+| receiver index (4) | nothing | the server finds the session by source address; a packet from a new address is tried against each session's keys (roaming) |
+| 64-bit counter (8) | low 32 bits (4) | the full counter is rebuilt like a QUIC packet number ([RFC 9000 Appendix A.3](https://www.rfc-editor.org/rfc/rfc9000.html#name-sample-packet-number-decodi)) and used as the nonce; works while reordering stays under 2³¹ packets |
+| padding to 16 bytes | none (optional shaping at the start) | IP packets carry their own length, so padding is cut off by the receiver |
+
+- Replay window: 1,984 packets.
+- Keys are renewed every 120 s (WireGuard's Rekey-After-Time). The server
+  keeps sending on the old keys until the client proves it has the new ones,
+  so a lost message 2 does not cut the tunnel.
+- Either side sends an empty packet (20 bytes) after 10 s of silence. A
+  client gives up after 35 s without hearing from the server; a server drops a
+  session after 60 s.
+- The first 32 packets are padded to random lengths when shaping is on
+  (padding sits inside the encryption, so it costs no header).
+
+## Size comparison
+
+Bytes the protocol adds to one tunnelled IP packet, inside UDP (or TCP). Add
+28 bytes for IPv4 + UDP (48 for IPv6 + UDP) to every UDP protocol, and 40+
+for IPv4 + TCP to Boa.
+
+| Protocol | Header | Tag | Total | Notes |
+|---|---|---|---|---|
+| **Mamba** | 4 | 16 | **20** | both directions; measured 20.0 |
+| WireGuard | 16 | 16 | 32 | plus 0 to 15 bytes of padding to a multiple of 16 |
+| Viper, device to server | 1 flags + 4 conn ID + 2 packet number + 1 frame type + 1 quarter stream ID + 1 context ID = 10 | 16 | 26 | measured about 48 per packet averaged over 200 packets, because ACKs and other frames ride along |
+| Viper, server to device | 1 + 20 conn ID (the knock token) + 2 + 1 + 1 + 1 = 26 | 16 | 42 | measured 42.6 |
+| Boa, device to server | outer TLS record 5+1 + WebSocket 2+2+4 (mask) + inner TLS 5+1 + snakey frame 3 = 23 | 16 + 16 | 55 | over TCP, so lost packets stall the ones behind |
+| Boa, server to device | same without the 4-byte mask = 19 | 16 + 16 | 51 | |
+
+Sources: WireGuard message layout from
+[wireguard.com/protocol](https://www.wireguard.com/protocol/); QUIC short
+header ([RFC 9000 §17.3](https://www.rfc-editor.org/rfc/rfc9000.html#name-1-rtt-packet)),
+DATAGRAM frame type 0x31 ([RFC 9221](https://www.rfc-editor.org/rfc/rfc9221.html));
+quic-go uses 4-byte server connection IDs (`DefaultConnectionIDLength`), 2-byte
+packet numbers until 2¹⁵ packets are unacknowledged
+(`PacketNumberLengthForHeader`), and drops the length of the last DATAGRAM in
+a packet (`packet_packer.go`); HTTP Datagram = Quarter Stream ID + payload
+([RFC 9297 §2.1](https://www.rfc-editor.org/rfc/rfc9297.html)) and CONNECT-IP
+puts Context ID 0 in front of the packet ([RFC 9484
+§6](https://www.rfc-editor.org/rfc/rfc9484.html)); TLS 1.3 record = 5-byte
+header + content type byte + tag ([RFC 8446
+§5.2](https://www.rfc-editor.org/rfc/rfc8446.html#section-5.2)); WebSocket
+frame header ([RFC 6455 §5.2](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.2)).
+"Measured" numbers came from counting bytes through a UDP relay in a test.
+
+Getting connected, measured the same way (TLS certificates are Ed25519, so
+small):
+
+| Protocol | Round trips before the first data | Bytes, both ways |
+|---|---|---|
+| **Mamba** | **0** (data is in message 1) | 121 + early packet up, 169 down (with a short route list), + 20 to confirm |
+| WireGuard | 1 | 148 up, 92 down |
+| Viper | 2 (QUIC + TLS, then CONNECT-IP) | 4,334 up in 7 packets, 2,518 down in 6 (QUIC pads its first packets to 1,200 bytes, RFC 9000 §14.1) |
+| Boa | 4+ (TCP, TLS, WebSocket, inner TLS) | not measured |
+
+Viper also sends ACKs: carrying 200 packets of 1,000 bytes to the device cost
+100 ACK packets (2,905 bytes) back. Mamba and WireGuard send none.
+
+## What Mamba does not have (yet)
+
+- No cookie reply under load (WireGuard's mac2). A flood of valid-looking
+  message 1s needs the server's public key, which is in the invite.
+- No traffic disguise: Mamba has no fixed bytes (unlike WireGuard's type
+  byte), but its fixed-size message 1 (121 bytes plus the packet) and the
+  timing can still be recognised. Viper and Boa are the ones built to blend in.
+- Roaming costs the server one decryption attempt per session for a packet
+  from an unknown address.
+- IPv6 underneath not tested (the test machine has no IPv6). No security
+  review.

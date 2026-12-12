@@ -45,6 +45,12 @@ fi
 SPIN=$(./snakey keygen -name server | sed -n 's/^pin: //p')
 CPIN=$(./snakey keygen -name phone | sed -n 's/^pin: //p')
 KNOCK=$(./snakey knockkey)
+./snakey mambakey > server.mamba
+./snakey mambakey > phone.mamba
+SMPRIV=$(sed -n 's/^private: *//p' server.mamba)
+SMPUB=$(sed -n 's/^public: *//p' server.mamba)
+CMPRIV=$(sed -n 's/^private: *//p' phone.mamba)
+CMPUB=$(sed -n 's/^public: *//p' phone.mamba)
 wg genkey > wgs.key; wg pubkey < wgs.key > wgs.pub
 wg genkey > wgc.key; wg pubkey < wgc.key > wgc.pub
 umask 077
@@ -62,16 +68,18 @@ cat > server.json <<EOF
   "identity": {"cert": "server.crt", "key": "server.key"},
   "knock_key": "$KNOCK",
   "quic_listen": "172.31.0.1:443",
+  "mamba_listen": "172.31.0.1:7443",
+  "mamba_key": "$SMPRIV",
   "ws_listen": "172.31.0.1:8443",
   "ws_path": "/bench",
   "ws_tls": true,
   "addresses": ["10.99.0.1/24"],
-  "devices": [{"name": "phone", "pin": "$CPIN", "addresses": ["10.99.0.2"]}]
+  "devices": [{"name": "phone", "pin": "$CPIN", "mamba_key": "$CMPUB", "addresses": ["10.99.0.2"]}]
 }
 EOF
 # The same server with BBR on the fast path (both directions).
 sed 's/"quic_listen"/"congestion": "bbr",\n  "quic_listen"/' server.json > server-bbr.json
-for T in quic ws; do
+for T in quic ws mamba; do
 	cat > client-$T.json <<EOF
 {
   "identity": {"cert": "phone.crt", "key": "phone.key"},
@@ -79,6 +87,7 @@ for T in quic ws; do
   "transports": ["$T"],
   "quic": {"addr": "172.31.0.1:443", "knock_key": "$KNOCK"},
   "ws": {"url": "wss://172.31.0.1:8443/bench", "pin_outer": true},
+  "mamba": {"addr": "172.31.0.1:7443", "server_key": "$SMPUB", "key": "$CMPRIV"},
   "no_kill_switch": true
 }
 EOF
@@ -107,10 +116,13 @@ server_snakey() { # $1 = config file
 	bg ip netns exec $S ./snakey server -config "${1:-server.json}"
 	wait_for listening -u sport = :443
 	wait_for listening -t sport = :8443
+	wait_for listening -u sport = :7443
 	TARGET=10.99.0.1
 }
 server_quic() { server_snakey; }
 server_ws() { server_snakey; }
+server_mamba() { server_snakey; }
+client_mamba() { bg ip netns exec $C ./snakey client -config client-mamba.json; }
 client_quic() { bg ip netns exec $C ./snakey client -config client-quic.json; }
 client_ws() { bg ip netns exec $C ./snakey client -config client-ws.json; }
 server_quic_bbr() { server_snakey server-bbr.json; }
@@ -162,7 +174,7 @@ far 50 30ms 0.01
 lossy 20 50ms 0.03
 "
 # ONLY="far lossy" limits the run to those links.
-TUNNELS=${TUNNELS:-"none quic quic_bbr ws wireguard openvpn_udp openvpn_tcp"}
+TUNNELS=${TUNNELS:-"none mamba quic quic_bbr ws wireguard openvpn_udp openvpn_tcp"}
 
 echo "condition,tunnel,rep,connect_ms,idle_rtt_ms,loaded_rtt_ms,down_mbps,up_mbps"
 echo "$CONDITIONS" | while read -r COND RATE DELAY LOSS; do

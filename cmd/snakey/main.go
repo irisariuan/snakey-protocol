@@ -4,7 +4,8 @@
 //	snakey setup [server|client]          set a server or a device up, step by step
 //	snakey device add|remove|list|invite  manage a server's devices
 //	snakey keygen -name NAME [-dir DIR]   create a key pair, print its pin
-//	snakey knockkey                       create a knock key for the fast path
+//	snakey knockkey                       create a knock key for Viper (the HTTP/3 path)
+//	snakey mambakey                       create a Mamba key pair
 //	snakey server -config FILE            run a server
 //	snakey client -config FILE            run a client
 //
@@ -35,6 +36,7 @@ import (
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
 	"github.com/irisariuan/snakey-protocol/snakey/cdn"
+	"github.com/irisariuan/snakey-protocol/snakey/mamba"
 	"github.com/irisariuan/snakey-protocol/snakey/transport"
 	"github.com/irisariuan/snakey-protocol/snakey/tun"
 	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
@@ -50,6 +52,8 @@ func main() {
 		err = keygen(os.Args[2:])
 	case "knockkey":
 		err = knockkey()
+	case "mambakey":
+		err = mambakey()
 	case "setup":
 		err = setup(os.Args[2:])
 	case "device":
@@ -73,6 +77,7 @@ func usage() {
   snakey device add|remove|list|invite [-dir DIR] [-name NAME]
   snakey keygen -name NAME [-dir DIR]
   snakey knockkey
+  snakey mambakey
   snakey server -config FILE
   snakey client -config FILE`)
 	os.Exit(2)
@@ -124,6 +129,15 @@ func knockkey() error {
 	return nil
 }
 
+func mambakey() error {
+	priv, pub, err := mamba.GenerateKey()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("private: %s\npublic:  %s\n", priv, pub)
+	return nil
+}
+
 func signalContext() (context.Context, context.CancelFunc) {
 	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 }
@@ -153,8 +167,8 @@ func server(args []string) error {
 	if err != nil {
 		return err
 	}
-	if c.QUICListen == "" && c.WSListen == "" {
-		return errors.New("neither quic_listen nor ws_listen is set")
+	if c.QUICListen == "" && c.WSListen == "" && c.MambaListen == "" {
+		return errors.New("none of quic_listen, mamba_listen and ws_listen is set")
 	}
 	log := slog.Default()
 
@@ -196,7 +210,27 @@ func server(args []string) error {
 			return err
 		}
 		defer fast.Close()
-		log.Info("fast path listening", "udp", fast.Addr().String(), "congestion", cc.String())
+		log.Info("Viper (HTTP/3) listening", "udp", fast.Addr().String(), "congestion", cc.String())
+	}
+	if c.MambaListen != "" {
+		key, err := mamba.ParseKey(c.MambaKey)
+		if err != nil {
+			return fmt.Errorf("mamba_listen needs mamba_key: %w", err)
+		}
+		devs, err := c.mambaDevices()
+		if err != nil {
+			return err
+		}
+		ms, err := mamba.Listen(c.MambaListen, mamba.Config{Key: key, Device: func(pub mamba.Key) (auth.Device, bool) {
+			d, ok := devs[pub]
+			return d, ok
+		}}, ep)
+		if err != nil {
+			return err
+		}
+		defer ms.Close()
+		pub, _ := mamba.PublicKey(key)
+		log.Info("Mamba listening", "udp", ms.Addr().String(), "key", pub.String(), "devices", len(devs))
 	}
 	if c.WSListen != "" {
 		if len(c.WSPath) < 2 || c.WSPath[0] != '/' {
@@ -223,7 +257,7 @@ func server(args []string) error {
 		}
 		defer hs.Close()
 		go func() { errc <- hs.Serve(ln) }()
-		log.Info("websocket listening", "tcp", ln.Addr().String(), "tls", c.WSTLS)
+		log.Info("Boa (WebSocket) listening", "tcp", ln.Addr().String(), "tls", c.WSTLS)
 	}
 
 	ctx, stop := signalContext()
@@ -279,20 +313,31 @@ func client(args []string) error {
 		}
 		byName["ws"] = transport.Target{WS: t}
 	}
+	if c.Mamba != nil {
+		var t mamba.Target
+		t.Addr = c.Mamba.Addr
+		if t.ServerKey, err = mamba.ParseKey(c.Mamba.ServerKey); err != nil {
+			return fmt.Errorf("mamba: server_key: %w", err)
+		}
+		if t.Key, err = mamba.ParseKey(c.Mamba.Key); err != nil {
+			return fmt.Errorf("mamba: key: %w", err)
+		}
+		byName["mamba"] = transport.Target{Mamba: &t}
+	}
 	order := c.Transports
 	if len(order) == 0 {
-		order = []string{"quic", "ws"}
+		order = []string{"mamba", "quic", "ws"}
 	}
 	var targets []transport.Target
 	for _, name := range order {
-		if t, ok := byName[name]; ok {
+		if t, ok := byName[transportName(name)]; ok {
 			targets = append(targets, t)
 		} else if len(c.Transports) > 0 {
 			return fmt.Errorf("transport %q is listed but not configured", name)
 		}
 	}
 	if len(targets) == 0 {
-		return errors.New("no transport configured: set quic or ws")
+		return errors.New("no transport configured: set mamba, quic or ws")
 	}
 
 	ctx, stop := signalContext()
@@ -301,6 +346,7 @@ func client(args []string) error {
 		statePath: strings.TrimSuffix(*path, filepath.Ext(*path)) + ".state.json"}
 	defer r.close()
 	d.Protect = r.protect
+	d.Early = r.early
 	if !c.NoServerDNS && !c.NoRoutes {
 		r.dns = &systemDNS{backup: strings.TrimSuffix(*path, filepath.Ext(*path)) + ".dns-backup.json", iface: c.TUN}
 		// A client that was killed left its DNS settings in place.
@@ -478,6 +524,9 @@ func targetHost(t transport.Target) string {
 		if u, err := url.Parse(t.WS.URL); err == nil {
 			return u.Hostname()
 		}
+	case t.Mamba != nil:
+		host, _, _ := net.SplitHostPort(t.Mamba.Addr)
+		return host
 	}
 	return ""
 }
@@ -502,6 +551,18 @@ func (r *clientRunner) protect(a netip.Addr) error {
 		return nil
 	}
 	return dev.Protect(a)
+}
+
+// early hands the newest packet waiting in the interface to a transport
+// that can send it inside its handshake.
+func (r *clientRunner) early() []byte {
+	r.mu.Lock()
+	held := r.held
+	r.mu.Unlock()
+	if held == nil {
+		return nil
+	}
+	return held.newest()
 }
 
 func (r *clientRunner) close() {
@@ -529,7 +590,7 @@ func (r *clientRunner) runOnce(ctx context.Context) (woke bool, err error) {
 	}
 	r.saveState(p)
 	r.setDNS(p.DNS)
-	r.log.Info("tunnel up", "transport", s.Transport(), "server", s.Peer(), "tun", dev.Name(),
+	r.log.Info("tunnel up", "protocol", transport.ProtocolName(s.Transport()), "transport", s.Transport(), "server", s.Peer(), "tun", dev.Name(),
 		"addresses", p.Addresses, "routes", p.Routes, "dns", p.DNS, "mtu", p.MTU)
 
 	sctx, cancel := context.WithCancel(ctx)

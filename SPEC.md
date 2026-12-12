@@ -109,7 +109,14 @@ decrypted and filtered by SNI at the border ([Zohaib et al., USENIX Security
 
 - **Client** — the endpoint that initiates (e.g. a laptop or a router).
 - **Server** — the endpoint that terminates the tunnel and forwards traffic.
-- **Fast path** — HTTP/3 / QUIC / UDP transport.
+- **Viper** — the fast path: HTTP/3 / QUIC / UDP with CONNECT-IP (§4.2).
+  Config name `quic`.
+- **Boa** — the CDN path: WebSocket over TLS / TCP with inner TLS (§4.4).
+  Config name `ws`.
+- **Mamba** — plain UDP with a Noise IK handshake, data in the first packet
+  and a 20-byte data header (§4.6, [docs/MAMBA.md](docs/MAMBA.md)). Config
+  name `mamba`.
+- **Fast path** — Viper (older name, still used in this document).
 - **Reach path** — HTTP/2 or HTTP/1.1 over TLS / TCP transport.
 - **IP mode** — whole IP packets are tunnelled (default).
 - **Stream mode** — individual TCP connections (and UDP flows) are proxied.
@@ -199,6 +206,26 @@ WebSocket upgrade, get the plain 404 of an empty web server.
 This mode is **optional** and off by default. It is selected explicitly for a
 CDN endpoint; it does not replace the direct fast path, which stays primary for
 everyone not behind a CDN.
+
+### 4.6 Mamba — plain UDP
+
+Added after this spec was agreed, on request: authorization and data in the
+first packet, asymmetric keys, the smallest header. It does not look like
+HTTP; it trades disguise for size and speed.
+
+- Handshake `Noise_IK_25519_ChaChaPoly_BLAKE2s` (Noise spec, pattern `IK`):
+  message 1 already carries the first IP packet, encrypted to the server's
+  static key (zero-RTT payload, Noise destination level 2: replayable, no
+  forward secrecy against theft of the server's key). Replays are refused by
+  a per-device timestamp, and the packet is dropped if the timestamp is more
+  than a minute from the server's clock.
+- WireGuard-style mac1; the server answers nothing that fails.
+- Data: 4-byte truncated counter + ChaCha20-Poly1305, 20 bytes per packet, no
+  session index (sessions found by source address, roaming by trial
+  decryption).
+- Separate X25519 key pair per device and per server (the person's choice).
+- Full wire format, timers, and a byte-by-byte comparison with Viper, Boa and
+  WireGuard: [docs/MAMBA.md](docs/MAMBA.md).
 
 ### 4.5 Path selection
 
@@ -607,6 +634,14 @@ These are **not** relied on anywhere above as settled fact:
     resolved its server's name cannot do so; addresses resolved earlier are
     remembered. Not run on macOS.
 
+18. **Mamba** — designed and built here, not reviewed by anyone else. Its
+    zero-RTT first packet has weaker guarantees than the rest of the session
+    (§4.6). No cookie mechanism under load (WireGuard's mac2). The early packet
+    is only used by the `snakey` client, which takes the newest packet waiting
+    in its interface; with `no_kill_switch` there is no interface before the
+    first connection, so no early packet. IPv6 underneath, macOS and routers
+    not tested.
+
 ---
 
 ## 14. Implementation status
@@ -627,10 +662,11 @@ Built in this repository (Go 1.26, `quic-go` v0.66.0, `connect-ip-go` v0.8.0,
 | Optional BBR on the fast path (`"congestion": "bbr"`) | `third_party/quic-go/internal/congestion/bbr`, `snakey/transport` | a test that the setting really changes quic-go's controller; the lossy-relay test also runs with BBR; `bench/run.sh` (`quic_bbr`) |
 | No outer congestion control on the fast path (patched quic-go) | `third_party/quic-go`, `snakey/transport` | a test over a lossy, delayed relay that fails with stock quic-go (9 s to send) and passes with the patch (0.7 s); `bench/run.sh` |
 | Setup wizards (`setup server`, `setup client`), invite, `device add/remove/list/invite` | `cmd/snakey` | scripted-answer tests; `scripts/e2e.sh` runs a tunnel on each transport from wizard-written files only |
+| Mamba (Noise IK over UDP, data in the first packet), `snakey mambakey` | `snakey/mamba`, `cmd/snakey` | unit tests: both directions, first packet in the handshake, silence to garbage / unknown keys / wrong server key, replayed message 1, stale timestamp, rekey, roaming, spoofed source, counter rebuilding, replay window; `scripts/e2e.sh` (ping, full MTU, iperf3, wizard files, random probes get no answer); `bench/run.sh` (`mamba`) |
 
 Not built: the HTTP/2 reach path (§4.3), racing and re-probing (§4.5), stream
-mode (§5), 0-RTT (off by
-design, §6.6).
+mode (§5), 0-RTT on Viper (off by design, §6.6; Mamba has its own zero-RTT
+first packet, §4.6).
 
 The package layout differs a little from the proposal in §10: `transport` holds
 the fast path and the fallback dialer, `tunnel` holds what both transports

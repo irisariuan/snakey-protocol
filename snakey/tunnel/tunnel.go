@@ -53,7 +53,8 @@ type Session interface {
 	// Params returns the session's parameters. On a server they describe
 	// the client.
 	Params() Params
-	// Transport names the transport: "quic" or "ws".
+	// Transport names the transport: "quic" (Viper), "ws" (Boa) or
+	// "mamba".
 	Transport() string
 	// Peer names the other side: the device name on a server, the server
 	// address on a client.
@@ -224,6 +225,11 @@ type Dialer struct {
 	// the client connects to it. A client that routes traffic into the
 	// tunnel uses it to keep that address reachable outside the tunnel.
 	Protect func(netip.Addr) error
+	// Early, if set, returns an IP packet that is waiting to go into the
+	// tunnel, or nil. A transport that can carry data in its first
+	// message (Mamba) sends it there, so it arrives one round trip
+	// sooner.
+	Early func() []byte
 
 	resolved sync.Map // host name -> []netip.Addr of the last lookup
 }

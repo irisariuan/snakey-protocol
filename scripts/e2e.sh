@@ -55,19 +55,27 @@ cd "$WORK"
 SPIN=$("$BIN" keygen -name server | sed -n 's/^pin: //p')
 CPIN=$("$BIN" keygen -name phone | sed -n 's/^pin: //p')
 KNOCK=$("$BIN" knockkey)
+"$BIN" mambakey > server.mamba
+"$BIN" mambakey > phone.mamba
+SMPRIV=$(sed -n 's/^private: *//p' server.mamba)
+SMPUB=$(sed -n 's/^public: *//p' server.mamba)
+CMPRIV=$(sed -n 's/^private: *//p' phone.mamba)
+CMPUB=$(sed -n 's/^public: *//p' phone.mamba)
 
 cat > server.json <<EOF
 {
   "identity": {"cert": "server.crt", "key": "server.key"},
   "knock_key": "$KNOCK",
   "quic_listen": "172.31.0.1:443",
+  "mamba_listen": "172.31.0.1:7443",
+  "mamba_key": "$SMPRIV",
   "ws_listen": "172.31.0.1:8443",
   "ws_path": "/e2e-secret-path",
   "ws_tls": true,
   "addresses": ["10.99.0.1/24"],
   "routes": ["10.99.0.0/24", "192.168.77.0/24"],
   "dns": ["10.99.0.1"],
-  "devices": [{"name": "phone", "pin": "$CPIN", "addresses": ["10.99.0.2"]}]
+  "devices": [{"name": "phone", "pin": "$CPIN", "mamba_key": "$CMPUB", "addresses": ["10.99.0.2"]}]
 }
 EOF
 
@@ -78,7 +86,8 @@ client_config() { # $1 = transport
   "server_pin": "$SPIN",
   "transports": ["$1"],
   "quic": {"addr": "172.31.0.1:443", "server_name": "snakey.test", "knock_key": "$KNOCK"},
-  "ws": {"url": "wss://172.31.0.1:8443/e2e-secret-path", "pin_outer": true}
+  "ws": {"url": "wss://172.31.0.1:8443/e2e-secret-path", "pin_outer": true},
+  "mamba": {"addr": "172.31.0.1:7443", "server_key": "$SMPUB", "key": "$CMPRIV"}
 }
 EOF
 }
@@ -144,7 +153,7 @@ SPID=$!
 PIDS="$PIDS $SPID"
 sleep 1
 
-for T in quic ws; do
+for T in quic ws mamba; do
 	echo "== transport: $T"
 	client_config $T
 	: > client.log # empty it here: a background job opens its file later
@@ -310,26 +319,29 @@ if ip -n $C link show snakey0 >/dev/null 2>&1; then fail "the interface was left
 echo "== setup wizards"
 kill $SPID
 wait $SPID 2>/dev/null || true
-# Server: both transports, UDP 443, WebSocket straight to the server on TCP
+# Server: Viper on UDP 443, Mamba on UDP 7443, Boa (WebSocket) straight to the server on TCP
 # 8443, fast path first, default tunnel network, reach 192.168.77.0/24, no
 # DNS, no devices made on the server.
-printf '%s\n' 1 443 172.31.0.1 2 8443 "" 1 "" 1 192.168.77.0/24 "" "" |
+printf '%s\n' 1 443 172.31.0.1 y 7443 2 8443 "" 1 "" 1 192.168.77.0/24 "" "" |
 	"$BIN" setup server -dir wiz-server > wiz-server.out || fail "server wizard"
 INVITE=$(grep '^snakey-invite:' wiz-server.out)
 [ -n "$INVITE" ] || fail "the server wizard printed no invite"
-# Two devices set themselves up from the invite: one per transport.
-printf '%s\n' phone "$INVITE" 3 y y | "$BIN" setup client -dir wiz-phone > wiz-phone.out || fail "client wizard (phone)"
+# Three devices set themselves up from the invite: one per protocol.
+# Choices: 1 all, 2 Boa only, 3 Mamba only, 4 Viper only.
+printf '%s\n' phone "$INVITE" 4 y y | "$BIN" setup client -dir wiz-phone > wiz-phone.out || fail "client wizard (phone)"
 printf '%s\n' pad "$INVITE" 2 y y | "$BIN" setup client -dir wiz-pad > wiz-pad.out || fail "client wizard (pad)"
-for D in phone pad; do
+printf '%s\n' box "$INVITE" 3 y y | "$BIN" setup client -dir wiz-box > wiz-box.out || fail "client wizard (box)"
+for D in phone pad box; do
 	PIN=$(grep -o 'sha256:[A-Za-z0-9+/]*' wiz-$D.out | head -1)
-	printf '%s\n' "$PIN" | "$BIN" device add -dir wiz-server -name $D >/dev/null || fail "device add $D"
+	MK=$(grep -A1 'Mamba key, paste' wiz-$D.out | tail -1 | tr -d ' ')
+	printf '%s\n' "$PIN" "$MK" | "$BIN" device add -dir wiz-server -name $D >/dev/null || fail "device add $D"
 done
 "$BIN" device list -dir wiz-server | grep -q pad || fail "device list"
 : > server.log # empty it here: a background job opens its file later
 ip netns exec $S "$BIN" server -config wiz-server/server.json 2>> server.log &
 PIDS="$PIDS $!"
 sleep 1
-for D in phone:quic pad:ws; do
+for D in phone:quic pad:ws box:mamba; do
 	T=${D#*:}
 	D=${D%:*}
 	: > client.log # empty it here: a background job opens its file later
@@ -351,18 +363,23 @@ done
 
 # The fast path must be silent to a stranger: a plain UDP probe gets no reply.
 if command -v python3 >/dev/null; then
-	ip netns exec $C python3 - <<'EOF' || fail "the fast path answered a stranger"
+	ip netns exec $C python3 - <<'EOF' || fail "Viper or Mamba answered a stranger"
 import socket, sys
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.settimeout(1)
-for probe in (b"\x00" * 1200, b"\xc0\x00\x00\x00\x01\x08" + b"A" * 8 + b"\x08" + b"B" * 8 + b"\x00" * 1180):
-    s.sendto(probe, ("172.31.0.1", 443))
-    try:
-        s.recvfrom(2000)
-        sys.exit(1)
-    except socket.timeout:
-        pass
+import os
+probes = [b"\x00" * 1200, b"\xc0\x00\x00\x00\x01\x08" + b"A" * 8 + b"\x08" + b"B" * 8 + b"\x00" * 1180,
+          os.urandom(185), os.urandom(60), os.urandom(1300)]
+for port in (443, 7443):
+    for probe in probes:
+        s.sendto(probe, ("172.31.0.1", port))
+        try:
+            s.recvfrom(2000)
+            print("answered on port", port)
+            sys.exit(1)
+        except socket.timeout:
+            pass
 EOF
-	echo "== fast path silent to probes: ok"
+	echo "== Viper and Mamba silent to probes: ok"
 fi
 echo "PASS"

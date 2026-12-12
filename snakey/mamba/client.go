@@ -1,0 +1,426 @@
+package mamba
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"slices"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/flynn/noise"
+
+	"github.com/irisariuan/snakey-protocol/snakey/shape"
+	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
+)
+
+// Timers. They follow WireGuard's where WireGuard has one
+// (wireguard.com/papers/wireguard.pdf §6.1: Rekey-After-Time 120 s,
+// Keepalive-Timeout 10 s, Rekey-Timeout 5 s).
+const (
+	// RekeyAfter is how old a session's keys get before the client runs
+	// a new handshake.
+	RekeyAfter = 120 * time.Second
+	// KeepaliveAfter is how long a side stays silent before it sends an
+	// empty packet, so NAT mappings stay open and the peer can tell the
+	// tunnel is alive.
+	KeepaliveAfter = 10 * time.Second
+	// DeadAfter is how long a client waits without hearing from the
+	// server before it gives the session up.
+	DeadAfter = 35 * time.Second
+	// IdleAfter is how long a server keeps a session nobody speaks on.
+	IdleAfter = 60 * time.Second
+	// retryAfter is how long a client waits for message 2 before it
+	// sends a new message 1.
+	retryAfter = time.Second
+	// FreshFor bounds how far a message 1's timestamp may be from the
+	// server's clock for its IP packet to be passed on.
+	FreshFor = time.Minute
+)
+
+// Tests shorten these. Each session and server copies them when it
+// starts, so a change never races with one that is running.
+var (
+	rekeyAfter = RekeyAfter
+	freshFor   = FreshFor
+)
+
+// Target says how to reach a Mamba server.
+type Target struct {
+	// Addr is the server's UDP address, host:port.
+	Addr string
+	// ServerKey is the server's Mamba public key.
+	ServerKey Key
+	// Key is this device's Mamba private key.
+	Key Key
+}
+
+// Dial runs the handshake and returns the session. If d.Early is set, the
+// packet it returns rides in the handshake's first message, so it reaches
+// the server one round trip sooner.
+func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, error) {
+	host, port, err := net.SplitHostPort(t.Addr)
+	if err != nil {
+		return nil, fmt.Errorf("mamba: %w", err)
+	}
+	pn, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return nil, fmt.Errorf("mamba: bad port %q", port)
+	}
+	me, err := dhKey(t.Key)
+	if err != nil {
+		return nil, err
+	}
+	addrs, err := d.Resolve(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("mamba: %w", err)
+	}
+	var lastErr error
+	for _, a := range addrs {
+		if err := d.Guard(a); err != nil {
+			lastErr = err
+			continue
+		}
+		raddr := netip.AddrPortFrom(a, uint16(pn))
+		conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(raddr))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		s := &clientSession{
+			conn:   conn,
+			server: t.ServerKey,
+			me:     me,
+			myMac:  newMacKey(Key(me.Public)),
+			srvMac: newMacKey(t.ServerKey),
+			shape:  d.Shape,
+			peer:   t.Addr,
+			rekey:  rekeyAfter,
+			under:  a,
+			in:     make(chan *[]byte, 256),
+			done:   make(chan struct{}),
+		}
+		var early []byte
+		if d.Early != nil {
+			early = d.Early()
+		}
+		if err := s.handshake(ctx, early); err != nil {
+			conn.Close()
+			lastErr = err
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		s.start()
+		return s, nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no address")
+	}
+	return nil, fmt.Errorf("mamba: %w", lastErr)
+}
+
+type clientSession struct {
+	conn          *net.UDPConn
+	server        Key
+	me            noise.DHKey
+	myMac, srvMac macKey
+	shape         shape.Policy
+	peer          string
+	under         netip.Addr
+	params        tunnel.Params
+	rekey         time.Duration
+
+	cur, prev atomic.Pointer[keys]
+	sent      atomic.Uint64 // data packets sent, for shaping
+	lastSend  atomic.Int64
+	lastRecv  atomic.Int64
+
+	mu       sync.Mutex
+	pending  *noise.HandshakeState
+	pendAt   time.Time
+	pendHold []byte // early packet that did not fit into message 1
+
+	in        chan *[]byte
+	done      chan struct{}
+	closeOnce sync.Once
+	err       atomic.Value // error
+}
+
+// newInit builds a message 1. early, if it fits, goes inside.
+func (s *clientSession) newInit(early []byte) (*noise.HandshakeState, []byte, bool, error) {
+	hs, err := noise.NewHandshakeState(noise.Config{
+		CipherSuite:   suite,
+		Pattern:       noise.HandshakeIK,
+		Initiator:     true,
+		Prologue:      prologue,
+		StaticKeypair: s.me,
+		PeerStatic:    s.server[:],
+	})
+	if err != nil {
+		return nil, nil, false, err
+	}
+	payload := make([]byte, msg1Header, msg1Header+len(early)+shape.Default.MaxPad)
+	payload[0] = version
+	binary.BigEndian.PutUint64(payload[1:], uint64(time.Now().UnixNano()))
+	// Keep message 1 inside a 1500-byte path with IPv6 underneath.
+	fits := len(early) > 0 && msg1Min+len(early)+48 <= 1500
+	if fits {
+		payload = append(payload, early...)
+	}
+	if s.shape.Active(0) {
+		payload = append(payload, make([]byte, s.shape.PadLen(len(payload), 1500-48-msg1Min+msg1Header))...)
+	}
+	msg, _, _, err := hs.WriteMessage(make([]byte, 0, msg1Min+len(payload)), payload)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return hs, s.srvMac.seal(msg), fits, nil
+}
+
+// finish completes a handshake from a message 2 and returns the new keys
+// and the payload.
+func (s *clientSession) finish(hs *noise.HandshakeState, pkt []byte) (*keys, []byte, bool) {
+	body, ok := s.myMac.open(pkt)
+	if !ok || len(pkt) < msg2Min {
+		return nil, nil, false
+	}
+	payload, send, recv, err := hs.ReadMessage(nil, body)
+	if err != nil || send == nil {
+		return nil, nil, false
+	}
+	return &keys{send: send.Cipher(), recv: recv.Cipher(), born: time.Now().UnixNano()}, payload, true
+}
+
+// handshake brings the session up: message 1, retried with a fresh one
+// each second, until a message 2 answers it.
+func (s *clientSession) handshake(ctx context.Context, early []byte) error {
+	var sent []*noise.HandshakeState
+	buf := make([]byte, maxPacket)
+	for {
+		hs, msg, fits, err := s.newInit(early)
+		if err != nil {
+			return err
+		}
+		if !fits && len(early) > 0 {
+			s.pendHold = early
+		}
+		// Answers to the last two attempts count, in case the
+		// round trip is longer than the retry.
+		sent = append(sent, hs)
+		if len(sent) > 2 {
+			sent = sent[1:]
+		}
+		if _, err := s.conn.Write(msg); err != nil {
+			return err
+		}
+		deadline := time.Now().Add(retryAfter)
+		if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+			deadline = d
+		}
+		s.conn.SetReadDeadline(deadline)
+		for {
+			n, err := s.conn.Read(buf)
+			if err != nil {
+				if ne, ok := err.(net.Error); ok && ne.Timeout() {
+					break
+				}
+				return err
+			}
+			for _, h := range sent {
+				k, payload, ok := s.finish(h, buf[:n])
+				if !ok {
+					continue
+				}
+				var p tunnel.Params
+				if err := json.Unmarshal(payload, &p); err != nil || len(p.Addresses) == 0 {
+					return errors.New("server sent bad session parameters")
+				}
+				if p.MTU <= 0 {
+					p.MTU = tunnel.DefaultMTU
+				}
+				s.params = p
+				s.conn.SetReadDeadline(time.Time{})
+				s.cur.Store(k)
+				now := time.Now().UnixNano()
+				s.lastRecv.Store(now)
+				return nil
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+}
+
+func (s *clientSession) start() {
+	// The first data packet tells the server the client has the new
+	// keys; until then the server answers with the old ones.
+	if s.pendHold != nil {
+		s.WritePacket(s.pendHold)
+		s.pendHold = nil
+	} else {
+		s.send(nil)
+	}
+	go s.readLoop()
+	go s.timers()
+}
+
+func (s *clientSession) fail(err error) {
+	s.closeOnce.Do(func() {
+		s.err.Store(err)
+		close(s.done)
+		s.conn.Close()
+	})
+}
+
+func (s *clientSession) readLoop() {
+	buf := make([]byte, maxPacket)
+	for {
+		n, err := s.conn.Read(buf)
+		if err != nil {
+			s.fail(err)
+			return
+		}
+		pkt := buf[:n]
+		if s.receive(pkt) {
+			continue
+		}
+		// Not data under any current key: maybe the answer to a
+		// rekey.
+		s.mu.Lock()
+		hs := s.pending
+		s.mu.Unlock()
+		if hs == nil {
+			continue
+		}
+		if k, _, ok := s.finish(hs, pkt); ok {
+			s.mu.Lock()
+			s.pending = nil
+			s.mu.Unlock()
+			if old := s.cur.Load(); old != nil {
+				s.prev.Store(old)
+			}
+			s.cur.Store(k)
+			s.lastRecv.Store(time.Now().UnixNano())
+			s.send(nil) // confirms the new keys to the server
+		}
+	}
+}
+
+func (s *clientSession) receive(pkt []byte) bool {
+	for _, k := range []*keys{s.cur.Load(), s.prev.Load()} {
+		if k == nil {
+			continue
+		}
+		bp := bufs.Get().(*[]byte)
+		pt, n, ok := k.open((*bp)[:0], pkt)
+		if !ok {
+			bufs.Put(bp)
+			continue
+		}
+		k.window.accept(n)
+		s.lastRecv.Store(time.Now().UnixNano())
+		if l := ipLen(pt); l > 0 {
+			*bp = pt[:l]
+			select {
+			case s.in <- bp:
+				return true
+			default:
+			}
+		}
+		bufs.Put(bp)
+		return true
+	}
+	return false
+}
+
+func (s *clientSession) timers() {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-t.C:
+		}
+		now := time.Now()
+		if now.Sub(time.Unix(0, s.lastRecv.Load())) > DeadAfter {
+			s.fail(errors.New("mamba: no answer from the server"))
+			return
+		}
+		if now.Sub(time.Unix(0, s.lastSend.Load())) >= KeepaliveAfter {
+			s.send(nil)
+		}
+		cur := s.cur.Load()
+		s.mu.Lock()
+		due := now.Sub(time.Unix(0, cur.born)) >= s.rekey &&
+			(s.pending == nil || now.Sub(s.pendAt) >= 5*time.Second)
+		s.mu.Unlock()
+		if due {
+			hs, msg, _, err := s.newInit(nil)
+			if err != nil {
+				continue
+			}
+			s.mu.Lock()
+			s.pending, s.pendAt = hs, now
+			s.mu.Unlock()
+			s.conn.Write(msg)
+		}
+	}
+}
+
+// send seals pt (an IP packet, or nothing for a keepalive) and sends it.
+func (s *clientSession) send(pt []byte) error {
+	k := s.cur.Load()
+	n := atomic.AddUint64(&k.sendCtr, 1) - 1
+	if len(pt) > 0 {
+		if seq := s.sent.Add(1) - 1; s.shape.Active(seq) {
+			pt = append(slices.Clip(pt), make([]byte, s.shape.PadLen(len(pt), s.params.MTU))...)
+		}
+	}
+	bp := bufs.Get().(*[]byte)
+	_, err := s.conn.Write(k.seal((*bp)[:0], n, pt))
+	bufs.Put(bp)
+	s.lastSend.Store(time.Now().UnixNano())
+	return err
+}
+
+func (s *clientSession) ReadPacket(b []byte) (int, error) {
+	select {
+	case bp := <-s.in:
+		n := copy(b, *bp)
+		bufs.Put(bp)
+		return n, nil
+	case <-s.done:
+		if err, ok := s.err.Load().(error); ok && err != nil {
+			return 0, err
+		}
+		return 0, tunnel.ErrClosed
+	}
+}
+
+func (s *clientSession) WritePacket(b []byte) ([]byte, error) {
+	select {
+	case <-s.done:
+		return nil, tunnel.ErrClosed
+	default:
+	}
+	return nil, s.send(b)
+}
+
+func (s *clientSession) Params() tunnel.Params { return s.params }
+func (s *clientSession) Transport() string     { return "mamba" }
+func (s *clientSession) Peer() string          { return s.peer }
+func (s *clientSession) Underlay() netip.Addr  { return s.under }
+func (s *clientSession) Close() error {
+	s.fail(tunnel.ErrClosed)
+	return nil
+}

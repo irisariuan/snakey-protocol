@@ -1,0 +1,169 @@
+#!/bin/sh
+# End-to-end test over real interfaces. Needs Linux, root, iproute2, ping
+# and (optionally) iperf3.
+#
+# It builds two network namespaces joined by a virtual cable, runs a snakey
+# server in one and a snakey client in the other, and sends real traffic
+# through the tunnel on each transport.
+#
+#   scripts/e2e.sh [path-to-snakey-binary]
+set -eu
+
+BIN=${1:-}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+WORK=$(mktemp -d)
+S=snakey-e2e-srv
+C=snakey-e2e-cli
+PIDS=""
+
+cleanup() {
+	for p in $PIDS; do kill "$p" 2>/dev/null || true; done
+	sleep 0.3
+	ip netns del $S 2>/dev/null || true
+	ip netns del $C 2>/dev/null || true
+	rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+if [ -z "$BIN" ]; then
+	BIN=$WORK/snakey
+	(cd "$ROOT" && go build -o "$BIN" ./cmd/snakey)
+fi
+
+ip netns del $S 2>/dev/null || true
+ip netns del $C 2>/dev/null || true
+ip netns add $S
+ip netns add $C
+ip link add e2e-s netns $S type veth peer name e2e-c netns $C
+ip -n $S addr add 172.31.0.1/24 dev e2e-s
+ip -n $C addr add 172.31.0.2/24 dev e2e-c
+ip -n $S link set e2e-s up
+ip -n $C link set e2e-c up
+ip -n $S link set lo up
+ip -n $C link set lo up
+# A stand-in for the network behind the server.
+ip -n $S addr add 192.168.77.1/24 dev lo
+
+cd "$WORK"
+SPIN=$("$BIN" keygen -name server | sed -n 's/^pin: //p')
+CPIN=$("$BIN" keygen -name phone | sed -n 's/^pin: //p')
+KNOCK=$("$BIN" knockkey)
+
+cat > server.json <<EOF
+{
+  "identity": {"cert": "server.crt", "key": "server.key"},
+  "knock_key": "$KNOCK",
+  "quic_listen": "172.31.0.1:443",
+  "ws_listen": "172.31.0.1:8443",
+  "ws_path": "/e2e-secret-path",
+  "ws_tls": true,
+  "addresses": ["10.99.0.1/24"],
+  "routes": ["10.99.0.0/24", "192.168.77.0/24"],
+  "dns": ["10.99.0.1"],
+  "devices": [{"name": "phone", "pin": "$CPIN", "addresses": ["10.99.0.2"]}]
+}
+EOF
+
+client_config() { # $1 = transport
+	cat > client.json <<EOF
+{
+  "identity": {"cert": "phone.crt", "key": "phone.key"},
+  "server_pin": "$SPIN",
+  "transports": ["$1"],
+  "quic": {"addr": "172.31.0.1:443", "server_name": "snakey.test", "knock_key": "$KNOCK"},
+  "ws": {"url": "wss://172.31.0.1:8443/e2e-secret-path", "pin_outer": true}
+}
+EOF
+}
+
+ip netns exec $S "$BIN" server -config server.json 2> server.log &
+SPID=$!
+PIDS="$PIDS $SPID"
+sleep 1
+
+fail() { echo "FAIL: $*"; echo "--- server log"; cat server.log; echo "--- client log"; cat client.log 2>/dev/null || true; exit 1; }
+
+for T in quic ws; do
+	echo "== transport: $T"
+	client_config $T
+	ip netns exec $C "$BIN" client -config client.json 2> client.log &
+	CPID=$!
+	PIDS="$PIDS $CPID"
+	i=0
+	until grep -q "tunnel up" client.log 2>/dev/null; do
+		i=$((i + 1))
+		[ $i -lt 100 ] || fail "$T: the tunnel did not come up"
+		sleep 0.1
+	done
+	grep -q "transport=$T" client.log || fail "$T: wrong transport in use"
+
+	ip netns exec $C ping -c 3 -W 2 -q 10.99.0.1 >/dev/null || fail "$T: ping to the server's tunnel address"
+	ip netns exec $C ping -c 3 -W 2 -q 192.168.77.1 >/dev/null || fail "$T: ping to the network behind the server"
+	# A full-MTU packet with "don't fragment" must pass: 1252 + 28 = 1280.
+	ip netns exec $C ping -c 2 -W 2 -q -M do -s 1252 192.168.77.1 >/dev/null || fail "$T: full-MTU packet"
+	# One byte more must be refused locally (the interface MTU is 1280).
+	if ip netns exec $C ping -c 1 -W 1 -q -M do -s 1253 192.168.77.1 >/dev/null 2>&1; then
+		fail "$T: a packet above the MTU passed"
+	fi
+	echo "   ping ok (tunnel address, routed network, full MTU)"
+
+	if command -v iperf3 >/dev/null; then
+		ip netns exec $S iperf3 -s -1 -B 192.168.77.1 >/dev/null 2>&1 &
+		PIDS="$PIDS $!"
+		sleep 0.5
+		ip netns exec $C iperf3 -c 192.168.77.1 -t 3 -f m 2>&1 | awk '/receiver/ {print "   TCP through the tunnel: " $7 " " $8}' || fail "$T: iperf3"
+	fi
+
+	kill $CPID
+	wait $CPID 2>/dev/null || true
+	# After the client leaves, its routes must be gone.
+	if ip -n $C route | grep -q 192.168.77; then fail "$T: routes left behind"; fi
+done
+
+# Whole-device mode: the server advertises a default route. The client must
+# keep reaching the server outside the tunnel and send everything else in.
+echo "== default route through the tunnel"
+kill $SPID
+wait $SPID 2>/dev/null || true
+sed -i 's|"routes": .*|"routes": ["0.0.0.0/0"],|' server.json
+ip netns exec $S "$BIN" server -config server.json 2> server.log &
+PIDS="$PIDS $!"
+sleep 1
+client_config quic
+ip netns exec $C "$BIN" client -config client.json 2> client.log &
+CPID=$!
+PIDS="$PIDS $CPID"
+i=0
+until grep -q "tunnel up" client.log 2>/dev/null; do
+	i=$((i + 1))
+	[ $i -lt 100 ] || fail "default route: the tunnel did not come up"
+	sleep 0.1
+done
+ip -n $C route get 172.31.0.1 | grep -q "dev e2e-c" || fail "default route: the server is no longer reached directly"
+ip -n $C route get 8.8.8.8 | grep -q "dev snakey0" || fail "default route: other traffic does not enter the tunnel"
+ip netns exec $C ping -c 3 -W 2 -q 192.168.77.1 >/dev/null || fail "default route: ping"
+# The tunnel must survive its own routes for longer than a keepalive.
+sleep 2
+ip netns exec $C ping -c 2 -W 2 -q 192.168.77.1 >/dev/null || fail "default route: ping after a pause"
+kill $CPID
+wait $CPID 2>/dev/null || true
+if ip -n $C route | grep -q "172.31.0.1 "; then fail "default route: the host route was left behind"; fi
+echo "   ok"
+
+# The fast path must be silent to a stranger: a plain UDP probe gets no reply.
+if command -v python3 >/dev/null; then
+	ip netns exec $C python3 - <<'EOF' || fail "the fast path answered a stranger"
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(1)
+for probe in (b"\x00" * 1200, b"\xc0\x00\x00\x00\x01\x08" + b"A" * 8 + b"\x08" + b"B" * 8 + b"\x00" * 1180):
+    s.sendto(probe, ("172.31.0.1", 443))
+    try:
+        s.recvfrom(2000)
+        sys.exit(1)
+    except socket.timeout:
+        pass
+EOF
+	echo "== fast path silent to probes: ok"
+fi
+echo "PASS"

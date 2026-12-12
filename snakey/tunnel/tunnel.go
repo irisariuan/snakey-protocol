@@ -1,0 +1,218 @@
+// Package tunnel has the parts both transports share: the Session a
+// transport hands back, the Device packets come from and go to, the pump
+// between the two, and the server-side router that sends each packet to the
+// right device.
+package tunnel
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/netip"
+
+	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/shape"
+)
+
+// DefaultMTU is the tunnel MTU when none is configured. 1280 is the
+// smallest MTU IPv6 allows, and RFC 9484 §7.2 requires at least that much
+// when the tunnel carries IPv6.
+const DefaultMTU = 1280
+
+// MaxMTU bounds the configurable tunnel MTU.
+const MaxMTU = 9000
+
+// Params is what a server tells a client when a session starts.
+type Params struct {
+	// Addresses are the tunnel addresses assigned to the client.
+	Addresses []netip.Prefix
+	// Routes are the networks reachable through the tunnel.
+	Routes []netip.Prefix
+	// DNS are resolvers the client should use inside the tunnel.
+	DNS []netip.Addr
+	// MTU is the largest IP packet the tunnel carries.
+	MTU int
+}
+
+// Session is one established tunnel, on either transport.
+type Session interface {
+	// ReadPacket reads the next IP packet from the peer into b.
+	ReadPacket(b []byte) (int, error)
+	// WritePacket sends one IP packet to the peer. If the packet cannot
+	// be carried, it may return an ICMP packet that the caller should
+	// hand back to the packet's sender. WritePacket may modify b.
+	WritePacket(b []byte) (icmp []byte, err error)
+	// Params returns the session's parameters. On a server they describe
+	// the client.
+	Params() Params
+	// Transport names the transport: "quic" or "ws".
+	Transport() string
+	// Peer names the other side: the device name on a server, the server
+	// address on a client.
+	Peer() string
+	// Underlay is the address the session's outer connection goes to, if
+	// known. A client must keep reaching it outside the tunnel.
+	Underlay() netip.Addr
+	Close() error
+}
+
+// Device is where tunnelled packets come from and go to: normally a TUN
+// interface. Read and Write each carry exactly one IP packet.
+type Device interface {
+	Read(b []byte) (int, error)
+	Write(b []byte) (int, error)
+	Close() error
+}
+
+// Pump copies packets between a device and a session until either side
+// fails or ctx ends. It is the whole data path of a client.
+func Pump(parent context.Context, dev Device, s Session) error {
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	mtu := s.Params().MTU
+	if mtu <= 0 {
+		mtu = DefaultMTU
+	}
+	go func() {
+		buf := make([]byte, MaxMTU+64)
+		for {
+			n, err := dev.Read(buf)
+			if err != nil {
+				cancel(fmt.Errorf("device read: %w", err))
+				return
+			}
+			if n == 0 || n > mtu {
+				continue
+			}
+			icmp, err := s.WritePacket(buf[:n])
+			if err != nil {
+				cancel(fmt.Errorf("tunnel write: %w", err))
+				return
+			}
+			if len(icmp) > 0 {
+				dev.Write(icmp)
+			}
+		}
+	}()
+	go func() {
+		buf := make([]byte, MaxMTU+64)
+		for {
+			n, err := s.ReadPacket(buf)
+			if err != nil {
+				cancel(fmt.Errorf("tunnel read: %w", err))
+				return
+			}
+			if n == 0 {
+				continue
+			}
+			if _, err := dev.Write(buf[:n]); err != nil {
+				cancel(fmt.Errorf("device write: %w", err))
+				return
+			}
+		}
+	}()
+	<-ctx.Done()
+	// Closing the session ends the tunnel-side loop. The device belongs
+	// to the caller; its Close ends the device-side loop.
+	s.Close()
+	if parent.Err() != nil {
+		return nil
+	}
+	return context.Cause(ctx)
+}
+
+// Addrs returns the source and destination address of an IP packet.
+func Addrs(pkt []byte) (src, dst netip.Addr, ok bool) {
+	if len(pkt) < 20 {
+		return src, dst, false
+	}
+	switch pkt[0] >> 4 {
+	case 4:
+		return netip.AddrFrom4([4]byte(pkt[12:16])), netip.AddrFrom4([4]byte(pkt[16:20])), true
+	case 6:
+		if len(pkt) < 40 {
+			return src, dst, false
+		}
+		return netip.AddrFrom16([16]byte(pkt[8:24])), netip.AddrFrom16([16]byte(pkt[24:40])), true
+	}
+	return src, dst, false
+}
+
+// ErrClosed is returned by a closed session or router.
+var ErrClosed = io.ErrClosedPipe
+
+// Endpoint is what a server-side transport needs to know to accept
+// sessions. Both transports take the same one.
+type Endpoint struct {
+	// Identity is the server's key pair.
+	Identity tls.Certificate
+	// Allow lists the devices that may connect.
+	Allow *auth.AllowList
+	// Lookup returns the session parameters of an allowed device.
+	Lookup func(dev auth.Device) (Params, bool)
+	// Gateways are the server's own tunnel addresses, at most one per IP
+	// version.
+	Gateways []netip.Addr
+	// MTU is the tunnel MTU. 0 means DefaultMTU.
+	MTU int
+	// Shape is the start-of-connection padding policy.
+	Shape shape.Policy
+	// Serve is called with each new session and should block until the
+	// session ends. Usually it is (*Router).Serve.
+	Serve func(Session) error
+	Log   *slog.Logger
+}
+
+// Logger returns the endpoint's logger, or the default one.
+func (e *Endpoint) Logger() *slog.Logger {
+	if e.Log != nil {
+		return e.Log
+	}
+	return slog.Default()
+}
+
+// Gateway returns the server's tunnel address of the same IP version as a.
+func (e *Endpoint) Gateway(a netip.Addr) (netip.Addr, bool) {
+	for _, g := range e.Gateways {
+		if g.Unmap().Is4() == a.Unmap().Is4() {
+			return g.Unmap(), true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+// Identify maps the peer's TLS state to an allowed device and its session
+// parameters.
+func (e *Endpoint) Identify(cs tls.ConnectionState) (auth.Device, Params, error) {
+	pin, err := auth.PeerPin(cs)
+	if err != nil {
+		return auth.Device{}, Params{}, err
+	}
+	dev, ok := e.Allow.Lookup(pin)
+	if !ok {
+		return auth.Device{}, Params{}, errors.New("tunnel: unknown device")
+	}
+	p, ok := e.Lookup(dev)
+	if !ok || len(p.Addresses) == 0 {
+		return auth.Device{}, Params{}, fmt.Errorf("tunnel: device %q has no tunnel address", dev.Name)
+	}
+	p.MTU = e.MTU
+	if p.MTU <= 0 {
+		p.MTU = DefaultMTU
+	}
+	return dev, p, nil
+}
+
+// Dialer is what a client-side transport needs to know to connect.
+type Dialer struct {
+	// Identity is the device's key pair.
+	Identity tls.Certificate
+	// ServerPin is the pin of the only server key the client accepts.
+	ServerPin string
+	// Shape is the start-of-connection padding policy.
+	Shape shape.Policy
+	Log   *slog.Logger
+}

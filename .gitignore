@@ -1,0 +1,3 @@
+# the built program, not the snakey/ source directory
+/cmd/snakey/snakey
+*.key

@@ -1,0 +1,467 @@
+// Package transport is snakey's fast path: HTTP/3 over QUIC carrying IP
+// packets with MASQUE CONNECT-IP (RFC 9484) in unreliable QUIC datagrams.
+// It also holds Dial, which tries the configured transports in order.
+package transport
+
+import (
+	"cmp"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	connectip "github.com/quic-go/connect-ip-go"
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
+	"github.com/yosida95/uritemplate/v3"
+
+	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/shape"
+	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
+)
+
+// Path is the path of the CONNECT-IP request. It is the well-known form
+// from RFC 9484 §3 with no variables: snakey tunnels all traffic, it does
+// not ask for one target.
+const Path = "/.well-known/masque/ip/*/*/"
+
+// datagramOverhead is the room left between the tunnel MTU and the QUIC
+// packet size: a short header with a 20-byte connection ID, the packet
+// number, the AEAD tag, the DATAGRAM frame header and the HTTP Datagram
+// prefix come to under 50 bytes.
+const datagramOverhead = 80
+
+const setupTimeout = 10 * time.Second
+
+func quicConfig(mtu int) *quic.Config {
+	return &quic.Config{
+		EnableDatagrams: true,
+		// Start with packets big enough for a full tunnel MTU, so the
+		// tunnel never has to wait for path MTU discovery. The path
+		// must carry UDP payloads of this size.
+		InitialPacketSize: uint16(mtu + datagramOverhead),
+		KeepAlivePeriod:   15 * time.Second,
+		MaxIdleTimeout:    45 * time.Second,
+		Allow0RTT:         false,
+	}
+}
+
+// fastSession is a tunnel.Session over one CONNECT-IP stream.
+type fastSession struct {
+	conn     *connectip.Conn
+	params   tunnel.Params
+	peer     string
+	underlay netip.Addr
+	policy   shape.Policy
+	// chaff[0] is the IPv4 source and destination for chaff, chaff[1]
+	// the IPv6 one. Invalid addresses mean no chaff for that version.
+	chaff [2][2]netip.Addr
+	sent  atomic.Uint64
+
+	closeOnce sync.Once
+	closeFn   func()
+}
+
+func (s *fastSession) Params() tunnel.Params { return s.params }
+func (s *fastSession) Transport() string     { return "quic" }
+func (s *fastSession) Peer() string          { return s.peer }
+func (s *fastSession) Underlay() netip.Addr  { return s.underlay }
+
+func (s *fastSession) ReadPacket(b []byte) (int, error) {
+	for {
+		n, err := s.conn.ReadPacket(b)
+		if err != nil {
+			return 0, err
+		}
+		if shape.IsChaff(b[:n]) {
+			continue
+		}
+		return n, nil
+	}
+}
+
+func (s *fastSession) WritePacket(b []byte) ([]byte, error) {
+	v6 := len(b) > 0 && b[0]>>4 == 6
+	icmp, err := s.conn.WritePacket(b)
+	if err != nil {
+		return nil, err
+	}
+	if seq := s.sent.Add(1) - 1; s.policy.Active(seq) {
+		pair := s.chaff[0]
+		if v6 {
+			pair = s.chaff[1]
+		}
+		if pair[0].IsValid() && pair[1].IsValid() {
+			for range s.policy.ChaffCount() {
+				s.conn.WritePacket(shape.MakeChaff(pair[0], pair[1], shape.ChaffSize(v6, s.params.MTU)))
+			}
+		}
+	}
+	return icmp, nil
+}
+
+func (s *fastSession) Close() error {
+	s.closeOnce.Do(func() {
+		s.conn.Close()
+		if s.closeFn != nil {
+			s.closeFn()
+		}
+	})
+	return nil
+}
+
+// FastServer is a running fast-path listener.
+type FastServer struct {
+	udp  *net.UDPConn
+	kc   *knockConn
+	tr   *quic.Transport
+	h3   *http3.Server
+	done chan struct{}
+}
+
+// Addr returns the UDP address the server listens on.
+func (s *FastServer) Addr() net.Addr { return s.udp.LocalAddr() }
+
+// Dropped returns how many packets the knock filter has dropped.
+func (s *FastServer) Dropped() uint64 { return s.kc.dropped.Load() }
+
+// Close stops the listener and every session on it.
+func (s *FastServer) Close() error {
+	s.h3.Close()
+	s.tr.Close()
+	return s.udp.Close()
+}
+
+// ListenFast starts the fast path on a UDP address.
+func ListenFast(addr string, knock [32]byte, ep *tunnel.Endpoint) (*FastServer, error) {
+	uaddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	udp, err := net.ListenUDP("udp", uaddr)
+	if err != nil {
+		return nil, err
+	}
+	kc := newKnockConn(udp, knock)
+	// No StatelessResetKey: the server must not answer packets of
+	// connections it does not know.
+	tr := &quic.Transport{Conn: kc}
+	tlsConf := http3.ConfigureTLSConfig(tlsServer(ep))
+	ln, err := tr.ListenEarly(tlsConf, quicConfig(maxMTU(ep)))
+	if err != nil {
+		udp.Close()
+		return nil, err
+	}
+	s := &FastServer{udp: udp, kc: kc, tr: tr, done: make(chan struct{})}
+	s.h3 = &http3.Server{
+		Handler:         fastHandler{ep: ep},
+		EnableDatagrams: true,
+	}
+	go func() {
+		defer close(s.done)
+		s.h3.ServeListener(ln)
+	}()
+	return s, nil
+}
+
+// maxMTU is the tunnel MTU the listener sizes its QUIC packets for.
+// Per-device MTUs above it are not supported on the fast path.
+func maxMTU(ep *tunnel.Endpoint) int {
+	if ep.MTU > 0 {
+		return ep.MTU
+	}
+	return tunnel.DefaultMTU
+}
+
+type fastHandler struct{ ep *tunnel.Endpoint }
+
+func (h fastHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	log := h.ep.Logger()
+	if r.TLS == nil {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	dev, params, err := h.ep.Identify(*r.TLS)
+	if err != nil {
+		// Unreachable in practice: the TLS handshake already refused
+		// unknown keys. Kept so that a device removed between the
+		// handshake and the request gets nothing.
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	tmpl, err := uritemplate.New("https://" + r.Host + Path)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	req, err := connectip.ParseProxyRequest(r, tmpl)
+	if err != nil {
+		status := http.StatusBadRequest
+		if perr, ok := errors.AsType[*connectip.ProxyRequestParseError](err); ok {
+			status = perr.HTTPStatus
+		}
+		w.WriteHeader(status)
+		return
+	}
+	var proxy connectip.Proxy
+	conn, err := proxy.Proxy(w, req)
+	if err != nil {
+		log.Warn("fast path: proxying failed", "device", dev.Name, "err", err)
+		return
+	}
+	if err := conn.AssignAddresses(params.Addresses); err != nil {
+		log.Warn("fast path: assigning addresses failed", "device", dev.Name, "err", err)
+		conn.Close()
+		return
+	}
+	if err := conn.AdvertiseRoute(ipRoutes(params.Routes)); err != nil {
+		log.Warn("fast path: advertising routes failed", "device", dev.Name, "err", err)
+		conn.Close()
+		return
+	}
+	if len(params.DNS) > 0 {
+		if err := conn.SendDNSConfiguration(dnsConfig(params.DNS)); err != nil {
+			log.Warn("fast path: sending DNS failed", "device", dev.Name, "err", err)
+		}
+	}
+	s := &fastSession{conn: conn, params: params, peer: dev.Name, policy: h.ep.Shape}
+	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
+		s.underlay = ap.Addr().Unmap()
+	}
+	for _, p := range params.Addresses {
+		i := 0
+		if p.Addr().Unmap().Is6() {
+			i = 1
+		}
+		if gw, ok := h.ep.Gateway(p.Addr()); ok && !s.chaff[i][0].IsValid() {
+			s.chaff[i] = [2]netip.Addr{gw, p.Addr().Unmap()}
+		}
+	}
+	log.Info("session up", "device", dev.Name, "transport", "quic", "from", r.RemoteAddr)
+	err = h.ep.Serve(s)
+	log.Info("session down", "device", dev.Name, "transport", "quic", "reason", err)
+}
+
+func tlsServer(ep *tunnel.Endpoint) *tls.Config {
+	return auth.ServerTLS(ep.Identity, ep.Allow)
+}
+
+// ipRoutes converts prefixes to the address ranges CONNECT-IP advertises.
+// RFC 9484 §4.7.3 requires the ranges in one capsule to be ordered by IP
+// version and then by address, and not to overlap, so prefixes that lie
+// inside another one are folded into it.
+func ipRoutes(prefixes []netip.Prefix) []connectip.IPRoute {
+	sorted := make([]netip.Prefix, 0, len(prefixes))
+	for _, p := range prefixes {
+		sorted = append(sorted, netip.PrefixFrom(p.Addr().Unmap(), p.Bits()).Masked())
+	}
+	slices.SortFunc(sorted, func(a, b netip.Prefix) int {
+		if c := cmp.Compare(a.Addr().BitLen(), b.Addr().BitLen()); c != 0 {
+			return c
+		}
+		if c := a.Addr().Compare(b.Addr()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Bits(), b.Bits())
+	})
+	var routes []connectip.IPRoute
+	for _, p := range sorted {
+		// After sorting, a prefix overlaps an earlier one only by
+		// lying inside it.
+		if n := len(routes); n > 0 && routes[n-1].StartIP.BitLen() == p.Addr().BitLen() &&
+			p.Addr().Compare(routes[n-1].EndIP) <= 0 {
+			continue
+		}
+		routes = append(routes, connectip.IPRoute{StartIP: p.Addr(), EndIP: lastAddr(p)})
+	}
+	return routes
+}
+
+func lastAddr(p netip.Prefix) netip.Addr {
+	b := p.Addr().AsSlice()
+	for i := p.Bits(); i < len(b)*8; i++ {
+		b[i/8] |= 1 << (7 - i%8)
+	}
+	a, _ := netip.AddrFromSlice(b)
+	return a
+}
+
+func dnsConfig(servers []netip.Addr) []connectip.DNSConfiguration {
+	var ns connectip.DNSNameserver
+	ns.ServicePriority = 1
+	for _, a := range servers {
+		if a = a.Unmap(); a.Is4() {
+			ns.IPv4Addresses = append(ns.IPv4Addresses, a)
+		} else {
+			ns.IPv6Addresses = append(ns.IPv6Addresses, a)
+		}
+	}
+	// The root domain as the only internal domain means: use these
+	// resolvers for every name.
+	return []connectip.DNSConfiguration{{Nameservers: []connectip.DNSNameserver{ns}, InternalDomains: []string{""}}}
+}
+
+// FastTarget says where the fast path of a server is.
+type FastTarget struct {
+	// Addr is the server's host:port on UDP.
+	Addr string
+	// ServerName is sent as TLS SNI and as the HTTP authority. If empty,
+	// the host of Addr is used.
+	ServerName string
+	// Knock is the knock secret shared with the server.
+	Knock [32]byte
+	// MTU is the tunnel MTU; it must match the server's. 0 means
+	// tunnel.DefaultMTU.
+	MTU int
+}
+
+// DialFast opens a session on the fast path.
+func DialFast(ctx context.Context, t FastTarget, d *tunnel.Dialer) (tunnel.Session, error) {
+	host, port, err := net.SplitHostPort(t.Addr)
+	if err != nil {
+		return nil, fmt.Errorf("fast path: bad address %q: %w", t.Addr, err)
+	}
+	name := t.ServerName
+	if name == "" {
+		name = host
+	}
+	mtu := t.MTU
+	if mtu <= 0 {
+		mtu = tunnel.DefaultMTU
+	}
+	tlsConf, err := auth.ClientTLS(d.Identity, d.ServerPin, name, http3.NextProtoH3)
+	if err != nil {
+		return nil, err
+	}
+	raddr, err := net.ResolveUDPAddr("udp", t.Addr)
+	if err != nil {
+		return nil, err
+	}
+	udp, err := net.ListenUDP("udp", nil)
+	if err != nil {
+		return nil, err
+	}
+	tr := &quic.Transport{Conn: udp, ConnectionIDGenerator: knockGenerator{key: t.Knock}}
+	cleanup := func() {
+		tr.Close()
+		udp.Close()
+	}
+
+	tmpl, err := uritemplate.New("https://" + net.JoinHostPort(name, port) + Path)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	// The request's context lives as long as the session, so it must not
+	// be the caller's dial context. The dial context only cancels it
+	// until the session is up.
+	sctx, cancel := context.WithCancel(context.Background())
+	stop := context.AfterFunc(ctx, cancel)
+	fail := func(err error) (tunnel.Session, error) {
+		stop()
+		cancel()
+		cleanup()
+		if ctx.Err() != nil {
+			err = fmt.Errorf("fast path: %w", context.Cause(ctx))
+		}
+		return nil, err
+	}
+	req, err := connectip.NewRequest(sctx, tmpl)
+	if err != nil {
+		return fail(err)
+	}
+	ct := &connectip.Transport{
+		TLSClientConfig: tlsConf,
+		QUICConfig:      quicConfig(mtu),
+		DialAddr: func(ctx context.Context, _ string, tc *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+			return tr.Dial(ctx, raddr, tc, qc)
+		},
+	}
+	conn, rsp, err := ct.Dial(req)
+	if err != nil {
+		return fail(fmt.Errorf("fast path: %w", err))
+	}
+	if rsp != nil && (rsp.StatusCode < 200 || rsp.StatusCode > 299) {
+		conn.Close()
+		return fail(fmt.Errorf("fast path: server answered %d", rsp.StatusCode))
+	}
+
+	// The server sends the assigned addresses and the routes right after
+	// accepting the request.
+	wctx, wcancel := context.WithTimeout(sctx, setupTimeout)
+	defer wcancel()
+	assigned, err := conn.ReceiveAddressAssignment(wctx)
+	if err != nil {
+		conn.Close()
+		return fail(fmt.Errorf("fast path: no address assignment: %w", err))
+	}
+	routes, err := conn.Routes(wctx)
+	if err != nil {
+		conn.Close()
+		return fail(fmt.Errorf("fast path: no routes: %w", err))
+	}
+	if !stop() {
+		conn.Close()
+		return fail(context.Cause(ctx))
+	}
+
+	s := &fastSession{
+		conn:     conn,
+		peer:     t.Addr,
+		underlay: raddr.AddrPort().Addr().Unmap(),
+		policy:   d.Shape,
+		closeFn:  func() { cancel(); cleanup() },
+	}
+	s.params.MTU = mtu
+	for _, a := range assigned {
+		if !a.Rejected() {
+			s.params.Addresses = append(s.params.Addresses, a.IPPrefix)
+		}
+	}
+	if len(s.params.Addresses) == 0 {
+		s.Close()
+		return nil, errors.New("fast path: server assigned no address")
+	}
+	for _, r := range routes {
+		s.params.Routes = append(s.params.Routes, r.Prefixes()...)
+		// Chaff goes to an address inside a route, so the CONNECT-IP
+		// layer lets it through; the server drops it on arrival.
+		i := 0
+		if r.StartIP.Is6() {
+			i = 1
+		}
+		if s.chaff[i][1].IsValid() {
+			continue
+		}
+		for _, p := range s.params.Addresses {
+			if p.Addr().Is4() == r.StartIP.Is4() {
+				dst := r.StartIP
+				if n := dst.Next(); n.IsValid() && n.Compare(r.EndIP) <= 0 {
+					dst = n
+				}
+				s.chaff[i] = [2]netip.Addr{p.Addr(), dst}
+				break
+			}
+		}
+	}
+	// DNS arrives as a separate capsule and may come a moment later, or
+	// never if the server has none configured. Give it a short time.
+	dctx, dcancel := context.WithTimeout(sctx, 300*time.Millisecond)
+	if confs, err := conn.ReceiveDNSConfiguration(dctx); err == nil {
+		for _, c := range confs {
+			for _, ns := range c.Nameservers {
+				s.params.DNS = append(s.params.DNS, ns.IPv4Addresses...)
+				s.params.DNS = append(s.params.DNS, ns.IPv6Addresses...)
+			}
+		}
+	}
+	dcancel()
+	return s, nil
+}

@@ -1,0 +1,208 @@
+package main
+
+import (
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"path/filepath"
+
+	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/shape"
+	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
+)
+
+type identityConfig struct {
+	Cert string `json:"cert"`
+	Key  string `json:"key"`
+}
+
+func (c identityConfig) load(dir string) (tls.Certificate, error) {
+	if c.Cert == "" || c.Key == "" {
+		return tls.Certificate{}, errors.New("identity needs cert and key")
+	}
+	return tls.LoadX509KeyPair(rel(dir, c.Cert), rel(dir, c.Key))
+}
+
+// rel resolves a path from the config file relative to the config file.
+func rel(dir, p string) string {
+	if filepath.IsAbs(p) {
+		return p
+	}
+	return filepath.Join(dir, p)
+}
+
+type shapeConfig struct {
+	// Off turns start-of-connection padding off.
+	Off bool `json:"off,omitempty"`
+	// Packets, MaxChaff and MaxPad override the defaults when not zero.
+	Packets  int `json:"packets,omitempty"`
+	MaxChaff int `json:"max_chaff,omitempty"`
+	MaxPad   int `json:"max_pad,omitempty"`
+}
+
+func (c shapeConfig) policy() shape.Policy {
+	if c.Off {
+		return shape.Off
+	}
+	p := shape.Default
+	if c.Packets > 0 {
+		p.Packets = c.Packets
+	}
+	if c.MaxChaff > 0 {
+		p.MaxChaff = c.MaxChaff
+	}
+	if c.MaxPad > 0 {
+		p.MaxPad = c.MaxPad
+	}
+	return p
+}
+
+type deviceConfig struct {
+	Name string `json:"name"`
+	Pin  string `json:"pin"`
+	// Addresses are the device's tunnel addresses, one per IP version.
+	Addresses []netip.Addr `json:"addresses"`
+}
+
+type serverConfig struct {
+	Identity identityConfig `json:"identity"`
+	// KnockKey is the secret of the fast path's knock (snakey knockkey).
+	KnockKey string `json:"knock_key,omitempty"`
+	// QUICListen is the UDP address of the fast path, e.g. ":443".
+	// Empty turns the fast path off.
+	QUICListen string `json:"quic_listen,omitempty"`
+	// WSListen is the TCP address of the WebSocket transport, e.g.
+	// "127.0.0.1:8443" behind a Cloudflare Tunnel. Empty turns it off.
+	WSListen string `json:"ws_listen,omitempty"`
+	// WSPath is the path of the WebSocket. Make it long and random.
+	WSPath string `json:"ws_path,omitempty"`
+	// WSTLS serves the WebSocket over TLS with the server's own key,
+	// for use without a CDN. Leave false behind a CDN or a tunnel that
+	// already provides the outer TLS.
+	WSTLS bool `json:"ws_tls,omitempty"`
+	// TUN is the interface name. Empty lets the system pick.
+	TUN string `json:"tun,omitempty"`
+	// Addresses are the server's own tunnel addresses with the tunnel
+	// network's prefix length, e.g. "10.99.0.1/24".
+	Addresses []netip.Prefix `json:"addresses"`
+	// Routes are the networks devices reach through the tunnel. Empty
+	// means the tunnel network only.
+	Routes []netip.Prefix `json:"routes,omitempty"`
+	DNS    []netip.Addr   `json:"dns,omitempty"`
+	MTU    int            `json:"mtu,omitempty"`
+	Shape  shapeConfig    `json:"shape,omitempty"`
+
+	Devices []deviceConfig `json:"devices"`
+}
+
+type clientConfig struct {
+	Identity identityConfig `json:"identity"`
+	// ServerPin is the pin of the server's key.
+	ServerPin string `json:"server_pin"`
+	// Transports is the order to try: "quic", "ws". Empty means every
+	// configured transport, fast path first.
+	Transports []string `json:"transports,omitempty"`
+	QUIC       *struct {
+		Addr       string `json:"addr"`
+		ServerName string `json:"server_name,omitempty"`
+		KnockKey   string `json:"knock_key"`
+	} `json:"quic,omitempty"`
+	WS *struct {
+		URL string `json:"url"`
+		// PinOuter checks the outer TLS against server_pin instead of
+		// the public certificate authorities. Use it with a server
+		// that sets ws_tls, never with a CDN.
+		PinOuter bool `json:"pin_outer,omitempty"`
+	} `json:"ws,omitempty"`
+	TUN   string      `json:"tun,omitempty"`
+	MTU   int         `json:"mtu,omitempty"`
+	Shape shapeConfig `json:"shape,omitempty"`
+	// NoRoutes leaves the routing table alone: the interface gets its
+	// address and nothing else.
+	NoRoutes bool `json:"no_routes,omitempty"`
+}
+
+func loadConfig(path string, v any) (dir string, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	dec := json.NewDecoder(f)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return "", fmt.Errorf("%s: %w", path, err)
+	}
+	return filepath.Dir(path), nil
+}
+
+func checkMTU(mtu int) (int, error) {
+	if mtu == 0 {
+		return tunnel.DefaultMTU, nil
+	}
+	// 1372 keeps the fast path's QUIC packets within a 1500-byte
+	// Ethernet path with IPv6 underneath (1372 + 80 + 48).
+	if mtu < 576 || mtu > 1372 {
+		return 0, fmt.Errorf("mtu %d is outside 576..1372", mtu)
+	}
+	return mtu, nil
+}
+
+// build turns the server config into the pieces the transports use.
+func (c *serverConfig) build() (allow *auth.AllowList, lookup func(auth.Device) (tunnel.Params, bool), gateways []netip.Addr, routes []netip.Prefix, err error) {
+	if len(c.Addresses) == 0 {
+		return nil, nil, nil, nil, errors.New("addresses is empty")
+	}
+	var nets []netip.Prefix
+	for _, a := range c.Addresses {
+		gateways = append(gateways, a.Addr())
+		nets = append(nets, a.Masked())
+	}
+	routes = c.Routes
+	if len(routes) == 0 {
+		routes = nets
+	}
+	var devs []auth.Device
+	byPin := map[string]tunnel.Params{}
+	used := map[netip.Addr]string{}
+	for _, g := range gateways {
+		used[g] = "the server"
+	}
+	for _, d := range c.Devices {
+		if d.Name == "" {
+			return nil, nil, nil, nil, errors.New("a device has no name")
+		}
+		if len(d.Addresses) == 0 {
+			return nil, nil, nil, nil, fmt.Errorf("device %q has no address", d.Name)
+		}
+		p := tunnel.Params{Routes: routes, DNS: c.DNS}
+		for _, a := range d.Addresses {
+			if who, dup := used[a]; dup {
+				return nil, nil, nil, nil, fmt.Errorf("device %q: address %s is already used by %s", d.Name, a, who)
+			}
+			inside := false
+			for _, n := range nets {
+				inside = inside || n.Contains(a)
+			}
+			if !inside {
+				return nil, nil, nil, nil, fmt.Errorf("device %q: address %s is outside the tunnel network", d.Name, a)
+			}
+			used[a] = "device " + d.Name
+			p.Addresses = append(p.Addresses, netip.PrefixFrom(a, a.BitLen()))
+		}
+		devs = append(devs, auth.Device{Name: d.Name, Pin: d.Pin})
+		byPin[d.Pin] = p
+	}
+	allow, err = auth.NewAllowList(devs)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	lookup = func(d auth.Device) (tunnel.Params, bool) {
+		p, ok := byPin[d.Pin]
+		return p, ok
+	}
+	return allow, lookup, gateways, routes, nil
+}

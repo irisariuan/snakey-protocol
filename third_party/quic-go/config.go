@@ -33,6 +33,11 @@ func validateConfig(config *Config) error {
 	if config == nil {
 		return nil
 	}
+	switch config.CongestionControl { // SNAKEY PATCH
+	case "", "reno", "none", "bbr":
+	default:
+		return fmt.Errorf("unknown congestion control %q", config.CongestionControl)
+	}
 	const maxStreams = 1 << 60
 	if config.MaxIncomingStreams > maxStreams {
 		config.MaxIncomingStreams = maxStreams
@@ -127,7 +132,7 @@ func populateConfig(config *Config) *Config {
 		InitialPacketSize:                config.InitialPacketSize,
 		DisablePathMTUDiscovery:          config.DisablePathMTUDiscovery,
 		EnableStreamResetPartialDelivery: config.EnableStreamResetPartialDelivery,
-		DisableCongestionControl:         config.DisableCongestionControl, // SNAKEY PATCH
+		CongestionControl:                config.CongestionControl, // SNAKEY PATCH
 		Allow0RTT:                        config.Allow0RTT,
 		Tracer:                           config.Tracer,
 	}

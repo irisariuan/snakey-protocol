@@ -89,6 +89,35 @@ First run, stock quic-go, one run each (IPERF_T=3):
 sends 3000 packets through a relay with 20 ms delay and 2% loss. With the
 patch it takes 0.7 s; with congestion control on, 9 s, and the test fails.
 
+## Optional BBR
+
+`"congestion": "bbr"` (server for downloads, device for uploads) paces the
+fast path with BBR version 1, ported from Hysteria. Measured the same way,
+3 runs each, later the same day
+([bench/results/2026-12-12-bbr.csv](../bench/results/2026-12-12-bbr.csv)).
+Mbit/s; the upload column also lists each run.
+
+| Link | Down, off | Down, BBR | Up, off | Up, BBR (runs) | RTT under load, off | RTT under load, BBR |
+|---|--:|--:|--:|--:|--:|--:|
+| clean | 395.6 | 489.9 | 373.4 | 474.6 (474.6, 444.9, 499.5) | 2 | 2 |
+| fiber | 179.6 | 179.3 | 181.9 | 168.9 (169.5, 168.9, 167.1) | 18 | 20 |
+| far | 42.3 | 42.6 | 42.8 | 42.8 (42.8, 25.0, 43.4) | 64 | 76 |
+| lossy | 15.9 | 16.0 | 15.4 | 4.1 (3.6, 7.1, 4.1) | 109 | 164 |
+
+- Downloads with BBR match the default on every link. On the unlimited link
+  BBR was faster in both directions (about 480 against 390 Mbit/s); that run
+  was separate from the main one and the reason was not checked.
+- Uploads with BBR were uneven on the lossy links: some runs at full speed,
+  others far below. In the slow runs BBR's debug log
+  (`SNAKEY_BBR_DEBUG=1`) shows it leaving its start-up phase during the
+  download test, while the device was sending only the inner TCP's ACKs. The
+  upload then starts from that low estimate, and BBR version 1 raises its
+  estimate only step by step. In the fast runs it left start-up during the
+  upload. Why the low ACK-only rate was not treated as application-limited
+  was not tracked down.
+- So BBR stays off by default. It is there for a link shared with traffic
+  that must not be flooded by the tunnel.
+
 ## How it was measured
 
 `sudo sh bench/run.sh 3 > results.csv`, then

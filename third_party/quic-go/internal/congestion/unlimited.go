@@ -6,7 +6,7 @@ import (
 )
 
 // SNAKEY PATCH: unlimited is a SendAlgorithm that never holds a packet
-// back. It is used when Config.DisableCongestionControl is set.
+// back. It is used when Config.CongestionControl is "none".
 type unlimited struct{}
 
 // NewUnlimited returns a SendAlgorithm that applies no congestion control.

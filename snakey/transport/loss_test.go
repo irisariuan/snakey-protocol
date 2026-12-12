@@ -70,18 +70,27 @@ func lossyRelay(t *testing.T, server *net.UDPAddr, delay time.Duration, loss flo
 // the rate they are offered. With congestion control on the outer QUIC
 // connection (stock quic-go), each loss shrinks the window, the datagram
 // queue fills, and the sender stalls: this test then takes tens of seconds.
+//
+// With BBR the outer connection paces, but BBR does not treat random loss
+// as congestion, so it must keep the rate too.
 func TestFastPathKeepsRateUnderLoss(t *testing.T) {
 	if testing.Short() {
 		t.Skip("sends 4 MB")
 	}
-	w := newWorld(t, shape.Off)
+	for _, cc := range []Congestion{CongestionNone, CongestionBBR} {
+		t.Run(cc.String(), func(t *testing.T) { keepsRateUnderLoss(t, cc) })
+	}
+}
+
+func keepsRateUnderLoss(t *testing.T, cc Congestion) {
+	w := newWorldCC(t, shape.Off, cc)
 	relay := lossyRelay(t, w.srv.Addr().(*net.UDPAddr), 20*time.Millisecond, 0.02)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	var s tunnel.Session
 	var err error
 	// The handshake itself can lose packets; QUIC retries.
-	s, err = DialFast(ctx, FastTarget{Addr: relay.String(), Knock: w.knock},
+	s, err = DialFast(ctx, FastTarget{Addr: relay.String(), Knock: w.knock, Congestion: cc},
 		&tunnel.Dialer{Identity: w.clientID, ServerPin: w.serverPin})
 	if err != nil {
 		t.Fatal(err)

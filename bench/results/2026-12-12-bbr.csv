@@ -1,0 +1,13 @@
+condition,tunnel,rep,connect_ms,idle_rtt_ms,loaded_rtt_ms,down_mbps,up_mbps
+clean,quic_bbr,1,31,0.827,1.642,489.9,474.6
+clean,quic_bbr,2,29,1.125,1.674,476.6,444.9
+clean,quic_bbr,3,28,0.996,1.624,492.6,499.5
+fiber,quic_bbr,1,63,11.288,19.969,179.3,169.5
+fiber,quic_bbr,2,64,11.298,20.578,179.3,168.9
+fiber,quic_bbr,3,63,11.464,20.482,179.7,167.1
+far,quic_bbr,1,209,62.181,76.270,42.3,42.8
+far,quic_bbr,2,221,62.634,75.669,43.3,25.0
+far,quic_bbr,3,216,62.316,71.371,42.6,43.4
+lossy,quic_bbr,1,451,102.747,163.776,16.8,3.6
+lossy,quic_bbr,2,671,103.082,131.765,16.0,7.1
+lossy,quic_bbr,3,354,102.902,163.845,15.2,4.1

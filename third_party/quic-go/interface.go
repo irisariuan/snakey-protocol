@@ -194,13 +194,16 @@ type Config struct {
 	// See https://datatracker.ietf.org/doc/html/draft-ietf-quic-reliable-stream-reset-09.
 	EnableStreamResetPartialDelivery bool
 
-	// SNAKEY PATCH: DisableCongestionControl turns congestion control off
-	// for the connection. Packets are sent as soon as they are ready,
-	// limited only by flow control. This is for a connection that
-	// carries traffic which is already congestion-controlled end to end,
-	// such as IP packets of a tunnel in DATAGRAM frames (RFC 9484,
-	// Section 10). It is not part of upstream quic-go.
-	DisableCongestionControl bool
+	// SNAKEY PATCH: CongestionControl picks the congestion controller for
+	// what this endpoint sends. It is not part of upstream quic-go.
+	//   - "" or "reno": quic-go's default (NewReno).
+	//   - "none": no congestion control; packets go out as soon as they
+	//     are ready, limited only by flow control. For a connection that
+	//     carries traffic which is already congestion-controlled end to
+	//     end, such as IP packets of a tunnel in DATAGRAM frames (RFC 9484,
+	//     Section 10).
+	//   - "bbr": BBR version 1, ported from Hysteria (MIT licence).
+	CongestionControl string
 
 	Tracer func(ctx context.Context, isClient bool, connID ConnectionID) qlogwriter.Trace
 }

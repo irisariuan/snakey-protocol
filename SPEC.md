@@ -419,9 +419,9 @@ padding ([§7](#7-traffic-shape-hardening)) is applied to it.
   gives about 40 Mbit/s, level with WireGuard. Method and full numbers:
   [docs/BENCHMARK.md](docs/BENCHMARK.md).
 - **How:** stock `quic-go` v0.66.0 has no switch for this; its congestion
-  package is internal. snakey carries a vendored copy with one small patch in
+  package is internal. snakey carries a vendored copy with a small patch in
   `third_party/quic-go` (see `SNAKEY-PATCH.md` there) that adds
-  `quic.Config.DisableCongestionControl`. The switch covers the whole
+  `quic.Config.CongestionControl` (`"none"` here). The switch covers the whole
   connection, so the few stream frames (the CONNECT-IP request and capsules)
   are not paced either; they are tiny. Loss recovery for stream frames, and
   flow control, are unchanged. A `replace` line in `go.mod` points at the copy.
@@ -432,16 +432,25 @@ padding ([§7](#7-traffic-shape-hardening)) is applied to it.
   down by itself. A sender inside the tunnel that ignores congestion (a UDP
   flood) fills the link and the bottleneck queue, as it would without a
   tunnel.
-- **BBR (the client's earlier answer):** not built. With the outer controller
-  off, BBR on the outer connection has nothing left to do on the IP fast path.
-  It would matter for stream mode (§5), where snakey itself carries TCP data in
-  QUIC streams; it can be added then. Candidate bases checked: the tag
+- **BBR, optional:** `"congestion": "bbr"` turns on BBR version 1 for the
+  fast path, per direction (server config: what the server sends; device
+  config: what the device sends). The default stays off. The code is
+  Hysteria's BBR (MIT licence, from `apernet/hysteria`
+  `core/internal/congestion/bbr`), moved into the patched quic-go as
+  `internal/congestion/bbr`, together with the hook it needs from
+  `apernet/quic-go`: every ACK and loss is handed to it as one batch
+  (`OnCongestionEventEx`) and it sees the bytes in flight when a packet is
+  sent. Measured: downloads match the default; uploads on lossy links were
+  sometimes far slower ([docs/BENCHMARK.md](docs/BENCHMARK.md)). It would
+  matter most for stream mode (§5), where snakey itself carries TCP data in
+  QUIC streams. Why not the fork itself: the tag
   `v0.65.0` that the Go module proxy serves for [`apernet/quic-go`][apernet]
   has no congestion-control hook in its public API; the Hysteria project pins
   an untagged commit of that fork (`v0.65.1-0.20261109005002-2895f039137a`)
   and keeps its BBR in its own tree; that fork is one minor version behind the
   `quic-go` v0.66.0 that `connect-ip-go` v0.8.0 requires. The reference
-  algorithm is [draft-ietf-ccwg-bbr][bbr].
+  algorithm is [draft-ietf-ccwg-bbr][bbr]; the port is version 1, as in
+  Chromium's QUIC, not that draft.
 
 ---
 
@@ -539,8 +548,9 @@ These are **not** relied on anywhere above as settled fact:
 2. **Mutual TLS vs forced TLS inspection** — confirm, per target network, that
    the firewall bypasses rather than drops client-cert sessions; where it drops,
    snakey cannot pass and this must be stated to the user (§6.4).
-3. **BBR for quic-go** — *not needed on the IP fast path once its outer
-   congestion control is off (§8).* Still open for stream mode.
+3. **BBR for quic-go** — *built as an option (§8), off by default.* Open: why
+   BBR's uploads on lossy links sometimes stay slow after a period of
+   ACK-only traffic; no BBR version 2 or 3.
 4. **Stream mode** — not built. CONNECT-UDP (RFC 9298) support in the chosen
    libraries not yet checked (§5).
 5. **0-RTT replay specifics** — RFC 9001 §9.2 wording not yet read in full
@@ -609,11 +619,12 @@ Built in this repository (Go 1.26, `quic-go` v0.66.0, `connect-ip-go` v0.8.0,
 | Fallback between transports, session replacement | `snakey/transport`, `snakey/tunnel` | in-process test with a dead UDP port |
 | `snakey` program: `keygen`, `knockkey`, `server`, `client` | `cmd/snakey` | `scripts/e2e.sh` |
 | Kill switch (interface held from before the first connection, IPv6 blocked on a full tunnel), redial at once after a sleep | `cmd/snakey` | unit tests; `scripts/e2e.sh` stops the server and pauses the client until the server drops it |
+| Optional BBR on the fast path (`"congestion": "bbr"`) | `third_party/quic-go/internal/congestion/bbr`, `snakey/transport` | a test that the setting really changes quic-go's controller; the lossy-relay test also runs with BBR; `bench/run.sh` (`quic_bbr`) |
 | No outer congestion control on the fast path (patched quic-go) | `third_party/quic-go`, `snakey/transport` | a test over a lossy, delayed relay that fails with stock quic-go (9 s to send) and passes with the patch (0.7 s); `bench/run.sh` |
 | Setup wizards (`setup server`, `setup client`), invite, `device add/remove/list/invite` | `cmd/snakey` | scripted-answer tests; `scripts/e2e.sh` runs a tunnel on each transport from wizard-written files only |
 
 Not built: the HTTP/2 reach path (§4.3), racing and re-probing (§4.5), stream
-mode (§5), BBR (§8), 0-RTT (off by
+mode (§5), 0-RTT (off by
 design, §6.6).
 
 The package layout differs a little from the proposal in §10: `transport` holds

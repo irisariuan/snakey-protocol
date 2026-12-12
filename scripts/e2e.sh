@@ -95,7 +95,8 @@ wait_log() { # $1 = text, $2 = how many times, $3 = tenths of a second
 # Kill switch before the first connection. The server is not running yet.
 echo "== kill switch from the start"
 client_config quic
-ip netns exec $C "$BIN" client -config client.json 2> client.log &
+: > client.log # empty it here: a background job opens its file later
+ip netns exec $C "$BIN" client -config client.json 2>> client.log &
 CPID=$!
 PIDS="$PIDS $CPID"
 wait_log "kill switch on before connecting" 1 50 || fail "kill switch: not on at start"
@@ -105,7 +106,8 @@ if [ $HAVE6 = yes ]; then
 	blocked 2001:db8::1 || fail "kill switch: IPv6 can leave before the first connection"
 fi
 echo "   first run, server unreachable: everything blocked"
-ip netns exec $S "$BIN" server -config server.json 2> server.log &
+: > server.log # empty it here: a background job opens its file later
+ip netns exec $S "$BIN" server -config server.json 2>> server.log &
 SPID=$!
 PIDS="$PIDS $SPID"
 wait_log "tunnel up" 1 300 || fail "kill switch: the client did not connect once the server was there"
@@ -118,7 +120,8 @@ wait $CPID 2>/dev/null || true
 # Second start, server gone again: the client blocks what the tunnel carried.
 kill $SPID
 wait $SPID 2>/dev/null || true
-ip netns exec $C "$BIN" client -config client.json 2> client.log &
+: > client.log # empty it here: a background job opens its file later
+ip netns exec $C "$BIN" client -config client.json 2>> client.log &
 CPID=$!
 PIDS="$PIDS $CPID"
 wait_log "kill switch on before connecting" 1 50 || fail "kill switch: not on at the second start"
@@ -128,7 +131,8 @@ if blocked 8.8.8.8; then fail "kill switch: a split tunnel blocks everything at 
 kill $CPID
 wait $CPID 2>/dev/null || true
 echo "   later runs: the tunnel's own routes blocked from the start"
-ip netns exec $S "$BIN" server -config server.json 2> server.log &
+: > server.log # empty it here: a background job opens its file later
+ip netns exec $S "$BIN" server -config server.json 2>> server.log &
 SPID=$!
 PIDS="$PIDS $SPID"
 sleep 1
@@ -136,7 +140,8 @@ sleep 1
 for T in quic ws; do
 	echo "== transport: $T"
 	client_config $T
-	ip netns exec $C "$BIN" client -config client.json 2> client.log &
+	: > client.log # empty it here: a background job opens its file later
+	ip netns exec $C "$BIN" client -config client.json 2>> client.log &
 	CPID=$!
 	PIDS="$PIDS $CPID"
 	i=0
@@ -176,12 +181,14 @@ echo "== default route through the tunnel"
 kill $SPID
 wait $SPID 2>/dev/null || true
 sed -i 's|"routes": .*|"routes": ["0.0.0.0/0"],|' server.json
-ip netns exec $S "$BIN" server -config server.json 2> server.log &
+: > server.log # empty it here: a background job opens its file later
+ip netns exec $S "$BIN" server -config server.json 2>> server.log &
 SPID=$!
 PIDS="$PIDS $SPID"
 sleep 1
 client_config quic
-ip netns exec $C "$BIN" client -config client.json 2> client.log &
+: > client.log # empty it here: a background job opens its file later
+ip netns exec $C "$BIN" client -config client.json 2>> client.log &
 CPID=$!
 PIDS="$PIDS $CPID"
 i=0
@@ -215,7 +222,8 @@ until grep -q "tunnel down" client.log; do
 done
 ip -n $C route get 8.8.8.8 | grep -q "dev snakey0" || fail "kill switch: traffic can leave outside the tunnel while it is down"
 if ip netns exec $C ping -c 1 -W 1 -q 192.168.77.1 >/dev/null 2>&1; then fail "kill switch: traffic passed with the tunnel down"; fi
-ip netns exec $S "$BIN" server -config server.json 2> server.log &
+: > server.log # empty it here: a background job opens its file later
+ip netns exec $S "$BIN" server -config server.json 2>> server.log &
 SPID=$!
 PIDS="$PIDS $SPID"
 i=0
@@ -282,13 +290,15 @@ for D in phone pad; do
 	printf '%s\n' "$PIN" | "$BIN" device add -dir wiz-server -name $D >/dev/null || fail "device add $D"
 done
 "$BIN" device list -dir wiz-server | grep -q pad || fail "device list"
-ip netns exec $S "$BIN" server -config wiz-server/server.json 2> server.log &
+: > server.log # empty it here: a background job opens its file later
+ip netns exec $S "$BIN" server -config wiz-server/server.json 2>> server.log &
 PIDS="$PIDS $!"
 sleep 1
 for D in phone:quic pad:ws; do
 	T=${D#*:}
 	D=${D%:*}
-	ip netns exec $C "$BIN" client -config wiz-$D/client.json 2> client.log &
+	: > client.log # empty it here: a background job opens its file later
+	ip netns exec $C "$BIN" client -config wiz-$D/client.json 2>> client.log &
 	CPID=$!
 	PIDS="$PIDS $CPID"
 	i=0

@@ -69,6 +69,8 @@ cat > server.json <<EOF
   "devices": [{"name": "phone", "pin": "$CPIN", "addresses": ["10.99.0.2"]}]
 }
 EOF
+# The same server with BBR on the fast path (both directions).
+sed 's/"quic_listen"/"congestion": "bbr",\n  "quic_listen"/' server.json > server-bbr.json
 for T in quic ws; do
 	cat > client-$T.json <<EOF
 {
@@ -81,6 +83,7 @@ for T in quic ws; do
 }
 EOF
 done
+sed 's/"knock_key": "\([^"]*\)"}/"knock_key": "\1", "congestion": "bbr"}/' client-quic.json > client-quic_bbr.json
 
 bg() { # run in background, remember the pid
 	"$@" > /dev/null 2>> "$WORK/bg.log" &
@@ -100,8 +103,8 @@ wait_for() { # wait until a command succeeds, 20 ms steps, 10 s at most
 listening() { ip netns exec $S ss -lnH "$@" | grep -q .; }
 server_none() { TARGET=172.31.0.1; }
 client_none() { :; }
-server_snakey() {
-	bg ip netns exec $S ./snakey server -config server.json
+server_snakey() { # $1 = config file
+	bg ip netns exec $S ./snakey server -config "${1:-server.json}"
 	wait_for listening -u sport = :443
 	wait_for listening -t sport = :8443
 	TARGET=10.99.0.1
@@ -110,6 +113,12 @@ server_quic() { server_snakey; }
 server_ws() { server_snakey; }
 client_quic() { bg ip netns exec $C ./snakey client -config client-quic.json; }
 client_ws() { bg ip netns exec $C ./snakey client -config client-ws.json; }
+server_quic_bbr() { server_snakey server-bbr.json; }
+client_quic_bbr() {
+	# SNAKEY_BBR_DEBUG=1 prints BBR's phases to BBR_LOG.
+	ip netns exec $C ./snakey client -config client-quic_bbr.json >> "${BBR_LOG:-/dev/null}" 2>> "$WORK/bg.log" &
+	PIDS="$PIDS $!"
+}
 server_wireguard() {
 	ip netns exec $S env WG_PROCESS_FOREGROUND=1 "$WGGO" wgs 2>> bg.log &
 	PIDS="$PIDS $!"
@@ -152,11 +161,13 @@ fiber 200 5ms 0
 far 50 30ms 0.01
 lossy 20 50ms 0.03
 "
-TUNNELS=${TUNNELS:-"none quic ws wireguard openvpn_udp openvpn_tcp"}
+# ONLY="far lossy" limits the run to those links.
+TUNNELS=${TUNNELS:-"none quic quic_bbr ws wireguard openvpn_udp openvpn_tcp"}
 
 echo "condition,tunnel,rep,connect_ms,idle_rtt_ms,loaded_rtt_ms,down_mbps,up_mbps"
 echo "$CONDITIONS" | while read -r COND RATE DELAY LOSS; do
 	[ -n "$COND" ] || continue
+	case " ${ONLY:-$COND} " in *" $COND "*) ;; *) continue ;; esac
 	for TUN in $TUNNELS; do
 		for REP in $(seq "$REPS"); do
 			ip netns add $S
@@ -168,6 +179,7 @@ echo "$CONDITIONS" | while read -r COND RATE DELAY LOSS; do
 				# same larger limit.
 				ip netns exec $N sysctl -q -w net.core.rmem_max=7500000 net.core.wmem_max=7500000 2>/dev/null || true
 			done
+			: > emu.out # empty it here: a background job opens its file later
 			"$WORK/linkemu" -ns-a $S -ns-b $C -rate "$RATE" -delay "$DELAY" -loss "$LOSS" > emu.out 2>> bg.log &
 			EMU=$!
 			until grep -q ready emu.out 2>/dev/null; do sleep 0.05; done

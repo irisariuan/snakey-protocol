@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go/internal/congestion"
+	"github.com/quic-go/quic-go/internal/congestion/bbr"
 	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/internal/qerr"
@@ -113,10 +114,14 @@ type sentPacketHandler struct {
 	bytesInFlight protocol.ByteCount
 
 	congestion congestion.SendAlgorithm
-	// SNAKEY PATCH: set by DisableCongestionControl.
-	noCongestionControl bool
-	rttStats            *utils.RTTStats
-	connStats           *utils.ConnectionStats
+	// SNAKEY PATCH: the controller chosen by Config.CongestionControl
+	// ("" = Reno, "none", "bbr"), kept so a path migration makes the same
+	// kind again; and the batches handed to a SendAlgorithmEx.
+	congestionKind string
+	ackedInfo      []congestion.AckedPacketInfo
+	lostInfo       []congestion.LostPacketInfo
+	rttStats       *utils.RTTStats
+	connStats      *utils.ConnectionStats
 
 	// The number of times a PTO has been sent without receiving an ack.
 	ptoCount uint32
@@ -340,7 +345,11 @@ func (h *sentPacketHandler) SentPacket(
 			h.numProbesToSend--
 		}
 	}
-	h.congestion.OnPacketSent(t, pn, size, isAckEliciting)
+	if cex, ok := h.congestion.(congestion.SendAlgorithmEx); ok { // SNAKEY PATCH
+		cex.OnPacketSentEx(t, h.bytesInFlight, pn, size, isAckEliciting)
+	} else {
+		h.congestion.OnPacketSent(t, pn, size, isAckEliciting)
+	}
 
 	if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil {
 		h.ecnTracker.SentPacket(t, pn, ecn)
@@ -448,6 +457,8 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 	}
 
 	priorInFlight := h.bytesInFlight
+	h.ackedInfo = h.ackedInfo[:0] // SNAKEY PATCH
+	h.lostInfo = h.lostInfo[:0]
 	ackedPackets, hasAckEliciting, err := h.detectAndRemoveAckedPackets(ack, encLevel)
 	if err != nil {
 		return false, err
@@ -508,6 +519,7 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 		h.congestion.OnSpuriousLoss(pn)
 	}
 	if len(ackedPackets) == 0 {
+		h.congestionEventEx(priorInFlight, rcvTime) // SNAKEY PATCH
 		if len(spuriousLosses) > 0 && h.qlogger != nil {
 			h.qlogMetricsUpdated()
 		}
@@ -521,6 +533,11 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 	for _, p := range ackedPackets {
 		if p.includedInBytesInFlight {
 			h.congestion.OnPacketAcked(p.PacketNumber, priorInFlight)
+			h.ackedInfo = append(h.ackedInfo, congestion.AckedPacketInfo{ // SNAKEY PATCH
+				PacketNumber: p.PacketNumber,
+				BytesAcked:   p.Length,
+				ReceivedTime: rcvTime,
+			})
 		}
 		if p.EncryptionLevel == protocol.Encryption1RTT {
 			acked1RTTPacket = true
@@ -530,6 +547,8 @@ func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.En
 			putPacket(p.packet)
 		}
 	}
+
+	h.congestionEventEx(priorInFlight, rcvTime) // SNAKEY PATCH
 
 	// After this point, we must not use ackedPackets any longer!
 	// We've already returned the buffers.
@@ -985,6 +1004,7 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 					h.connStats.PacketsLost.Add(1)
 					h.connStats.BytesLost.Add(int64(p.Length))
 					h.congestion.OnCongestionEvent(pn)
+					h.lostInfo = append(h.lostInfo, congestion.LostPacketInfo{PacketNumber: pn, BytesLost: p.Length}) // SNAKEY PATCH
 				}
 			}
 			// ECN validation fails if all ECN-marked packets are lost, including ACK-only packets.
@@ -1022,7 +1042,10 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 			})
 		}
 		// Early retransmit or time loss detection
+		priorInFlight := h.bytesInFlight // SNAKEY PATCH
+		h.lostInfo = h.lostInfo[:0]
 		h.detectLostPackets(now, encLevel)
+		h.congestionEventEx(priorInFlight, now)
 		h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
 		return nil
 	}
@@ -1274,10 +1297,7 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	for pn := range h.hist.PathProbes() {
 		h.hist.RemovePathProbe(pn)
 	}
-	h.congestion = congestion.NewRenoSender(h.rttStats, initialMaxDatagramSize, h.qlogger)
-	if h.noCongestionControl { // SNAKEY PATCH
-		h.congestion = congestion.NewUnlimited()
-	}
+	h.congestion = h.newCongestion(initialMaxDatagramSize) // SNAKEY PATCH
 	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
 	if h.ecnTracker != nil {
 		h.ecnTracker.MigratedPath(oldPathDrainTime)
@@ -1286,10 +1306,33 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	h.setLossDetectionTimer(now)
 }
 
-// SNAKEY PATCH: DisableCongestionControl replaces the congestion controller
-// by one that never holds a packet back, now and after path migration.
-func (h *sentPacketHandler) DisableCongestionControl() {
-	h.noCongestionControl = true
-	h.congestion = congestion.NewUnlimited()
+// SNAKEY PATCH: SetCongestionControl replaces the congestion controller,
+// now and after a path migration: "" or "reno" (quic-go's default), "none"
+// (never hold a packet back) or "bbr". Call it before any packet is sent.
+func (h *sentPacketHandler) SetCongestionControl(kind string, initialMaxDatagramSize protocol.ByteCount) {
+	h.congestionKind = kind
+	h.congestion = h.newCongestion(initialMaxDatagramSize)
 	h.connStats.CongestionWindow.Store(uint64(h.congestion.GetCongestionWindow()))
+}
+
+func (h *sentPacketHandler) newCongestion(initialMaxDatagramSize protocol.ByteCount) congestion.SendAlgorithm {
+	switch h.congestionKind {
+	case "none":
+		return congestion.NewUnlimited()
+	case "bbr":
+		return bbr.New(h.rttStats, initialMaxDatagramSize)
+	default:
+		return congestion.NewRenoSender(h.rttStats, initialMaxDatagramSize, h.qlogger)
+	}
+}
+
+// congestionEventEx hands the packets acknowledged and lost since the
+// last reset to a controller that wants them as one batch.
+func (h *sentPacketHandler) congestionEventEx(priorInFlight protocol.ByteCount, t monotime.Time) {
+	cex, ok := h.congestion.(congestion.SendAlgorithmEx)
+	if ok && (len(h.ackedInfo) > 0 || len(h.lostInfo) > 0) {
+		cex.OnCongestionEventEx(priorInFlight, t, h.ackedInfo, h.lostInfo)
+	}
+	h.ackedInfo = h.ackedInfo[:0]
+	h.lostInfo = h.lostInfo[:0]
 }

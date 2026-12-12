@@ -74,6 +74,9 @@ type serverConfig struct {
 	// QUICListen is the UDP address of the fast path, e.g. ":443".
 	// Empty turns the fast path off.
 	QUICListen string `json:"quic_listen,omitempty"`
+	// Congestion is the congestion control for downloads on the fast
+	// path: "none" (default, like WireGuard) or "bbr".
+	Congestion string `json:"congestion,omitempty"`
 	// WSListen is the TCP address of the WebSocket transport, e.g.
 	// "127.0.0.1:8443" behind a Cloudflare Tunnel. Empty turns it off.
 	WSListen string `json:"ws_listen,omitempty"`
@@ -102,6 +105,9 @@ type quicClientConfig struct {
 	Addr       string `json:"addr"`
 	ServerName string `json:"server_name,omitempty"`
 	KnockKey   string `json:"knock_key"`
+	// Congestion is the congestion control for uploads on the fast
+	// path: "none" (default, like WireGuard) or "bbr".
+	Congestion string `json:"congestion,omitempty"`
 }
 
 type wsClientConfig struct {

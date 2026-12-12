@@ -34,6 +34,11 @@ type world struct {
 
 func newWorld(t *testing.T, policy shape.Policy) *world {
 	t.Helper()
+	return newWorldCC(t, policy, CongestionNone)
+}
+
+func newWorldCC(t *testing.T, policy shape.Policy, cc Congestion) *world {
+	t.Helper()
 	serverID, serverPin := testkit.Identity(t, "server")
 	clientID, clientPin := testkit.Identity(t, "phone")
 	allow, err := auth.NewAllowList([]auth.Device{{Name: "phone", Pin: clientPin}})
@@ -58,7 +63,7 @@ func newWorld(t *testing.T, policy shape.Policy) *world {
 		Shape:    policy,
 		Serve:    router.Serve,
 	}
-	srv, err := ListenFast("127.0.0.1:0", knock, ep)
+	srv, err := ListenFast("127.0.0.1:0", knock, ep, cc)
 	if err != nil {
 		t.Fatal(err)
 	}

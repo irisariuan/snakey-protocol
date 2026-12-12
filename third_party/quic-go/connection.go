@@ -3314,12 +3314,14 @@ func estimateMaxPayloadSize(mtu protocol.ByteCount) protocol.ByteCount {
 	return mtu - 1 /* type byte */ - 20 /* maximum connection ID length */ - 16 /* tag size */
 }
 
-// SNAKEY PATCH: applyCongestionConfig applies Config.DisableCongestionControl.
+// SNAKEY PATCH: applyCongestionConfig applies Config.CongestionControl.
 func (c *Conn) applyCongestionConfig() {
-	if !c.config.DisableCongestionControl {
+	if c.config.CongestionControl == "" || c.config.CongestionControl == "reno" {
 		return
 	}
-	if d, ok := c.sentPacketHandler.(interface{ DisableCongestionControl() }); ok {
-		d.DisableCongestionControl()
+	if d, ok := c.sentPacketHandler.(interface {
+		SetCongestionControl(string, protocol.ByteCount)
+	}); ok {
+		d.SetCongestionControl(c.config.CongestionControl, c.config.initialPacketSize())
 	}
 }

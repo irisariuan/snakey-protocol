@@ -52,6 +52,11 @@ runs **two paths** and picks the best one available:
    used when UDP/QUIC is blocked (common on the networks above)
    carries the tunnel inside TCP, so it slows on loss (TCP-over-TCP);
    this is inherent to every TCP tunnel, not a snakey defect
+
+ CDN      WebSocket over TLS (TCP 443)             ← CDN / IP-hiding lane
+   carries the tunnel inside a WebSocket so it can pass through an
+   HTTP CDN (e.g. Cloudflare), which hides the server's real IP;
+   TCP-based, and the CDN terminates the outer TLS (see §6.5)
 ```
 
 Goal 1 (speed) is delivered on the UDP path, which is the normal case at home
@@ -138,7 +143,34 @@ carry the risky parts. The Go implementation is
   stream (reliable, ordered). This is the TCP-over-TCP path and its performance
   limit is accepted per [§1](#the-central-trade-off-stated-plainly).
 
-### 4.4 Path selection
+### 4.4 CDN path — WebSocket over TLS
+
+A third transport lets snakey run **through an HTTP CDN** (the user has
+Cloudflare domains). The tunnel is carried inside a **WebSocket**
+([RFC 6455][rfc6455]) over TLS on port 443. A CDN proxies this as ordinary web
+traffic and answers from the CDN's own addresses, so the server's real IP is
+not exposed.
+
+- **Supported by Cloudflare on all plans, free included**, proxied "without
+  additional configuration" ([Cloudflare WebSockets][cf-ws]). No Spectrum or
+  Enterprise plan is needed for this (unlike raw TCP/UDP).
+- **TCP-based**, so this is a reach / IP-hiding lane, not a speed lane. The same
+  TCP-over-TCP limit as the fallback path applies.
+- **MASQUE CONNECT-IP is not used here.** A CDN will not pass Extended CONNECT
+  or HTTP Datagrams through to the origin; it connects to the origin over
+  HTTP/1.1 or HTTP/2 ([Cloudflare: HTTP/2 to origin][cf-h2]), never HTTP/3. So
+  the WebSocket carries the tunnel payload directly (IP packets, framed, or
+  stream-mode data) rather than CONNECT-IP capsules.
+- **Keepalive:** the CDN closes idle WebSockets, so this mode sends periodic
+  pings ([Cloudflare WebSockets][cf-ws]).
+- **End-to-end security:** because the CDN terminates the outer TLS, this mode
+  needs an inner layer — see [§6.5](#65-cdn-mode-inner-layer).
+
+This mode is **optional** and off by default. It is selected explicitly for a
+CDN endpoint; it does not replace the direct fast path, which stays primary for
+everyone not behind a CDN.
+
+### 4.5 Path selection
 
 On connect, the client attempts the fast path and the reach path and uses the
 first that completes a tunnel (a "happy-eyeballs"-style race; exact timing is an
@@ -154,6 +186,10 @@ periodically so a device that moved to a better network upgrades itself.
 |------|-----------------|-----|--------|
 | **IP mode** (default) | whole IP packets via a virtual interface (TUN) | CONNECT-IP + HTTP Datagrams | v1 |
 | **Stream mode** | one TCP connection per stream; UDP flows separately | CONNECT / CONNECT-UDP ([RFC 9298][rfc9298]) | later |
+
+On the direct fast and reach paths these ride MASQUE CONNECT-IP. On the
+[CDN path](#44-cdn-path--websocket-over-tls) the same IP-mode or stream-mode
+payload is carried directly inside the WebSocket instead (no CONNECT-IP).
 
 IP mode is chosen as the default because a generic tunnel is most useful as a
 plain network interface that every protocol works over. Stream mode is additive
@@ -213,7 +249,27 @@ client certificate learns nothing and gets no tunnel.
   session (looking like ordinary traffic to a tolerated destination) can help,
   and that is a weaker, best-effort property.
 
-### 6.5 Session setup
+### 6.5 CDN mode inner layer
+
+This applies only to the [CDN path](#44-cdn-path--websocket-over-tls). A CDN
+such as Cloudflare terminates the outer TLS — it holds the certificate for the
+domain and decrypts the traffic to proxy it. Two consequences:
+
+- The direct-mode auth (server pinning + mutual TLS, [§6.2](#62-device-identity--mutual-tls)/[§6.3](#63-server-identity--pinning))
+  cannot be end-to-end here: the client's TLS terminates at the CDN, not the
+  server, and client certificates are not forwarded to the origin.
+- Without extra work, the CDN can read the tunnel.
+
+So CDN mode runs an **inner encrypted channel** end-to-end between client and
+server, inside the WebSocket. This is the "inner layer" deliberately **not**
+used in direct mode ([§6.1](#61-encryption)); it is scoped to CDN mode, where a
+middlebox genuinely sits in the path. The inner channel carries the real device
+authentication (per-device keys) and encryption, so the CDN relays ciphertext it
+cannot read. The concrete inner construction (e.g. an inner TLS 1.3 session, or
+a Noise handshake) is an open choice in [§13](#13-open-items-and-unverified-claims);
+it must be a reviewed construction, not hand-rolled.
+
+### 6.6 Session setup
 
 - **0-RTT is off** at first. Every connect waits one round trip before data
   flows, which removes 0-RTT replay risk; a tunnel lives for hours, so one saved
@@ -283,8 +339,9 @@ snakey-protocol/
   SPEC.md                 ← this document
   go.mod                  ← module github.com/irisariuan/snakey-protocol
   snakey/                 ← library packages (importable)
-    transport/            ← fast-path + reach-path dialing and racing
+    transport/            ← fast-path + reach-path + CDN(WebSocket) dialing, racing
     tunnel/               ← CONNECT-IP wiring over connect-ip-go
+    cdn/                  ← WebSocket-over-TLS transport + inner channel (CDN mode)
     auth/                 ← mutual-TLS config, client allow-list, pinning
     shape/                ← start-of-connection padding
   cmd/snakey/             ← standalone client/server binary
@@ -340,7 +397,13 @@ These are **not** relied on anywhere above as settled fact:
 6. **Router reachability** — a home server needs inbound UDP+TCP 443; whether
    the router has a public IP (vs CGNAT) and whether 443 is free (router web UI
    / remote-access features may hold it) is unknown pending the user's answers.
-7. **Router CPU crypto** — whether the user's router CPU has hardware AES
+7. **CDN mode inner channel** — the concrete inner construction (inner TLS 1.3
+   vs a Noise handshake), how per-device auth maps onto it, and the WebSocket
+   framing of IP packets are not yet designed (§4.4, §6.5).
+8. **CDN terms / performance** — Cloudflare's idle-timeout value (keepalive
+   interval) and whether the intended traffic volume fits Cloudflare's terms of
+   service for the free proxy are unconfirmed (§4.4).
+9. **Router CPU crypto** — whether the user's router CPU has hardware AES
    (affects whether AES-GCM or ChaCha20-Poly1305 is the faster cipher) is
    unknown pending the router model. Go has arm64 AES assembly but no 32-bit ARM
    AES assembly.
@@ -351,6 +414,11 @@ These are **not** relied on anywhere above as settled fact:
 
 - [RFC 9484 — Proxying IP in HTTP (CONNECT-IP)][rfc9484]
 - [RFC 9298 — Proxying UDP in HTTP (CONNECT-UDP)][rfc9298]
+- [RFC 6455 — The WebSocket Protocol][rfc6455]
+- [Cloudflare: WebSockets (all plans)][cf-ws] ·
+  [Cloudflare: HTTP/2 to origin][cf-h2] ·
+  [Cloudflare: network ports][cf-ports] ·
+  [Cloudflare Tunnel concepts][cf-tunnel]
 - [connect-ip-go][connectipgo] · [quic-go][quicgo] · [uTLS][utls] · [uquic][uquic]
 - [Go 1.24 release notes — crypto/tls][go124]
 - [Palo Alto: block QUIC / unsanctioned apps][pan-block] ·
@@ -363,6 +431,11 @@ These are **not** relied on anywhere above as settled fact:
 
 [rfc9484]: https://www.rfc-editor.org/rfc/rfc9484.html
 [rfc9298]: https://www.rfc-editor.org/rfc/rfc9298.html
+[rfc6455]: https://www.rfc-editor.org/rfc/rfc6455.html
+[cf-ws]: https://developers.cloudflare.com/network/websockets/
+[cf-h2]: https://developers.cloudflare.com/speed/optimization/protocol/http2-to-origin
+[cf-ports]: https://developers.cloudflare.com/fundamentals/reference/network-ports/
+[cf-tunnel]: https://developers.cloudflare.com/tunnel/concepts/
 [connectipgo]: https://github.com/quic-go/connect-ip-go
 [quicgo]: https://github.com/quic-go/quic-go
 [utls]: https://github.com/refraction-networking/utls

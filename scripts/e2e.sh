@@ -173,14 +173,22 @@ done
 ip netns exec $C ping -c 2 -W 2 -q 192.168.77.1 >/dev/null || fail "kill switch: ping after reconnect"
 echo "   interface held while down, reconnected by itself: ok"
 
-# Sleep: stop the client process for longer than the session's idle limit,
+# Sleep: stop the client process until the server has given the session up,
 # as a suspended machine would be, then let it run again. The server has
 # dropped the session by then. The client must notice the gap and be back
 # within seconds, not after its own idle timeout.
-echo "== sleep and wake (50 s pause)"
+# The server's idle limit is 45 s, counted from the last packet it received
+# or from its own first keepalive after that, so it lets go between 45 and
+# about 60 s after the client falls silent.
+echo "== sleep and wake"
 kill -STOP $CPID
-sleep 50
-grep -q "session down" server.log || fail "sleep: the server kept a session that was silent for 50 s"
+i=0
+until grep -q "session down" server.log; do
+	i=$((i + 1))
+	[ $i -lt 90 ] || fail "sleep: the server kept a session that was silent for 90 s"
+	sleep 1
+done
+echo "   the server dropped the silent session after about $i s"
 kill -CONT $CPID
 i=0
 until grep -q "woke from sleep" client.log; do

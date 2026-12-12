@@ -193,7 +193,8 @@ snakey client -config client.json
                packets for the tunnel are dropped, not sent in the clear
 ```
 
-- **Short sleep** (under about 45 seconds): the session survives.
+- **Short sleep** (under about 45 seconds): the session survives. Between 45
+  and 60 seconds it may or may not.
 - **Longer sleep:** the server drops the session. When the device wakes, the
   client sees that the clock jumped by more than 30 seconds, gives the old
   session up at once and dials again. It does not wait for a timeout.
@@ -205,7 +206,7 @@ snakey client -config client.json
   before, and ends when the client stops.
 - `"no_kill_switch": true` removes the interface whenever the tunnel is down,
   so traffic uses the normal network in between.
-- Tested by pausing the client process for 50 seconds and by stopping the
+- Tested by pausing the client process for about a minute and by stopping the
   server, not yet by putting a real laptop or phone to sleep.
 
 ## Things to know

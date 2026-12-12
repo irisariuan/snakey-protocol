@@ -585,7 +585,7 @@ Built in this repository (Go 1.26, `quic-go` v0.66.0, `connect-ip-go` v0.8.0,
 | Start-of-connection padding and chaff | `snakey/shape` | unit tests; chaff never leaves the tunnel endpoints |
 | Fallback between transports, session replacement | `snakey/transport`, `snakey/tunnel` | in-process test with a dead UDP port |
 | `snakey` program: `keygen`, `knockkey`, `server`, `client` | `cmd/snakey` | `scripts/e2e.sh` |
-| Client keeps its interface between sessions (kill switch), redials at once after a sleep | `cmd/snakey` | unit tests; `scripts/e2e.sh` stops the server and pauses the client for 50 s |
+| Client keeps its interface between sessions (kill switch), redials at once after a sleep | `cmd/snakey` | unit tests; `scripts/e2e.sh` stops the server and pauses the client until the server drops it |
 | Setup wizards (`setup server`, `setup client`), invite, `device add/remove/list/invite` | `cmd/snakey` | scripted-answer tests; `scripts/e2e.sh` runs a tunnel on each transport from wizard-written files only |
 
 Not built: the HTTP/2 reach path (§4.3), racing and re-probing (§4.5), stream

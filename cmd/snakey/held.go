@@ -1,0 +1,95 @@
+package main
+
+import (
+	"context"
+	"io"
+	"sync"
+
+	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
+)
+
+// heldDevice lets one interface outlive the sessions that use it. A single
+// reader takes packets off the interface for as long as it exists. A
+// session gets a view of it; while no view is reading, packets are thrown
+// away, which is what makes a held interface a kill switch.
+type heldDevice struct {
+	dev  tunnel.Device
+	pkts chan []byte
+	pool sync.Pool
+}
+
+func hold(dev tunnel.Device) *heldDevice {
+	h := &heldDevice{dev: dev, pkts: make(chan []byte, 256)}
+	h.pool.New = func() any { return make([]byte, tunnel.MaxMTU+64) }
+	go func() {
+		defer close(h.pkts)
+		for {
+			buf := h.pool.Get().([]byte)
+			n, err := dev.Read(buf[:cap(buf)])
+			if err != nil {
+				return
+			}
+			select {
+			case h.pkts <- buf[:n]:
+			default:
+				// Nobody is taking packets: no session, or a
+				// session slower than the sender. Drop.
+				h.pool.Put(buf)
+			}
+		}
+	}()
+	return h
+}
+
+// view returns the device as one session sees it. Packets that queued up
+// before the session existed are discarded first: they belong to a tunnel
+// that is gone.
+//
+// v4 and v6 say which IP versions the session has an address for. Packets
+// of the other version are dropped here: they are in the interface only
+// because the kill switch routes them there.
+func (h *heldDevice) view(ctx context.Context, v4, v6 bool) tunnel.Device {
+	for {
+		select {
+		case p, ok := <-h.pkts:
+			if ok {
+				h.pool.Put(p)
+				continue
+			}
+		default:
+		}
+		return &deviceView{h: h, ctx: ctx, v4: v4, v6: v6}
+	}
+}
+
+type deviceView struct {
+	h      *heldDevice
+	ctx    context.Context
+	v4, v6 bool
+}
+
+func (v *deviceView) Read(b []byte) (int, error) {
+	for {
+		select {
+		case p, ok := <-v.h.pkts:
+			if !ok {
+				return 0, io.EOF
+			}
+			n := 0
+			if len(p) > 0 && (p[0]>>4 == 4 && v.v4 || p[0]>>4 == 6 && v.v6) {
+				n = copy(b, p)
+			}
+			v.h.pool.Put(p)
+			if n > 0 {
+				return n, nil
+			}
+		case <-v.ctx.Done():
+			return 0, v.ctx.Err()
+		}
+	}
+}
+
+func (v *deviceView) Write(b []byte) (int, error) { return v.h.dev.Write(b) }
+
+// Close does nothing: the interface belongs to the runner.
+func (v *deviceView) Close() error { return nil }

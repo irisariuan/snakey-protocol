@@ -1,0 +1,134 @@
+package cdn
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
+)
+
+// Target says where the WebSocket transport of a server is.
+type Target struct {
+	// URL is the WebSocket URL: wss://host/path, or ws:// for tests and
+	// for an outer layer provided by something else.
+	URL string
+	// OuterTLS is the TLS configuration of the outer connection. Nil
+	// means the system's normal certificate checks, which is right for a
+	// CDN with a public certificate. With no CDN in front, use
+	// auth.PinOnlyTLS to pin the server's own key here too.
+	OuterTLS *tls.Config
+	// InnerName is the server name of the inner TLS session. It never
+	// leaves the outer TLS. Empty means "snakey".
+	InnerName string
+}
+
+// Dial opens a session on the WebSocket transport.
+func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, error) {
+	u, err := url.Parse(t.URL)
+	if err != nil {
+		return nil, fmt.Errorf("ws: bad URL: %w", err)
+	}
+	if u.Scheme != "wss" && u.Scheme != "ws" {
+		return nil, errors.New("ws: URL must start with wss:// or ws://")
+	}
+	name := t.InnerName
+	if name == "" {
+		name = "snakey"
+	}
+	inner, err := auth.ClientTLS(d.Identity, d.ServerPin, name, ALPN)
+	if err != nil {
+		return nil, err
+	}
+
+	// A transport of our own for this one connection: it must speak
+	// HTTP/1.1 (a WebSocket upgrade), and we want the address it
+	// actually connected to.
+	var (
+		mu       sync.Mutex
+		underlay netip.Addr
+	)
+	dialer := &net.Dialer{Timeout: handshakeTimeout, KeepAlive: 30 * time.Second}
+	httpTr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := d.Resolve(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			var errs []error
+			for _, ip := range ips {
+				if err := d.Guard(ip); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				c, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				mu.Lock()
+				underlay = ip
+				mu.Unlock()
+				return c, nil
+			}
+			return nil, errors.Join(errs...)
+		},
+		TLSClientConfig:     t.OuterTLS,
+		TLSHandshakeTimeout: handshakeTimeout,
+		ForceAttemptHTTP2:   false,
+		TLSNextProto:        map[string]func(string, *tls.Conn) http.RoundTripper{},
+	}
+	ws, rsp, err := websocket.Dial(ctx, t.URL, &websocket.DialOptions{
+		HTTPClient:      &http.Client{Transport: httpTr},
+		CompressionMode: websocket.CompressionDisabled,
+	})
+	if err != nil {
+		httpTr.CloseIdleConnections()
+		if rsp != nil {
+			return nil, fmt.Errorf("ws: the server answered %d to the WebSocket request", rsp.StatusCode)
+		}
+		return nil, fmt.Errorf("ws: %w", err)
+	}
+
+	sctx, cancel := context.WithCancel(context.Background())
+	closeFn := func() {
+		cancel()
+		httpTr.CloseIdleConnections()
+	}
+	nc := websocket.NetConn(sctx, ws, websocket.MessageBinary)
+	tc := tls.Client(nc, inner)
+	fail := func(err error) (tunnel.Session, error) {
+		tc.Close()
+		closeFn()
+		return nil, err
+	}
+	if err := handshake(ctx, tc); err != nil {
+		return fail(fmt.Errorf("ws: inner handshake: %w", err))
+	}
+	tc.SetReadDeadline(time.Now().Add(handshakeTimeout))
+	params, err := recvParams(tc)
+	if err != nil {
+		return fail(err)
+	}
+	tc.SetReadDeadline(time.Time{})
+	s := newSession(tc, params, u.Host, d.Shape, closeFn)
+	mu.Lock()
+	s.underlay = underlay
+	mu.Unlock()
+	return s, nil
+}

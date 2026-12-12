@@ -1,0 +1,290 @@
+package transport
+
+import (
+	"context"
+	"crypto/tls"
+	"net"
+	"net/netip"
+	"testing"
+	"time"
+
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
+
+	"github.com/irisariuan/snakey-protocol/internal/testkit"
+	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/shape"
+	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
+)
+
+var (
+	gateway    = netip.MustParseAddr("10.99.0.1")
+	clientAddr = netip.MustParseAddr("10.99.0.2")
+	lanHost    = netip.MustParseAddr("192.168.50.7")
+)
+
+type world struct {
+	srv       *FastServer
+	srvDev    *testkit.Device
+	serverPin string
+	knock     auth.KnockKey
+	clientID  tls.Certificate
+	router    *tunnel.Router
+}
+
+func newWorld(t *testing.T, policy shape.Policy) *world {
+	t.Helper()
+	serverID, serverPin := testkit.Identity(t, "server")
+	clientID, clientPin := testkit.Identity(t, "phone")
+	allow, err := auth.NewAllowList([]auth.Device{{Name: "phone", Pin: clientPin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	knock, _ := auth.NewKnockKey()
+	dev := testkit.NewDevice(4096)
+	router := tunnel.NewRouter(dev, nil)
+	go router.Run()
+	ep := &tunnel.Endpoint{
+		Identity: serverID,
+		Allow:    allow,
+		Lookup: func(auth.Device) (tunnel.Params, bool) {
+			return tunnel.Params{
+				Addresses: []netip.Prefix{netip.PrefixFrom(clientAddr, 32)},
+				Routes:    []netip.Prefix{netip.MustParsePrefix("10.99.0.0/24"), netip.MustParsePrefix("192.168.50.0/24")},
+				DNS:       []netip.Addr{gateway},
+			}, true
+		},
+		Gateways: []netip.Addr{gateway},
+		Shape:    policy,
+		Serve:    router.Serve,
+	}
+	srv, err := ListenFast("127.0.0.1:0", knock, ep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { srv.Close(); dev.Close() })
+	return &world{srv: srv, srvDev: dev, serverPin: serverPin, knock: knock, clientID: clientID, router: router}
+}
+
+func (w *world) dial(t *testing.T, policy shape.Policy) tunnel.Session {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s, err := DialFast(ctx, FastTarget{Addr: w.srv.Addr().String(), ServerName: "snakey.test", Knock: w.knock},
+		&tunnel.Dialer{Identity: w.clientID, ServerPin: w.serverPin, Shape: policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func recv(t *testing.T, ch <-chan []byte) []byte {
+	t.Helper()
+	select {
+	case p := <-ch:
+		return p
+	case <-time.After(5 * time.Second):
+		t.Fatal("no packet arrived")
+		return nil
+	}
+}
+
+func TestFastPathCarriesPacketsBothWays(t *testing.T) {
+	for _, policy := range []shape.Policy{shape.Off, shape.Default} {
+		w := newWorld(t, policy)
+		s := w.dial(t, policy)
+
+		p := s.Params()
+		if len(p.Addresses) != 1 || p.Addresses[0].Addr() != clientAddr {
+			t.Fatalf("assigned addresses = %v", p.Addresses)
+		}
+		if len(p.Routes) != 2 {
+			t.Fatalf("routes = %v", p.Routes)
+		}
+		if len(p.DNS) != 1 || p.DNS[0] != gateway {
+			t.Fatalf("dns = %v", p.DNS)
+		}
+
+		cliDev := testkit.NewDevice(4096)
+		go tunnel.Pump(context.Background(), cliDev, s)
+		defer cliDev.Close()
+
+		// Full-MTU packets must fit from the very first packet on.
+		const n = 100
+		for i := range n {
+			cliDev.In <- testkit.UDP4(clientAddr, lanHost, tunnel.DefaultMTU, uint32(i+1))
+			got := recv(t, w.srvDev.Out)
+			if len(got) != tunnel.DefaultMTU || testkit.Tag(got) != uint32(i+1) {
+				t.Fatalf("up packet %d: got %d bytes, tag %d", i, len(got), testkit.Tag(got))
+			}
+			w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, tunnel.DefaultMTU, uint32(i+1000))
+			got = recv(t, cliDev.Out)
+			if len(got) != tunnel.DefaultMTU || testkit.Tag(got) != uint32(i+1000) {
+				t.Fatalf("down packet %d: got %d bytes, tag %d", i, len(got), testkit.Tag(got))
+			}
+		}
+		// Nothing but the real packets may come out: chaff stays inside.
+		select {
+		case p := <-w.srvDev.Out:
+			t.Fatalf("unexpected extra packet on the server, protocol %d", p[9])
+		case p := <-cliDev.Out:
+			t.Fatalf("unexpected extra packet on the client, protocol %d", p[9])
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+func TestFastPathRefusesSpoofedSource(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	s := w.dial(t, shape.Off)
+	// A packet whose source is not the device's assigned address.
+	s.WritePacket(testkit.UDP4(netip.MustParseAddr("10.99.0.77"), lanHost, 200, 1))
+	s.WritePacket(testkit.UDP4(clientAddr, lanHost, 200, 2))
+	if got := recv(t, w.srvDev.Out); testkit.Tag(got) != 2 {
+		t.Fatalf("spoofed packet was forwarded (tag %d)", testkit.Tag(got))
+	}
+}
+
+// countingConn counts the UDP packets a client receives.
+type countingConn struct {
+	net.PacketConn
+	got chan struct{}
+}
+
+func (c *countingConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, a, err := c.PacketConn.ReadFrom(b)
+	if err == nil {
+		select {
+		case c.got <- struct{}{}:
+		default:
+		}
+	}
+	return n, a, err
+}
+
+func TestFastPathIsSilentWithoutKnock(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	raddr := w.srv.Addr().(*net.UDPAddr)
+
+	// 1. A complete, standard QUIC client with the right keys but no
+	// knock. The server must not send a single packet back.
+	udp, err := net.ListenUDP("udp", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+	cc := &countingConn{PacketConn: udp, got: make(chan struct{}, 1)}
+	tr := &quic.Transport{Conn: cc}
+	defer tr.Close()
+	tlsConf, _ := auth.ClientTLS(w.clientID, w.serverPin, "snakey.test", http3.NextProtoH3)
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	if _, err := tr.Dial(ctx, raddr, tlsConf, &quic.Config{EnableDatagrams: true}); err == nil {
+		t.Fatal("handshake without a knock succeeded")
+	}
+	select {
+	case <-cc.got:
+		t.Fatal("the server answered a client that sent no knock")
+	default:
+	}
+
+	// 2. A knock made with the wrong key.
+	wrong, _ := auth.NewKnockKey()
+	udp2, _ := net.ListenUDP("udp", nil)
+	defer udp2.Close()
+	cc2 := &countingConn{PacketConn: udp2, got: make(chan struct{}, 1)}
+	tr2 := &quic.Transport{Conn: cc2, ConnectionIDGenerator: knockGenerator{key: wrong}}
+	defer tr2.Close()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel2()
+	if _, err := tr2.Dial(ctx2, raddr, tlsConf, &quic.Config{EnableDatagrams: true}); err == nil {
+		t.Fatal("handshake with a wrong knock succeeded")
+	}
+	select {
+	case <-cc2.got:
+		t.Fatal("the server answered a wrong knock")
+	default:
+	}
+
+	// 3. Garbage, short-header look-alikes and a version negotiation
+	// probe (unknown version).
+	raw, _ := net.DialUDP("udp", nil, raddr)
+	defer raw.Close()
+	probes := [][]byte{
+		make([]byte, 1200),
+		append([]byte{0x40}, make([]byte, 1199)...),
+		append([]byte{0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8, 1, 2, 3, 4, 5, 6, 7, 8, 8, 1, 2, 3, 4, 5, 6, 7, 8}, make([]byte, 1180)...),
+		[]byte("GET / HTTP/1.1\r\n\r\n"),
+	}
+	for _, p := range probes {
+		raw.Write(p)
+	}
+	raw.SetReadDeadline(time.Now().Add(700 * time.Millisecond))
+	if n, err := raw.Read(make([]byte, 2000)); err == nil {
+		t.Fatalf("the server answered a probe with %d bytes", n)
+	}
+	if w.srv.Dropped() == 0 {
+		t.Fatal("the knock filter dropped nothing")
+	}
+
+	// The server still works for a real client afterwards.
+	s := w.dial(t, shape.Off)
+	s.WritePacket(testkit.UDP4(clientAddr, lanHost, 100, 9))
+	if got := recv(t, w.srvDev.Out); testkit.Tag(got) != 9 {
+		t.Fatal("real client failed after the probes")
+	}
+}
+
+func TestFastPathRefusesUnknownDeviceAndWrongServer(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// A device with a valid knock but a key the server does not list.
+	strangerID, _ := testkit.Identity(t, "stranger")
+	_, err := DialFast(ctx, FastTarget{Addr: w.srv.Addr().String(), Knock: w.knock},
+		&tunnel.Dialer{Identity: strangerID, ServerPin: w.serverPin})
+	if err == nil {
+		t.Fatal("unknown device got a session")
+	}
+
+	// A client that expects a different server key must refuse.
+	_, otherPin := testkit.Identity(t, "other-server")
+	_, err = DialFast(ctx, FastTarget{Addr: w.srv.Addr().String(), Knock: w.knock},
+		&tunnel.Dialer{Identity: w.clientID, ServerPin: otherPin})
+	if err == nil {
+		t.Fatal("client accepted a server with the wrong key")
+	}
+	if w.router.Sessions() != 0 {
+		t.Fatal("a refused peer left a session behind")
+	}
+}
+
+func TestRoutesAreOrderedAndDoNotOverlap(t *testing.T) {
+	in := []netip.Prefix{
+		netip.MustParsePrefix("fd00::/8"),
+		netip.MustParsePrefix("192.168.50.0/24"),
+		netip.MustParsePrefix("10.99.0.0/24"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("10.99.0.7/32"),
+	}
+	got := ipRoutes(in)
+	want := [][2]string{
+		{"10.0.0.0", "10.255.255.255"},
+		{"192.168.50.0", "192.168.50.255"},
+		{"fd00::", "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("routes = %v", got)
+	}
+	for i, w := range want {
+		if got[i].StartIP.String() != w[0] || got[i].EndIP.String() != w[1] {
+			t.Fatalf("route %d = %s-%s, want %s-%s", i, got[i].StartIP, got[i].EndIP, w[0], w[1])
+		}
+	}
+	all := ipRoutes([]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("10.99.0.0/24")})
+	if len(all) != 1 || all[0].StartIP.String() != "0.0.0.0" || all[0].EndIP.String() != "255.255.255.255" {
+		t.Fatalf("default route = %v", all)
+	}
+}

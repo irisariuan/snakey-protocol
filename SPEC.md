@@ -1,10 +1,11 @@
 # snakey protocol — design specification (draft)
 
-Status: **draft for review**. This document records the agreed design before any
-protocol code is written. Nothing here is implemented yet. Every external
-technical claim is backed by a primary source, linked inline. Items that are
-**not yet verified** are listed in [§13](#13-open-items-and-unverified-claims)
-and must not be relied on until checked.
+Status: **draft, first implementation exists**. This document records the
+agreed design. [§14](#14-implementation-status) says which parts are built and
+tested and which are not. Every external technical claim is backed by a primary
+source, linked inline. Items that are **not yet verified** are listed in
+[§13](#13-open-items-and-unverified-claims) and must not be relied on until
+checked.
 
 snakey is a **generic** tunnelling protocol. It is not tied to any other
 project. One motivating use is reaching a home router from a public network,
@@ -136,6 +137,13 @@ carry the risky parts. The Go implementation is
 
 ### 4.3 Reach path — HTTP/2 / HTTP/1.1 over TLS
 
+> **Not built.** `connect-ip-go` v0.8.0 implements CONNECT-IP over HTTP/3 only
+> (its README: "allowing the proxying of IP packets in HTTP/3"), so there is no
+> library to carry this path. The WebSocket transport of §4.4 is the TCP
+> transport that exists: used without a CDN (the server's own TLS on TCP 443) it
+> does the reach path's job when UDP is blocked. This section is kept as design
+> only.
+
 - RFC 9484 is defined over HTTP/2 (Extended CONNECT) and HTTP/1.1 (Upgrade)
   as well as HTTP/3; over HTTP/1.x, opportunistic packet sending is disallowed
   for request-smuggling reasons (RFC 9484 §11).
@@ -166,6 +174,28 @@ not exposed.
 - **End-to-end security:** because the CDN terminates the outer TLS, this mode
   needs an inner layer — see [§6.5](#65-cdn-mode-inner-layer).
 
+#### Wire format inside the WebSocket
+
+The WebSocket carries binary messages. Their bytes, joined, are the inner
+TLS 1.3 stream of [§6.5](#65-cdn-mode-inner-layer). Inside that stream the
+tunnel is a sequence of frames:
+
+```
+ type (1 byte) | length (2 bytes, big endian) | body (length bytes)
+
+ type 0  packet      body = one IP packet
+ type 1  padded      body = packet length (2 bytes) | IP packet | padding
+ type 2  parameters  body = JSON, server → client, always the first frame:
+                     {"v":1,"addresses":[…],"routes":[…],"dns":[…],"mtu":1280}
+ type 3  keepalive   body is ignored
+```
+
+A receiver ignores frame types it does not know. Each side sends a keepalive
+when it has sent nothing for 10 to 20 seconds and gives the session up after 60
+seconds without any frame. The server sends nothing before the inner handshake
+has succeeded. Requests for any other path, and requests that are not a
+WebSocket upgrade, get the plain 404 of an empty web server.
+
 This mode is **optional** and off by default. It is selected explicitly for a
 CDN endpoint; it does not replace the direct fast path, which stays primary for
 everyone not behind a CDN.
@@ -177,6 +207,13 @@ first that completes a tunnel (a "happy-eyeballs"-style race; exact timing is an
 implementation detail of the library, to be tuned). If UDP 443 is blocked, the
 fast path simply fails and the reach path is used. Re-probe for the fast path
 periodically so a device that moved to a better network upgrades itself.
+
+As built today: the client tries its configured transports **in order**, one
+after the other, with a 5 second limit each, and takes the first that works. A
+silent server never says no, so a blocked fast path costs the full 5 seconds
+before the fallback starts. Racing and periodic re-probing are not built. When
+a device connects again on another transport the server moves it over and
+closes the old session.
 
 ---
 
@@ -232,14 +269,61 @@ The user asked for a server that reveals nothing to strangers ("stay silent").
 Combined with mutual TLS, the intent is: a peer that cannot present a valid
 client certificate learns nothing and gets no tunnel.
 
-**Honest limits to resolve in design (see [§13](#13-open-items-and-unverified-claims)):**
+#### The knock (fast path)
 
-- QUIC requires the server to answer the client's Initial packet to run the
-  handshake, so a *literally* silent server is not possible at the QUIC layer.
-  The realistic goal is that an unauthenticated peer sees only a normal TLS
-  rejection (or is handed off to benign behaviour), never a snakey-specific
-  signal. The exact mechanism must be verified against `quic-go`/`crypto/tls`
-  before it is promised.
+A QUIC server has to answer a client's first packet to run the handshake, so
+by default anyone can see that a QUIC server is there. snakey closes that with
+a **knock**:
+
+- Server and clients share a 32-byte **knock key**.
+- Every QUIC packet with a long header (that is every packet of a handshake)
+  carries a Source Connection ID that the client chooses freely and that
+  travels in the clear ([RFC 8999 §5.1][rfc8999], [RFC 9000 §7.2][rfc9000]).
+  A snakey client sets it to a 20-byte token:
+
+  ```
+  token = nonce (8 random bytes) | HMAC-SHA256(knock key,
+              "snakey knock v1" | nonce | window)[0:12]
+  window = Unix time / 60 s, as 8 bytes big endian
+  ```
+
+- The server checks the token on the raw UDP payload **before** the QUIC stack
+  sees the packet. A long-header packet without a valid token for the current
+  window, the one before or the one after is dropped. Nothing is sent back: no
+  handshake, no version negotiation, no error. Short-header packets go to the
+  QUIC stack, which ignores the ones that belong to no connection; no stateless
+  reset key is configured, so it does not answer those either.
+
+This is verified in code: `quic-go` v0.66.0 takes the client's first Source
+Connection ID from `Transport.ConnectionIDGenerator` (`transport.go`), and
+reads packets through a `ReadBatch` method when the socket it is given has one
+(`internal/udp/conn_oob.go`), which is where the filter sits. A test sends a
+full QUIC handshake without a knock, one with a wrong key, and raw probes, and
+checks that the server sends zero packets.
+
+The knock is **not** the authentication. That is still mutual TLS. The knock
+only decides whether the server answers at all.
+
+**Honest limits:**
+
+- **Replay.** Someone who records a client's packet can replay its token for up
+  to about three minutes and get a QUIC handshake reply. They learn that a QUIC
+  server exists there, which they already saw by watching the client, and they
+  cannot finish the handshake.
+- **Clocks.** Client and server clocks must agree to within about a minute. A
+  device with a wrong clock gets silence.
+- **One key for all devices.** A removed device still knows the knock key. It
+  can make the server answer, but mutual TLS refuses it. Changing the knock key
+  means updating every device.
+- **A 20-byte connection ID** is allowed by QUIC v1 but is longer than most
+  clients use, so it is one more thing that makes the client's packets
+  recognisable as snakey to someone who knows snakey.
+- On the WebSocket path the listening TCP port still accepts connections; the
+  server there answers like an empty web server ([§4.4](#44-cdn-path--websocket-over-tls)).
+  Behind a Cloudflare Tunnel there is no listening port on the public address
+  at all.
+
+**Other limits:**
 - On a network that **forces** TLS inspection, mutual TLS cannot be
   man-in-the-middled (the firewall has no client certificate to present
   upstream), so the firewall must either **bypass** the session uninspected or
@@ -265,9 +349,15 @@ server, inside the WebSocket. This is the "inner layer" deliberately **not**
 used in direct mode ([§6.1](#61-encryption)); it is scoped to CDN mode, where a
 middlebox genuinely sits in the path. The inner channel carries the real device
 authentication (per-device keys) and encryption, so the CDN relays ciphertext it
-cannot read. The concrete inner construction (e.g. an inner TLS 1.3 session, or
-a Noise handshake) is an open choice in [§13](#13-open-items-and-unverified-claims);
-it must be a reviewed construction, not hand-rolled.
+cannot read.
+
+**Decided (2026-12-12): the inner channel is a second TLS 1.3 session**, Go's
+`crypto/tls` again, with ALPN `snakey-ws/1`. It uses the same device keys, the
+same allow-list and the same pinned server key as the fast path, so a device
+needs one key pair for both transports and nothing new is invented. The cost is
+TLS record overhead twice and, as [Xue et al.][xue2024] describe, a TLS
+handshake inside a tunnel is a recognisable pattern; start-of-connection
+padding ([§7](#7-traffic-shape-hardening)) is applied to it.
 
 ### 6.6 Session setup
 
@@ -286,6 +376,19 @@ it must be a reviewed construction, not hand-rolled.
   bandwidth cost, no added latency. Steady-state traffic is not reshaped (the
   same research finds padding alone has limited value, so paying for it
   everywhere is not worth the speed loss for this threat model).
+- **How it is applied.** The first 32 packets in each direction are shaped.
+  On the WebSocket path each of those frames gets 0 to 512 random bytes of
+  padding (frame type 1, [§4.4](#44-cdn-path--websocket-over-tls)). On the fast
+  path IP packets travel as QUIC datagrams in the standard CONNECT-IP format,
+  which has no padding field, so 0 to 2 dummy packets of random size ("chaff")
+  are sent next to each of those packets instead. A chaff packet is a
+  well-formed IP packet with protocol number 253 (reserved for experiments by
+  [RFC 3692][rfc3692]); the receiving endpoint drops every protocol-253 packet
+  that arrives from the tunnel, so real traffic with protocol 253 cannot be
+  tunnelled. RFC 3692 means these numbers for experiments, not for shipped
+  products; chaff never leaves the two tunnel endpoints, but a registered
+  CONNECT-IP way to pad would be the cleaner fix. The QUIC handshake itself is not touched: QUIC already pads a
+  client's first packets to 1200 bytes ([RFC 9000 §14.1][rfc9000]).
 - **Connection fingerprint:** v1 uses the Go TLS/QUIC stack as-is ("plain Go
   everywhere"). Note for review: against enterprise DPI that flags unknown TLS
   clients this is a weakness; browser-mimicking libraries exist
@@ -308,6 +411,16 @@ it must be a reviewed construction, not hand-rolled.
   pluggable-CC forks; the reference algorithm is [draft-ietf-ccwg-bbr][bbr].
   Carrying a fork is a lasting maintenance cost and is taken on deliberately for
   the speed goal.
+- **Status:** not built. The implementation uses stock `quic-go`, so the fast
+  path runs Reno today. What was checked: the tag `v0.65.0` that the Go module
+  proxy serves for `apernet/quic-go` has no congestion-control hook in its
+  public API; the Hysteria project pins an untagged commit of that fork
+  (`v0.65.1-0.20261109005002-2895f039137a` in its `core/go.mod`) and keeps its
+  BBR in its own tree. That fork is one minor version behind the `quic-go`
+  v0.66.0 that `connect-ip-go` v0.8.0 requires. Swapping it in needs a `replace`
+  line, which Go applies only when snakey is the main module, so other programs
+  importing the snakey library would silently get Reno. This needs its own
+  piece of work and a decision.
 - **Nested congestion control:** RFC 9484 §10 notes proxied traffic meets at
   least two congestion controllers. The outer connection **MAY disable
   congestion control for packets that carry only QUIC DATAGRAM frames**; snakey
@@ -323,6 +436,13 @@ it must be a reviewed construction, not hand-rolled.
   in a DATAGRAM capsule; it is dropped and an ICMP "Packet Too Big" is returned
   to the inner sender (RFC 9484 §10.1). `connect-ip-go` already builds these
   ICMP replies.
+- As built: the tunnel MTU is one number per server (default 1280, at most
+  1372) and the client must be configured with the same number on the fast
+  path. QUIC packets start at tunnel MTU + 80 bytes, so a full-size tunnel
+  packet fits from the first packet on without waiting for path MTU discovery.
+  The path between client and server must therefore carry UDP payloads of that
+  size (1360 bytes by default); on a path that cannot, the fast path fails to
+  connect and the client falls back.
 - `quic-go` performs Path MTU Discovery (RFC 8899) and exposes
   `InitialPacketSize` / `DisablePathMTUDiscovery` for tuning on constrained
   links.
@@ -396,25 +516,25 @@ is made about those projects here, and none of their code lives in this repo.
 
 These are **not** relied on anywhere above as settled fact:
 
-1. **Silent/undetectable server at the QUIC layer** — exact mechanism for
-   giving an unauthenticated prober no snakey-specific signal must be verified
-   against `quic-go` and `crypto/tls` behaviour (§6.4).
+1. **Silent server at the QUIC layer** — *resolved by the knock (§6.4), with
+   the limits listed there.* Not checked: how the knock behaves through NATs
+   and middleboxes that rewrite or inspect QUIC headers, and on a real router.
 2. **Mutual TLS vs forced TLS inspection** — confirm, per target network, that
    the firewall bypasses rather than drops client-cert sessions; where it drops,
    snakey cannot pass and this must be stated to the user (§6.4).
 3. **BBR for quic-go** — confirm a maintained pluggable-CC base exists and its
    licence/quality, before committing to a fork (§8).
-4. **Stream mode UDP** — CONNECT-UDP (RFC 9298) support in the chosen libraries
-   not yet checked (§5).
+4. **Stream mode** — not built. CONNECT-UDP (RFC 9298) support in the chosen
+   libraries not yet checked (§5).
 5. **0-RTT replay specifics** — RFC 9001 §9.2 wording not yet read in full
    (source page was truncated); not needed while 0-RTT is off, but required
    before it is ever enabled.
 6. **Router reachability** — a home server needs inbound UDP+TCP 443; whether
    the router has a public IP (vs CGNAT) and whether 443 is free (router web UI
    / remote-access features may hold it) is unknown pending the user's answers.
-7. **CDN mode inner channel** — the concrete inner construction (inner TLS 1.3
-   vs a Noise handshake), how per-device auth maps onto it, and the WebSocket
-   framing of IP packets are not yet designed (§4.4, §6.5).
+7. **CDN mode inner channel** — *resolved: inner TLS 1.3, framing in §4.4.*
+   Not checked: the transport has **not been run through Cloudflare** yet, only
+   directly and through a local stand-in for the CDN.
 8. **CDN terms / performance** — Cloudflare's idle-timeout value (keepalive
    interval) and whether the intended traffic volume fits Cloudflare's terms of
    service for the free proxy are unconfirmed (§4.4).
@@ -423,6 +543,74 @@ These are **not** relied on anywhere above as settled fact:
    unknown pending the router model. Go has arm64 AES assembly but no 32-bit ARM
    AES assembly.
 
+10. **Speed against WireGuard and OpenVPN** — goal 1 is **not measured**. The
+    only numbers so far are from one machine with no loss and no delay
+    ([§14](#14-implementation-status)), which say nothing about real links.
+11. **Outer congestion control for datagrams** — RFC 9484 §10 allows the outer
+    connection to skip congestion control for datagram-only packets (§8).
+    Stock `quic-go` has no switch for it; not built.
+12. **Platforms** — built and run on Linux x86-64 only. It cross-compiles for
+    Linux arm64 and macOS; the macOS interface setup has never been run. No
+    Windows, iOS or Android packet interface exists (an app supplies its own
+    through the `tunnel.Device` interface).
+13. **IPv6 inside the tunnel** — the code handles both IP versions, but the
+    test machine's kernel has no IPv6, so only IPv4 has been run.
+14. **DNS on the client** — the server's resolvers reach the client and are
+    logged, but the `snakey` program does not change the system's DNS settings.
+15. **No independent security review** has been done.
+16. **Real sleep and network changes** — recovery after sleep is tested by
+    pausing the client process, which stops its keepalives the way a sleeping
+    machine does, but a real suspend (the network interface going down, Wi-Fi
+    joining again, a new address or gateway) has not been run. The code path
+    that re-pins the route to a server whose address changed between sessions
+    (a CDN) has not been exercised either.
+17. **Kill switch scope** — it is made of routes into the client's own
+    interface, so it lasts only while the `snakey` client process runs; a
+    crash or a kill removes it. It blocks what the server's routes cover (and
+    all IPv6 when all IPv4 is tunnelled). A first run blocks everything until
+    the server has told the device its routes. Traffic to the local network
+    and to the server's own address is never blocked. If the system's DNS
+    resolver is not on the local network, a blocked device that has never
+    resolved its server's name cannot do so; addresses resolved earlier are
+    remembered. Not run on macOS.
+
+---
+
+## 14. Implementation status
+
+Built in this repository (Go 1.26, `quic-go` v0.66.0, `connect-ip-go` v0.8.0,
+`coder/websocket` v1.8.16, `golang.zx2c4.com/wireguard/tun`):
+
+| Part | Where | Tested how |
+|------|-------|------------|
+| Device keys, pins, allow-list, mutual TLS 1.3 | `snakey/auth` | unit tests: allowed, unknown, removed device; wrong server key; no certificate; TLS 1.2 refused |
+| Knock | `snakey/auth`, `snakey/transport` | unit tests; a test that the server sends zero packets to a QUIC client without a valid knock and to raw probes |
+| Fast path: HTTP/3, CONNECT-IP, datagrams | `snakey/transport` | in-process tests; real TUN interfaces in two network namespaces (ping, full-MTU packet, TCP with iperf3) |
+| WebSocket path with inner TLS 1.3 | `snakey/cdn` | same; plus a test that a recorder at the CDN's position never sees tunnelled bytes |
+| Start-of-connection padding and chaff | `snakey/shape` | unit tests; chaff never leaves the tunnel endpoints |
+| Fallback between transports, session replacement | `snakey/transport`, `snakey/tunnel` | in-process test with a dead UDP port |
+| `snakey` program: `keygen`, `knockkey`, `server`, `client` | `cmd/snakey` | `scripts/e2e.sh` |
+| Kill switch (interface held from before the first connection, IPv6 blocked on a full tunnel), redial at once after a sleep | `cmd/snakey` | unit tests; `scripts/e2e.sh` stops the server and pauses the client until the server drops it |
+| Setup wizards (`setup server`, `setup client`), invite, `device add/remove/list/invite` | `cmd/snakey` | scripted-answer tests; `scripts/e2e.sh` runs a tunnel on each transport from wizard-written files only |
+
+Not built: the HTTP/2 reach path (§4.3), racing and re-probing (§4.5), stream
+mode (§5), BBR and the datagram congestion-control bypass (§8), 0-RTT (off by
+design, §6.6).
+
+The package layout differs a little from the proposal in §10: `transport` holds
+the fast path and the fallback dialer, `tunnel` holds what both transports
+share (session, device, router) rather than the CONNECT-IP wiring, and `tun` is
+added for the operating system's interface.
+
+One measurement exists, and it is **not** a speed claim: on a single x86-64
+machine, between two network namespaces joined by a virtual cable (no loss, no
+delay, limited only by CPU), one TCP stream through the tunnel ran at about
+575 Mbit/s on the fast path and about 655 Mbit/s on the WebSocket path. On such
+a link the WebSocket path is ahead because kernel TCP is cheaper per byte than
+QUIC in user space; the fast path's advantages (no head-of-line blocking, no
+TCP-over-TCP) only show on links with loss and delay, which have not been
+measured.
+
 ---
 
 ## References
@@ -430,6 +618,8 @@ These are **not** relied on anywhere above as settled fact:
 - [RFC 9484 — Proxying IP in HTTP (CONNECT-IP)][rfc9484]
 - [RFC 9298 — Proxying UDP in HTTP (CONNECT-UDP)][rfc9298]
 - [RFC 6455 — The WebSocket Protocol][rfc6455]
+- [RFC 8999 — Version-Independent Properties of QUIC][rfc8999] ·
+  [RFC 9000 — QUIC][rfc9000] · [RFC 3692 — experimental protocol numbers][rfc3692]
 - [Cloudflare: WebSockets (all plans)][cf-ws] ·
   [Cloudflare: HTTP/2 to origin][cf-h2] ·
   [Cloudflare: network ports][cf-ports] ·
@@ -447,6 +637,9 @@ These are **not** relied on anywhere above as settled fact:
 [rfc9484]: https://www.rfc-editor.org/rfc/rfc9484.html
 [rfc9298]: https://www.rfc-editor.org/rfc/rfc9298.html
 [rfc6455]: https://www.rfc-editor.org/rfc/rfc6455.html
+[rfc8999]: https://www.rfc-editor.org/rfc/rfc8999.html
+[rfc9000]: https://www.rfc-editor.org/rfc/rfc9000.html
+[rfc3692]: https://www.rfc-editor.org/rfc/rfc3692.html
 [cf-ws]: https://developers.cloudflare.com/network/websockets/
 [cf-h2]: https://developers.cloudflare.com/speed/optimization/protocol/http2-to-origin
 [cf-ports]: https://developers.cloudflare.com/fundamentals/reference/network-ports/

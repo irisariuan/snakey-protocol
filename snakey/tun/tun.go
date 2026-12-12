@@ -1,0 +1,194 @@
+//go:build linux || darwin
+
+// Package tun opens the operating system's TUN interface and sets its
+// addresses and routes. It is used by the snakey program; an application
+// that has its own packet source (a phone's VPN API, a userspace network
+// stack) implements tunnel.Device itself and does not need this package.
+package tun
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"os/exec"
+	"strings"
+	"sync"
+
+	wgtun "golang.zx2c4.com/wireguard/tun"
+)
+
+// offset is the room kept in front of each packet for the headers the
+// operating system's TUN interface needs (10 bytes on Linux, 4 on macOS).
+const offset = 16
+
+// Device is an operating system TUN interface as a tunnel.Device.
+type Device struct {
+	dev  wgtun.Device
+	name string
+
+	rmu   sync.Mutex
+	bufs  [][]byte
+	sizes []int
+	next  int
+	count int
+
+	wmu  sync.Mutex
+	wbuf []byte
+
+	cmu     sync.Mutex
+	cleanup map[string]func()
+
+	// What Configure applied last, so the next call can change it in
+	// place: new routes are added before old ones are removed, and the
+	// interface never stops covering what both have in common.
+	addrs  []netip.Prefix
+	routes []netip.Prefix
+}
+
+// addCleanup records how to undo a route outside the device, once per key.
+func (d *Device) addCleanup(key string, undo func()) {
+	d.cmu.Lock()
+	defer d.cmu.Unlock()
+	if d.cleanup == nil {
+		d.cleanup = make(map[string]func())
+	}
+	d.cleanup[key] = undo
+}
+
+// Open creates a TUN interface. name may be empty to let the system pick
+// (on macOS it must be "utun" or "utunN").
+func Open(name string, mtu int) (*Device, error) {
+	if name == "" {
+		name = defaultName
+	}
+	dev, err := wgtun.CreateTUN(name, mtu)
+	if err != nil {
+		return nil, fmt.Errorf("tun: creating %s: %w", name, err)
+	}
+	real, err := dev.Name()
+	if err != nil {
+		dev.Close()
+		return nil, err
+	}
+	// The kernel may hand over one large TCP segment that the library
+	// splits into up to BatchSize packets, each at most one MTU.
+	n := dev.BatchSize()
+	d := &Device{dev: dev, name: real, bufs: make([][]byte, n), sizes: make([]int, n), wbuf: make([]byte, offset+65535)}
+	for i := range d.bufs {
+		d.bufs[i] = make([]byte, offset+max(mtu, 1500)+64)
+	}
+	return d, nil
+}
+
+// Name returns the interface name.
+func (d *Device) Name() string { return d.name }
+
+func (d *Device) Read(b []byte) (int, error) {
+	d.rmu.Lock()
+	defer d.rmu.Unlock()
+	for d.next >= d.count {
+		n, err := d.dev.Read(d.bufs, d.sizes, offset)
+		if err != nil {
+			if errors.Is(err, wgtun.ErrTooManySegments) {
+				continue
+			}
+			return 0, err
+		}
+		d.next, d.count = 0, n
+	}
+	i := d.next
+	d.next++
+	return copy(b, d.bufs[i][offset:offset+d.sizes[i]]), nil
+}
+
+func (d *Device) Write(b []byte) (int, error) {
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	if len(b) > len(d.wbuf)-offset {
+		return 0, errors.New("tun: packet too large")
+	}
+	n := copy(d.wbuf[offset:], b)
+	if _, err := d.dev.Write([][]byte{d.wbuf[:offset+n]}, offset); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// Close removes the routes this device added outside itself and closes
+// the interface, which removes its own addresses and routes.
+func (d *Device) Close() error {
+	d.cmu.Lock()
+	for _, undo := range d.cleanup {
+		undo()
+	}
+	d.cleanup = nil
+	d.cmu.Unlock()
+	return d.dev.Close()
+}
+
+// Settings is what Configure applies to the interface.
+type Settings struct {
+	MTU int
+	// Addresses are the interface's own addresses. A prefix shorter
+	// than a host prefix also makes that network on-link.
+	Addresses []netip.Prefix
+	// Routes are sent into the tunnel.
+	Routes []netip.Prefix
+	// Block are routes that exist only so that traffic is dropped
+	// rather than sent over the normal network. They are treated like
+	// Routes, except that IPv6 ones are skipped without an error on a
+	// system that has no IPv6 at all.
+	Block []netip.Prefix
+	// Keep is an address that must stay reachable outside the tunnel
+	// even if a route covers it: the server's outer address, seen from a
+	// client. The zero value means none.
+	Keep netip.Addr
+}
+
+// splitDefault replaces a default route by two half routes, so that the
+// system's own default route is left in place and takes over again when
+// the tunnel goes away.
+func splitDefault(routes []netip.Prefix) []netip.Prefix {
+	var out []netip.Prefix
+	for _, r := range routes {
+		r = r.Masked()
+		if r.Bits() != 0 {
+			out = append(out, r)
+			continue
+		}
+		if r.Addr().Is4() {
+			out = append(out, netip.MustParsePrefix("0.0.0.0/1"), netip.MustParsePrefix("128.0.0.0/1"))
+		} else {
+			out = append(out, netip.MustParsePrefix("::/1"), netip.MustParsePrefix("8000::/1"))
+		}
+	}
+	return out
+}
+
+func covers(routes []netip.Prefix, a netip.Addr) bool {
+	if !a.IsValid() {
+		return false
+	}
+	for _, r := range routes {
+		if r.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+func run(name string, args ...string) error {
+	out, err := exec.Command(name, args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func output(name string, args ...string) (string, error) {
+	out, err := exec.Command(name, args...).Output()
+	if err != nil {
+		return "", fmt.Errorf("%s %s: %w", name, strings.Join(args, " "), err)
+	}
+	return string(out), nil
+}

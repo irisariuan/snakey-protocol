@@ -102,8 +102,13 @@ func TestFastPathCarriesPacketsBothWays(t *testing.T) {
 		if len(p.Routes) != 2 {
 			t.Fatalf("routes = %v", p.Routes)
 		}
-		if len(p.DNS) != 1 || p.DNS[0] != gateway {
-			t.Fatalf("dns = %v", p.DNS)
+		// DNS may arrive a moment after the session is up.
+		deadline := time.Now().Add(2 * time.Second)
+		for len(s.Params().DNS) == 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if dns := s.Params().DNS; len(dns) != 1 || dns[0] != gateway {
+			t.Fatalf("dns = %v", dns)
 		}
 
 		cliDev := testkit.NewDevice(4096)

@@ -51,12 +51,20 @@ func quicConfig(mtu int) *quic.Config {
 		KeepAlivePeriod:   15 * time.Second,
 		MaxIdleTimeout:    45 * time.Second,
 		Allow0RTT:         false,
+		// The IP packets in the tunnel belong to connections that run
+		// their own congestion control. A second controller on the
+		// outer connection halves the window on every random loss and
+		// starves them: measured 2.8 Mbit/s instead of 40 on a lossy
+		// 50 Mbit/s link. RFC 9484 Section 10 allows skipping it. This
+		// field exists only in the patched quic-go in third_party/.
+		DisableCongestionControl: true,
 	}
 }
 
 // fastSession is a tunnel.Session over one CONNECT-IP stream.
 type fastSession struct {
 	conn     *connectip.Conn
+	mu       sync.Mutex // guards params.DNS, which can arrive late
 	params   tunnel.Params
 	peer     string
 	underlay netip.Addr
@@ -70,10 +78,16 @@ type fastSession struct {
 	closeFn   func()
 }
 
-func (s *fastSession) Params() tunnel.Params { return s.params }
-func (s *fastSession) Transport() string     { return "quic" }
-func (s *fastSession) Peer() string          { return s.peer }
-func (s *fastSession) Underlay() netip.Addr  { return s.underlay }
+func (s *fastSession) Params() tunnel.Params {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.params
+	p.DNS = append([]netip.Addr(nil), s.params.DNS...)
+	return p
+}
+func (s *fastSession) Transport() string    { return "quic" }
+func (s *fastSession) Peer() string         { return s.peer }
+func (s *fastSession) Underlay() netip.Addr { return s.underlay }
 
 func (s *fastSession) ReadPacket(b []byte) (int, error) {
 	for {
@@ -460,17 +474,26 @@ func DialFast(ctx context.Context, t FastTarget, d *tunnel.Dialer) (tunnel.Sessi
 			}
 		}
 	}
-	// DNS arrives as a separate capsule and may come a moment later, or
-	// never if the server has none configured. Give it a short time.
-	dctx, dcancel := context.WithTimeout(sctx, 300*time.Millisecond)
-	if confs, err := conn.ReceiveDNSConfiguration(dctx); err == nil {
-		for _, c := range confs {
-			for _, ns := range c.Nameservers {
-				s.params.DNS = append(s.params.DNS, ns.IPv4Addresses...)
-				s.params.DNS = append(s.params.DNS, ns.IPv6Addresses...)
+	// DNS arrives as a separate capsule, a moment later or never (a
+	// server with no resolvers sends none). Do not hold the session up
+	// for it; take it, and any later update, when it comes.
+	go func() {
+		for {
+			confs, err := conn.ReceiveDNSConfiguration(sctx)
+			if err != nil {
+				return
 			}
+			var dns []netip.Addr
+			for _, c := range confs {
+				for _, ns := range c.Nameservers {
+					dns = append(dns, ns.IPv4Addresses...)
+					dns = append(dns, ns.IPv6Addresses...)
+				}
+			}
+			s.mu.Lock()
+			s.params.DNS = dns
+			s.mu.Unlock()
 		}
-	}
-	dcancel()
+	}()
 	return s, nil
 }

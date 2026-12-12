@@ -1,0 +1,129 @@
+# snakey against WireGuard and OpenVPN
+
+Measured 2026-12-12 on emulated links. Raw numbers:
+[bench/results/2026-12-12.csv](../bench/results/2026-12-12.csv).
+
+## Short answer
+
+- On links with delay and loss, snakey's fast path (QUIC) now matches
+  WireGuard and OpenVPN over UDP on speed, and keeps latency under load as
+  low as they do.
+- It did **not** before this change: with stock quic-go it ran at 2.8 Mbit/s
+  where WireGuard ran at 39 (50 Mbit/s link, 60 ms RTT, 1% loss). The cause
+  was quic-go's own congestion control on the tunnel's packets. It is now off
+  (see "The fix" below).
+- snakey's fallback (WebSocket over TCP) is slower on lossy links, as every
+  TCP tunnel is, OpenVPN over TCP included. It is still faster than OpenVPN
+  over TCP there.
+- On a link with no limit, snakey's fast path uses more CPU per byte than
+  wireguard-go (about 400 against 1350 Mbit/s on this machine). This matters
+  on a router and is the next thing to work on.
+- Connecting takes one round trip more than WireGuard (the CONNECT-IP request
+  after the QUIC handshake), and is far faster than OpenVPN.
+
+## Results
+
+Median of 3 runs per cell. Each throughput test is one TCP stream (iperf3,
+8 s). "Down" means the server sends to the device. "RTT under load" is ping
+while the download runs, so it shows how much the tunnel adds to queueing.
+"Connect" is from starting the client program until the first ping through
+the tunnel is answered, so it includes one round trip for the ping itself.
+
+Links (one-way delay is half the RTT):
+
+| Link | Speed cap | RTT | Random loss (each way) |
+|---|---|---|---|
+| clean | none | 0 | 0 |
+| fiber | 200 Mbit/s | 10 ms | 0 |
+| far | 50 Mbit/s | 60 ms | 1% |
+| lossy | 20 Mbit/s | 100 ms | 3% |
+
+| Link | Tunnel | Connect (ms) | Idle RTT (ms) | RTT under load (ms) | Down (Mbit/s) | Up (Mbit/s) |
+|---|---|--:|--:|--:|--:|--:|
+| clean | none | – | 0.2 | 3.4 | 3049 | 2039 |
+| clean | quic | 30.0 | 1.1 | 1.9 | 396 | 373 |
+| clean | ws | 32.0 | 1.0 | 8.3 | 681 | 474 |
+| clean | wireguard | 41.0 | 1.0 | 6.6 | 1349 | 1217 |
+| clean | openvpn_udp | 2084 | 0.7 | 2.5 | 909 | 807 |
+| clean | openvpn_tcp | 3111 | 0.7 | 10.9 | 493 | 470 |
+| fiber | none | – | 10.8 | 18.2 | 192 | 192 |
+| fiber | quic | 67.0 | 11.6 | 18.5 | 180 | 182 |
+| fiber | ws | 88.0 | 11.6 | 48.4 | 174 | 172 |
+| fiber | wireguard | 64.0 | 11.7 | 18.0 | 184 | 184 |
+| fiber | openvpn_udp | 2092 | 11.4 | 18.2 | 184 | 184 |
+| fiber | openvpn_tcp | 3118 | 11.4 | 42.2 | 177 | 177 |
+| far | none | – | 60.9 | 76.3 | 45.2 | 45.4 |
+| far | quic | 218 | 62.4 | 64.0 | 42.3 | 42.8 |
+| far | ws | 400 | 61.5 | 145 | 37.6 | 33.4 |
+| far | wireguard | 167 | 61.6 | 65.6 | 43.3 | 43.4 |
+| far | openvpn_udp | 2145 | 61.1 | 67.4 | 44.2 | 43.4 |
+| far | openvpn_tcp | 3166 | 136 | 176 | 36.3 | 35.3 |
+| lossy | none | – | 101 | 108 | 17.3 | 16.9 |
+| lossy | quic | 329 | 103 | 109 | 15.9 | 15.4 |
+| lossy | ws | 973 | 122 | 199 | 10.4 | 5.5 |
+| lossy | wireguard | 241 | 102 | 108 | 16.5 | 16.4 |
+| lossy | openvpn_udp | 3211 | 101 | 115 | 16.6 | 16.3 |
+| lossy | openvpn_tcp | 3528 | 307 | 258 | 11.7 | 7.2 |
+
+"none" is the same link with no tunnel, the upper limit.
+
+## The fix
+
+Stock quic-go v0.66.0 puts every QUIC DATAGRAM frame under its Reno
+congestion controller, which cuts its window to 70% on each lost packet. The
+TCP connection inside the tunnel already does the same thing, so on random
+loss the two controllers stack and the tunnel starves. RFC 9484 Section 10
+allows the outer connection to skip congestion control for packets that carry
+only DATAGRAM frames. snakey now does that through a small patch to a vendored
+quic-go (`third_party/quic-go/SNAKEY-PATCH.md`). This is the same model as
+WireGuard, which has no congestion control of its own.
+
+First run, stock quic-go, one run each (IPERF_T=3):
+
+| Link | snakey fast path | WireGuard |
+|---|--:|--:|
+| far | 2.8 Mbit/s | 39.1 Mbit/s |
+| lossy | 0.7 Mbit/s | 13.6 Mbit/s |
+
+`TestFastPathKeepsRateUnderLoss` in `snakey/transport` guards this: it
+sends 3000 packets through a relay with 20 ms delay and 2% loss. With the
+patch it takes 0.7 s; with congestion control on, 9 s, and the test fails.
+
+## How it was measured
+
+`sudo sh bench/run.sh 3 > results.csv`, then
+`python3 bench/summary.py results.csv`.
+
+- One virtual machine: 4 cores of an Intel Xeon at 2.30 GHz, Linux 6.18.
+  Server and client run in two network namespaces on the same machine and
+  share its CPU.
+- The link is `bench/linkemu`, a user-space program joining the namespaces
+  with two TUN interfaces. It adds a fixed delay each way, drops packets at
+  random with the given chance, and caps the speed with a drop-tail queue of
+  one bandwidth-delay product (at least 64 KiB).
+- snakey: this repository, `quic` = fast path (HTTP/3, CONNECT-IP,
+  datagrams), `ws` = WebSocket with TLS and the inner TLS 1.3 layer, both
+  with start-of-connection padding on (the default). Tunnel MTU 1280.
+- WireGuard: wireguard-go (golang.zx2c4.com/wireguard
+  v0.0.0-20261024220952-b3bc704ef0ee), MTU 1420.
+- OpenVPN 2.6.19, peer-to-peer TLS, AES-256-GCM, `--disable-dco` (no kernel
+  module), MTU 1500.
+- iperf3 3.16, Linux default TCP (CUBIC) inside every tunnel.
+
+## Limits of these numbers
+
+- **Everything runs in user space**, snakey included. Kernel WireGuard (as on
+  most routers and phones) uses much less CPU than wireguard-go, so on a
+  fast link it would be further ahead.
+- **One machine, x86-64.** The router is arm64; its CPU will set the limit on
+  fast links. Not measured there.
+- **Emulated loss is random and independent.** Real Wi-Fi and mobile loss
+  comes in bursts, and real queues differ.
+- **Different MTUs**: snakey 1280, WireGuard 1420, OpenVPN 1500. A smaller MTU
+  costs a few percent of throughput on capped links.
+- **Connect time for OpenVPN** (about 2 s) comes mostly from its own timers
+  in this setup, not from the link; it was not tuned.
+- **The WebSocket path through Cloudflare** was not measured; Cloudflare adds
+  its own hop and TLS termination.
+- One TCP stream per test. Many parallel streams, or UDP traffic such as video
+  calls, were not measured.

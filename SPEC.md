@@ -403,28 +403,45 @@ padding ([§7](#7-traffic-shape-hardening)) is applied to it.
 
 ## 8. Congestion control
 
-- Target: **BBR** on the QUIC path (the client's answer), which generally does
-  better than loss-based control on long or lossy links.
-- Reality: `quic-go` v0.66.0 ships **only Reno**; its congestion package is
-  internal, so BBR needs a fork or a pluggable-CC patch. Candidate bases to
-  evaluate before writing our own: [`apernet/quic-go`][apernet] and other
-  pluggable-CC forks; the reference algorithm is [draft-ietf-ccwg-bbr][bbr].
-  Carrying a fork is a lasting maintenance cost and is taken on deliberately for
-  the speed goal.
-- **Status:** not built. The implementation uses stock `quic-go`, so the fast
-  path runs Reno today. What was checked: the tag `v0.65.0` that the Go module
-  proxy serves for `apernet/quic-go` has no congestion-control hook in its
-  public API; the Hysteria project pins an untagged commit of that fork
-  (`v0.65.1-0.20261109005002-2895f039137a` in its `core/go.mod`) and keeps its
-  BBR in its own tree. That fork is one minor version behind the `quic-go`
-  v0.66.0 that `connect-ip-go` v0.8.0 requires. Swapping it in needs a `replace`
-  line, which Go applies only when snakey is the main module, so other programs
-  importing the snakey library would silently get Reno. This needs its own
-  piece of work and a decision.
-- **Nested congestion control:** RFC 9484 §10 notes proxied traffic meets at
-  least two congestion controllers. The outer connection **MAY disable
-  congestion control for packets that carry only QUIC DATAGRAM frames**; snakey
-  should use this on the IP/datagram fast path to cut the double-control cost.
+- **Decision so far: no congestion control on the outer QUIC connection.**
+  The IP packets in the tunnel belong to connections (TCP, QUIC, games, calls)
+  that already run their own congestion control. RFC 9484 §10 says proxied
+  traffic meets at least two controllers and that the outer connection **MAY
+  disable congestion control for packets that carry only QUIC DATAGRAM
+  frames**. snakey does this, the same model as WireGuard, which has no
+  congestion control of its own.
+- **Why, measured:** with stock `quic-go` (Reno on everything, DATAGRAM frames
+  included) the fast path ran at **2.8 Mbit/s** on an emulated 50 Mbit/s link
+  with 60 ms RTT and 1% loss, where WireGuard ran at 39 Mbit/s. Reno cuts its
+  window to 70% on every loss (`renoBeta = 0.7` in its
+  `reno_sender.go`), so random loss starves the tunnel, and the inner TCP
+  then backs off a second time. With the outer controller off, the same link
+  gives about 40 Mbit/s, level with WireGuard. Method and full numbers:
+  [docs/BENCHMARK.md](docs/BENCHMARK.md).
+- **How:** stock `quic-go` v0.66.0 has no switch for this; its congestion
+  package is internal. snakey carries a vendored copy with one small patch in
+  `third_party/quic-go` (see `SNAKEY-PATCH.md` there) that adds
+  `quic.Config.DisableCongestionControl`. The switch covers the whole
+  connection, so the few stream frames (the CONNECT-IP request and capsules)
+  are not paced either; they are tiny. Loss recovery for stream frames, and
+  flow control, are unchanged. A `replace` line in `go.mod` points at the copy.
+  Go applies `replace` only in the main module, so a program that imports the
+  snakey library must add the same line, or it fails to build (it does not
+  silently fall back to Reno).
+- **What this gives up:** like WireGuard, the outer connection no longer slows
+  down by itself. A sender inside the tunnel that ignores congestion (a UDP
+  flood) fills the link and the bottleneck queue, as it would without a
+  tunnel.
+- **BBR (the client's earlier answer):** not built. With the outer controller
+  off, BBR on the outer connection has nothing left to do on the IP fast path.
+  It would matter for stream mode (§5), where snakey itself carries TCP data in
+  QUIC streams; it can be added then. Candidate bases checked: the tag
+  `v0.65.0` that the Go module proxy serves for [`apernet/quic-go`][apernet]
+  has no congestion-control hook in its public API; the Hysteria project pins
+  an untagged commit of that fork (`v0.65.1-0.20261109005002-2895f039137a`)
+  and keeps its BBR in its own tree; that fork is one minor version behind the
+  `quic-go` v0.66.0 that `connect-ip-go` v0.8.0 requires. The reference
+  algorithm is [draft-ietf-ccwg-bbr][bbr].
 
 ---
 
@@ -522,8 +539,8 @@ These are **not** relied on anywhere above as settled fact:
 2. **Mutual TLS vs forced TLS inspection** — confirm, per target network, that
    the firewall bypasses rather than drops client-cert sessions; where it drops,
    snakey cannot pass and this must be stated to the user (§6.4).
-3. **BBR for quic-go** — confirm a maintained pluggable-CC base exists and its
-   licence/quality, before committing to a fork (§8).
+3. **BBR for quic-go** — *not needed on the IP fast path once its outer
+   congestion control is off (§8).* Still open for stream mode.
 4. **Stream mode** — not built. CONNECT-UDP (RFC 9298) support in the chosen
    libraries not yet checked (§5).
 5. **0-RTT replay specifics** — RFC 9001 §9.2 wording not yet read in full
@@ -543,12 +560,13 @@ These are **not** relied on anywhere above as settled fact:
    unknown pending the router model. Go has arm64 AES assembly but no 32-bit ARM
    AES assembly.
 
-10. **Speed against WireGuard and OpenVPN** — goal 1 is **not measured**. The
-    only numbers so far are from one machine with no loss and no delay
-    ([§14](#14-implementation-status)), which say nothing about real links.
-11. **Outer congestion control for datagrams** — RFC 9484 §10 allows the outer
-    connection to skip congestion control for datagram-only packets (§8).
-    Stock `quic-go` has no switch for it; not built.
+10. **Speed against WireGuard and OpenVPN** — *measured on emulated links on
+    one machine ([docs/BENCHMARK.md](docs/BENCHMARK.md)).* Not measured: real
+    links, the router's arm64 CPU, kernel WireGuard (the comparison used
+    wireguard-go), and the WebSocket path through Cloudflare.
+11. **Outer congestion control for datagrams** — *built: off, through a patched
+    copy of quic-go (§8).* The patch must be carried to each new quic-go
+    release by hand until quic-go offers such a switch itself.
 12. **Platforms** — built and run on Linux x86-64 only. It cross-compiles for
     Linux arm64 and macOS; the macOS interface setup has never been run. No
     Windows, iOS or Android packet interface exists (an app supplies its own
@@ -591,10 +609,11 @@ Built in this repository (Go 1.26, `quic-go` v0.66.0, `connect-ip-go` v0.8.0,
 | Fallback between transports, session replacement | `snakey/transport`, `snakey/tunnel` | in-process test with a dead UDP port |
 | `snakey` program: `keygen`, `knockkey`, `server`, `client` | `cmd/snakey` | `scripts/e2e.sh` |
 | Kill switch (interface held from before the first connection, IPv6 blocked on a full tunnel), redial at once after a sleep | `cmd/snakey` | unit tests; `scripts/e2e.sh` stops the server and pauses the client until the server drops it |
+| No outer congestion control on the fast path (patched quic-go) | `third_party/quic-go`, `snakey/transport` | a test over a lossy, delayed relay that fails with stock quic-go (9 s to send) and passes with the patch (0.7 s); `bench/run.sh` |
 | Setup wizards (`setup server`, `setup client`), invite, `device add/remove/list/invite` | `cmd/snakey` | scripted-answer tests; `scripts/e2e.sh` runs a tunnel on each transport from wizard-written files only |
 
 Not built: the HTTP/2 reach path (§4.3), racing and re-probing (§4.5), stream
-mode (§5), BBR and the datagram congestion-control bypass (§8), 0-RTT (off by
+mode (§5), BBR (§8), 0-RTT (off by
 design, §6.6).
 
 The package layout differs a little from the proposal in §10: `transport` holds
@@ -602,14 +621,8 @@ the fast path and the fallback dialer, `tunnel` holds what both transports
 share (session, device, router) rather than the CONNECT-IP wiring, and `tun` is
 added for the operating system's interface.
 
-One measurement exists, and it is **not** a speed claim: on a single x86-64
-machine, between two network namespaces joined by a virtual cable (no loss, no
-delay, limited only by CPU), one TCP stream through the tunnel ran at about
-575 Mbit/s on the fast path and about 655 Mbit/s on the WebSocket path. On such
-a link the WebSocket path is ahead because kernel TCP is cheaper per byte than
-QUIC in user space; the fast path's advantages (no head-of-line blocking, no
-TCP-over-TCP) only show on links with loss and delay, which have not been
-measured.
+Speed against WireGuard and OpenVPN on emulated links (delay, loss, speed
+cap) is in [docs/BENCHMARK.md](docs/BENCHMARK.md), with how to repeat it.
 
 ---
 

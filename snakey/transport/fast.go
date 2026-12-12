@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -340,10 +341,18 @@ func DialFast(ctx context.Context, t FastTarget, d *tunnel.Dialer) (tunnel.Sessi
 	if err != nil {
 		return nil, err
 	}
-	raddr, err := net.ResolveUDPAddr("udp", t.Addr)
-	if err != nil {
-		return nil, err
+	portNum, err := strconv.Atoi(port)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return nil, fmt.Errorf("fast path: bad port in %q", t.Addr)
 	}
+	ips, err := d.Resolve(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("fast path: %w", err)
+	}
+	if err := d.Guard(ips[0]); err != nil {
+		return nil, fmt.Errorf("fast path: %w", err)
+	}
+	raddr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(ips[0], uint16(portNum)))
 	udp, err := net.ListenUDP("udp", nil)
 	if err != nil {
 		return nil, err

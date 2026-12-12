@@ -185,6 +185,29 @@ snakey client -config client.json
 - If the tunnel drops, the client reconnects, waiting 1 to 30 seconds between
   attempts.
 
+### Sleep, reconnecting and the kill switch
+
+```
+ tunnel up ──▶ tunnel lost ──────────────▶ tunnel up again
+               interface and routes stay
+               packets for the tunnel are dropped, not sent in the clear
+```
+
+- **Short sleep** (under about 45 seconds): the session survives.
+- **Longer sleep:** the server drops the session. When the device wakes, the
+  client sees that the clock jumped by more than 30 seconds, gives the old
+  session up at once and dials again. It does not wait for a timeout.
+- **While the tunnel is down** the interface and its routes stay in place, so
+  traffic that belongs in the tunnel is dropped until the tunnel is back. This
+  covers what the server's routes cover: with `"routes": ["0.0.0.0/0"]` that is
+  all IPv4 traffic except the local network; IPv6 is not covered unless the
+  server routes IPv6. It starts with the first successful connection, not
+  before, and ends when the client stops.
+- `"no_kill_switch": true` removes the interface whenever the tunnel is down,
+  so traffic uses the normal network in between.
+- Tested by pausing the client process for 50 seconds and by stopping the
+  server, not yet by putting a real laptop or phone to sleep.
+
 ## Things to know
 
 - **Clocks.** The fast path's knock depends on the time. If a device's clock is

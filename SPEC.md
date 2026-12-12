@@ -558,6 +558,16 @@ These are **not** relied on anywhere above as settled fact:
 14. **DNS on the client** — the server's resolvers reach the client and are
     logged, but the `snakey` program does not change the system's DNS settings.
 15. **No independent security review** has been done.
+16. **Real sleep and network changes** — recovery after sleep is tested by
+    pausing the client process, which stops its keepalives the way a sleeping
+    machine does, but a real suspend (the network interface going down, Wi-Fi
+    joining again, a new address or gateway) has not been run. The code path
+    that re-pins the route to a server whose address changed between sessions
+    (a CDN) has not been exercised either.
+17. **Kill switch scope** — it drops only traffic that the server's routes send
+    into the tunnel, only after the first successful connection, and only while
+    the `snakey` client process is running. It does not cover IPv6 unless the
+    server routes IPv6.
 
 ---
 
@@ -575,6 +585,7 @@ Built in this repository (Go 1.26, `quic-go` v0.66.0, `connect-ip-go` v0.8.0,
 | Start-of-connection padding and chaff | `snakey/shape` | unit tests; chaff never leaves the tunnel endpoints |
 | Fallback between transports, session replacement | `snakey/transport`, `snakey/tunnel` | in-process test with a dead UDP port |
 | `snakey` program: `keygen`, `knockkey`, `server`, `client` | `cmd/snakey` | `scripts/e2e.sh` |
+| Client keeps its interface between sessions (kill switch), redials at once after a sleep | `cmd/snakey` | unit tests; `scripts/e2e.sh` stops the server and pauses the client for 50 s |
 | Setup wizards (`setup server`, `setup client`), invite, `device add/remove/list/invite` | `cmd/snakey` | scripted-answer tests; `scripts/e2e.sh` runs a tunnel on each transport from wizard-written files only |
 
 Not built: the HTTP/2 reach path (§4.3), racing and re-probing (§4.5), stream

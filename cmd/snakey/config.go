@@ -127,6 +127,11 @@ type clientConfig struct {
 	// NoRoutes leaves the routing table alone: the interface gets its
 	// address and nothing else.
 	NoRoutes bool `json:"no_routes,omitempty"`
+	// NoKillSwitch removes the interface and its routes whenever the
+	// tunnel is down. By default they stay, so traffic meant for the
+	// tunnel is dropped, not sent over the normal network, until the
+	// tunnel is back.
+	NoKillSwitch bool `json:"no_kill_switch,omitempty"`
 }
 
 func loadConfig(path string, v any) (dir string, err error) {

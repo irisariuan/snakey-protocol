@@ -5,13 +5,18 @@
 package tunnel
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/netip"
+	"slices"
+	"sync"
+	"time"
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
 	"github.com/irisariuan/snakey-protocol/snakey/shape"
@@ -215,4 +220,46 @@ type Dialer struct {
 	// Shape is the start-of-connection padding policy.
 	Shape shape.Policy
 	Log   *slog.Logger
+	// Protect, if set, is called with each server address just before
+	// the client connects to it. A client that routes traffic into the
+	// tunnel uses it to keep that address reachable outside the tunnel.
+	Protect func(netip.Addr) error
+
+	resolved sync.Map // host name -> []netip.Addr of the last lookup
+}
+
+// Resolve returns the addresses of a server host, IPv4 first. If the
+// lookup fails and the host was resolved before, the earlier answer is
+// used: a client whose tunnel is down, with its routes still in place, may
+// have no working resolver, and must still find its server.
+func (d *Dialer) Resolve(ctx context.Context, host string) ([]netip.Addr, error) {
+	if a, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{a.Unmap()}, nil
+	}
+	lctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupNetIP(lctx, "ip", host)
+	if err != nil || len(addrs) == 0 {
+		if old, ok := d.resolved.Load(host); ok {
+			return old.([]netip.Addr), nil
+		}
+		if err == nil {
+			err = fmt.Errorf("no addresses for %s", host)
+		}
+		return nil, err
+	}
+	for i := range addrs {
+		addrs[i] = addrs[i].Unmap()
+	}
+	slices.SortStableFunc(addrs, func(a, b netip.Addr) int { return cmp.Compare(a.BitLen(), b.BitLen()) })
+	d.resolved.Store(host, addrs)
+	return addrs, nil
+}
+
+// Guard calls Protect for one address, if a Protect is set.
+func (d *Dialer) Guard(a netip.Addr) error {
+	if d.Protect == nil {
+		return nil
+	}
+	return d.Protect(a)
 }

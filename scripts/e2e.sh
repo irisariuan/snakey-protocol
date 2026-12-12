@@ -146,10 +146,60 @@ ip netns exec $C ping -c 3 -W 2 -q 192.168.77.1 >/dev/null || fail "default rout
 # The tunnel must survive its own routes for longer than a keepalive.
 sleep 2
 ip netns exec $C ping -c 2 -W 2 -q 192.168.77.1 >/dev/null || fail "default route: ping after a pause"
+echo "   ok"
+
+# Kill switch: with the server gone, the client must keep its interface and
+# routes, so that traffic meant for the tunnel has nowhere else to go.
+echo "== server goes away and comes back"
+kill $SPID
+wait $SPID 2>/dev/null || true
+i=0
+until grep -q "tunnel down" client.log; do
+	i=$((i + 1))
+	[ $i -lt 600 ] || fail "kill switch: the client did not notice the server leaving"
+	sleep 0.1
+done
+ip -n $C route get 8.8.8.8 | grep -q "dev snakey0" || fail "kill switch: traffic can leave outside the tunnel while it is down"
+if ip netns exec $C ping -c 1 -W 1 -q 192.168.77.1 >/dev/null 2>&1; then fail "kill switch: traffic passed with the tunnel down"; fi
+ip netns exec $S "$BIN" server -config server.json 2> server.log &
+SPID=$!
+PIDS="$PIDS $SPID"
+i=0
+until [ "$(grep -c "tunnel up" client.log)" -ge 2 ]; do
+	i=$((i + 1))
+	[ $i -lt 400 ] || fail "kill switch: the client did not reconnect"
+	sleep 0.1
+done
+ip netns exec $C ping -c 2 -W 2 -q 192.168.77.1 >/dev/null || fail "kill switch: ping after reconnect"
+echo "   interface held while down, reconnected by itself: ok"
+
+# Sleep: stop the client process for longer than the session's idle limit,
+# as a suspended machine would be, then let it run again. The server has
+# dropped the session by then. The client must notice the gap and be back
+# within seconds, not after its own idle timeout.
+echo "== sleep and wake (50 s pause)"
+kill -STOP $CPID
+sleep 50
+grep -q "session down" server.log || fail "sleep: the server kept a session that was silent for 50 s"
+kill -CONT $CPID
+i=0
+until grep -q "woke from sleep" client.log; do
+	i=$((i + 1))
+	[ $i -lt 60 ] || fail "sleep: the client did not notice the wake within 6 s"
+	sleep 0.1
+done
+until [ "$(grep -c "tunnel up" client.log)" -ge 3 ]; do
+	i=$((i + 1))
+	[ $i -lt 100 ] || fail "sleep: no new session within 10 s of waking"
+	sleep 0.1
+done
+ip netns exec $C ping -c 2 -W 2 -q 192.168.77.1 >/dev/null || fail "sleep: ping after wake"
+echo "   back $((i / 10)).$((i % 10)) s after waking: ok"
+
 kill $CPID
 wait $CPID 2>/dev/null || true
 if ip -n $C route | grep -q "172.31.0.1 "; then fail "default route: the host route was left behind"; fi
-echo "   ok"
+if ip -n $C link show snakey0 >/dev/null 2>&1; then fail "the interface was left behind after the client stopped"; fi
 
 # The setup wizards: everything below uses only files they wrote.
 echo "== setup wizards"

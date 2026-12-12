@@ -62,13 +62,31 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 	httpTr := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			c, err := dialer.DialContext(ctx, network, addr)
-			if err == nil {
-				mu.Lock()
-				underlay = addrOf(c.RemoteAddr())
-				mu.Unlock()
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
 			}
-			return c, err
+			ips, err := d.Resolve(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			var errs []error
+			for _, ip := range ips {
+				if err := d.Guard(ip); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				c, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				if err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				mu.Lock()
+				underlay = ip
+				mu.Unlock()
+				return c, nil
+			}
+			return nil, errors.Join(errs...)
 		},
 		TLSClientConfig:     t.OuterTLS,
 		TLSHandshakeTimeout: handshakeTimeout,

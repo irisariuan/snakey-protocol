@@ -20,9 +20,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -282,17 +286,27 @@ func client(args []string) error {
 
 	ctx, stop := signalContext()
 	defer stop()
+	r := &clientRunner{cfg: c, targets: targets, dialer: d, log: log}
+	defer r.close()
+	d.Protect = r.protect
 	backoff := time.Second
 	for ctx.Err() == nil {
 		start := time.Now()
-		err := runClient(ctx, c, targets, d, log)
+		woke, err := r.runOnce(ctx)
 		if ctx.Err() != nil {
 			break
+		}
+		if woke {
+			// Just back from sleep: the old session is gone for
+			// certain, so dial again at once.
+			log.Info("woke from sleep, reconnecting")
+			backoff = time.Second
+			continue
 		}
 		if time.Since(start) > time.Minute {
 			backoff = time.Second
 		}
-		log.Warn("tunnel down, retrying", "in", backoff, "err", err)
+		log.Warn("tunnel down, retrying", "in", backoff, "blocking", r.dev != nil && !c.NoKillSwitch, "err", err)
 		select {
 		case <-ctx.Done():
 		case <-time.After(backoff):
@@ -303,28 +317,144 @@ func client(args []string) error {
 	return nil
 }
 
-// runClient brings the tunnel up once and runs it until it fails.
-func runClient(ctx context.Context, c clientConfig, targets []transport.Target, d *tunnel.Dialer, log *slog.Logger) error {
-	s, err := transport.Dial(ctx, targets, d, 0)
-	if err != nil {
-		return err
+// clientRunner keeps the tunnel interface across sessions. While no
+// session is up the interface and its routes stay in place and packets
+// sent into it go nowhere, so traffic meant for the tunnel cannot slip out
+// through the normal network during a reconnect.
+type clientRunner struct {
+	cfg     clientConfig
+	targets []transport.Target
+	dialer  *tunnel.Dialer
+	log     *slog.Logger
+
+	mu      sync.Mutex
+	dev     *tun.Device
+	held    *heldDevice
+	applied tunnel.Params
+}
+
+// protect keeps a server address reachable outside the tunnel while the
+// tunnel's routes are in place.
+func (r *clientRunner) protect(a netip.Addr) error {
+	r.mu.Lock()
+	dev := r.dev
+	r.mu.Unlock()
+	if dev == nil || r.cfg.NoRoutes {
+		return nil
 	}
-	defer s.Close()
+	return dev.Protect(a)
+}
+
+func (r *clientRunner) close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.dev != nil {
+		r.dev.Close()
+		r.dev = nil
+	}
+}
+
+func sameParams(a, b tunnel.Params) bool {
+	return a.MTU == b.MTU && slices.Equal(a.Addresses, b.Addresses) && slices.Equal(a.Routes, b.Routes)
+}
+
+// device returns the interface for a session, reusing the one that is up
+// when the server's parameters have not changed.
+func (r *clientRunner) device(s tunnel.Session) (*tun.Device, error) {
 	p := s.Params()
-	dev, err := tun.Open(c.TUN, p.MTU)
-	if err != nil {
-		return err
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.dev != nil && sameParams(r.applied, p) {
+		return r.dev, nil
 	}
-	defer dev.Close()
+	if r.dev != nil {
+		r.dev.Close()
+		r.dev = nil
+	}
+	dev, err := tun.Open(r.cfg.TUN, p.MTU)
+	if err != nil {
+		return nil, err
+	}
 	set := tun.Settings{MTU: p.MTU, Addresses: p.Addresses}
-	if !c.NoRoutes {
+	if !r.cfg.NoRoutes {
 		set.Routes = p.Routes
 		set.Keep = s.Underlay()
 	}
 	if err := dev.Configure(set); err != nil {
-		return err
+		dev.Close()
+		return nil, err
 	}
-	log.Info("tunnel up", "transport", s.Transport(), "server", s.Peer(), "tun", dev.Name(),
+	r.dev, r.held, r.applied = dev, hold(dev), p
+	return dev, nil
+}
+
+// runOnce brings a session up and runs it until it ends. woke reports that
+// it ended because the machine came back from sleep.
+func (r *clientRunner) runOnce(ctx context.Context) (woke bool, err error) {
+	s, err := transport.Dial(ctx, r.targets, r.dialer, 0)
+	if err != nil {
+		return false, err
+	}
+	defer s.Close()
+	dev, err := r.device(s)
+	if err != nil {
+		return false, err
+	}
+	p := s.Params()
+	r.log.Info("tunnel up", "transport", s.Transport(), "server", s.Peer(), "tun", dev.Name(),
 		"addresses", p.Addresses, "routes", p.Routes, "dns", p.DNS, "mtu", p.MTU)
-	return tunnel.Pump(ctx, dev, s)
+
+	sctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wokeFlag atomic.Bool
+	go watchWake(sctx, time.Now, wakeTick, func(gap time.Duration) {
+		// A sleep shorter than the session's idle limit may have left
+		// the session alive; anything longer has not.
+		if gap >= wakeGap {
+			wokeFlag.Store(true)
+			cancel()
+		}
+	})
+	r.mu.Lock()
+	held := r.held
+	r.mu.Unlock()
+	err = tunnel.Pump(sctx, held.view(sctx), s)
+	if r.cfg.NoKillSwitch {
+		// The interface goes away with the session, and its routes
+		// with it.
+		r.close()
+	}
+	return wokeFlag.Load(), err
+}
+
+const (
+	wakeTick = 2 * time.Second
+	// wakeGap is how long the machine must have been stopped for the
+	// session to be given up without waiting for it to time out. It is
+	// below the transports' idle limits (45 s and 60 s), so a session
+	// that could still be alive is left alone only when it surely is.
+	wakeGap = 30 * time.Second
+)
+
+// watchWake calls onGap whenever the wall clock moved much further between
+// two ticks than the tick itself, which is what a suspended machine or a
+// stopped process looks like afterwards. gap is the time unaccounted for.
+func watchWake(ctx context.Context, now func() time.Time, tick time.Duration, onGap func(gap time.Duration)) {
+	t := time.NewTicker(tick)
+	defer t.Stop()
+	// Round(0) drops the monotonic reading: the monotonic clock does not
+	// advance while a machine is suspended, the wall clock does.
+	last := now().Round(0)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		cur := now().Round(0)
+		if gap := cur.Sub(last) - tick; gap > 3*tick {
+			onGap(gap)
+		}
+		last = cur
+	}
 }

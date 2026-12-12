@@ -17,8 +17,8 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/irisariuan/snakey-protocol/internal/testkit"
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
-	"github.com/irisariuan/snakey-protocol/snakey/internal/testkit"
 	"github.com/irisariuan/snakey-protocol/snakey/shape"
 	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
 )

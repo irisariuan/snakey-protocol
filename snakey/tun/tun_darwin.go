@@ -44,13 +44,40 @@ func (d *Device) Configure(s Settings) error {
 			return err
 		}
 		keep := s.Keep.String()
-		d.cleanup = append(d.cleanup, func() { run("route", "-n", "delete", fam, "-host", keep) })
+		d.addCleanup(keep, func() { run("route", "-n", "delete", fam, "-host", keep) })
 	}
 	for _, r := range routes {
 		if err := run("route", "-n", "add", family(r.Addr()), "-net", r.String(), "-interface", d.name); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+// Protect makes sure a stays reachable outside the tunnel. See the Linux
+// version; like the rest of this file it has not been run on a Mac yet.
+func (d *Device) Protect(a netip.Addr) error {
+	a = a.Unmap()
+	out, err := output("route", "-n", "get", family(a), a.String())
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(out, "interface: "+d.name) {
+		return nil
+	}
+	gw, err := currentGateway(netip.IPv4Unspecified())
+	if a.Is6() {
+		gw, err = currentGateway(netip.IPv6Unspecified())
+	}
+	if err != nil {
+		return err
+	}
+	fam, host := family(a), a.String()
+	run("route", "-n", "delete", fam, "-host", host)
+	if err := run("route", "-n", "add", fam, "-host", host, gw); err != nil {
+		return err
+	}
+	d.addCleanup(host, func() { run("route", "-n", "delete", fam, "-host", host) })
 	return nil
 }
 

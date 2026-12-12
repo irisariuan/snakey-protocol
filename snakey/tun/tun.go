@@ -35,7 +35,18 @@ type Device struct {
 	wmu  sync.Mutex
 	wbuf []byte
 
-	cleanup []func()
+	cmu     sync.Mutex
+	cleanup map[string]func()
+}
+
+// addCleanup records how to undo a route outside the device, once per key.
+func (d *Device) addCleanup(key string, undo func()) {
+	d.cmu.Lock()
+	defer d.cmu.Unlock()
+	if d.cleanup == nil {
+		d.cleanup = make(map[string]func())
+	}
+	d.cleanup[key] = undo
 }
 
 // Open creates a TUN interface. name may be empty to let the system pick
@@ -100,10 +111,12 @@ func (d *Device) Write(b []byte) (int, error) {
 // Close removes the routes this device added outside itself and closes
 // the interface, which removes its own addresses and routes.
 func (d *Device) Close() error {
-	for i := len(d.cleanup) - 1; i >= 0; i-- {
-		d.cleanup[i]()
+	d.cmu.Lock()
+	for _, undo := range d.cleanup {
+		undo()
 	}
 	d.cleanup = nil
+	d.cmu.Unlock()
 	return d.dev.Close()
 }
 

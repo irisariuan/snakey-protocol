@@ -3,6 +3,7 @@ package tun
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -33,7 +34,7 @@ func (d *Device) Configure(s Settings) error {
 			s.Routes = append(s.Routes, a.Masked())
 		}
 	}
-	routes := splitDefault(s.Routes)
+	routes := splitDefault(append(append([]netip.Prefix(nil), s.Routes...), s.Block...))
 	if covers(routes, s.Keep) {
 		gw, err := currentGateway(s.Keep)
 		if err != nil {
@@ -47,10 +48,20 @@ func (d *Device) Configure(s Settings) error {
 		d.addCleanup(keep, func() { run("route", "-n", "delete", fam, "-host", keep) })
 	}
 	for _, r := range routes {
+		if slices.Contains(d.routes, r) {
+			continue
+		}
 		if err := run("route", "-n", "add", family(r.Addr()), "-net", r.String(), "-interface", d.name); err != nil {
 			return err
 		}
 	}
+	for _, old := range d.routes {
+		if !slices.Contains(routes, old) {
+			run("route", "-n", "delete", family(old.Addr()), "-net", old.String(), "-interface", d.name)
+		}
+	}
+	d.addrs = append([]netip.Prefix(nil), s.Addresses...)
+	d.routes = routes
 	return nil
 }
 

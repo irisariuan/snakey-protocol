@@ -44,7 +44,11 @@ func hold(dev tunnel.Device) *heldDevice {
 // view returns the device as one session sees it. Packets that queued up
 // before the session existed are discarded first: they belong to a tunnel
 // that is gone.
-func (h *heldDevice) view(ctx context.Context) tunnel.Device {
+//
+// v4 and v6 say which IP versions the session has an address for. Packets
+// of the other version are dropped here: they are in the interface only
+// because the kill switch routes them there.
+func (h *heldDevice) view(ctx context.Context, v4, v6 bool) tunnel.Device {
 	for {
 		select {
 		case p, ok := <-h.pkts:
@@ -54,26 +58,34 @@ func (h *heldDevice) view(ctx context.Context) tunnel.Device {
 			}
 		default:
 		}
-		return &deviceView{h: h, ctx: ctx}
+		return &deviceView{h: h, ctx: ctx, v4: v4, v6: v6}
 	}
 }
 
 type deviceView struct {
-	h   *heldDevice
-	ctx context.Context
+	h      *heldDevice
+	ctx    context.Context
+	v4, v6 bool
 }
 
 func (v *deviceView) Read(b []byte) (int, error) {
-	select {
-	case p, ok := <-v.h.pkts:
-		if !ok {
-			return 0, io.EOF
+	for {
+		select {
+		case p, ok := <-v.h.pkts:
+			if !ok {
+				return 0, io.EOF
+			}
+			n := 0
+			if len(p) > 0 && (p[0]>>4 == 4 && v.v4 || p[0]>>4 == 6 && v.v6) {
+				n = copy(b, p)
+			}
+			v.h.pool.Put(p)
+			if n > 0 {
+				return n, nil
+			}
+		case <-v.ctx.Done():
+			return 0, v.ctx.Err()
 		}
-		n := copy(b, p)
-		v.h.pool.Put(p)
-		return n, nil
-	case <-v.ctx.Done():
-		return 0, v.ctx.Err()
 	}
 }
 

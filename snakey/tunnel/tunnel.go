@@ -256,6 +256,24 @@ func (d *Dialer) Resolve(ctx context.Context, host string) ([]netip.Addr, error)
 	return addrs, nil
 }
 
+// Known returns the server addresses resolved so far, by host name.
+func (d *Dialer) Known() map[string][]netip.Addr {
+	m := map[string][]netip.Addr{}
+	d.resolved.Range(func(k, v any) bool {
+		m[k.(string)] = v.([]netip.Addr)
+		return true
+	})
+	return m
+}
+
+// Prime records addresses for a host as if they had been resolved, for a
+// client that remembers them from an earlier run.
+func (d *Dialer) Prime(host string, addrs []netip.Addr) {
+	if len(addrs) > 0 {
+		d.resolved.LoadOrStore(host, addrs)
+	}
+}
+
 // Guard calls Protect for one address, if a Protect is set.
 func (d *Dialer) Guard(a netip.Addr) error {
 	if d.Protect == nil {

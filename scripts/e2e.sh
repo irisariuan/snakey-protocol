@@ -76,12 +76,62 @@ client_config() { # $1 = transport
 EOF
 }
 
+fail() { echo "FAIL: $*"; echo "--- server log"; cat server.log; echo "--- client log"; cat client.log 2>/dev/null || true; exit 1; }
+
+HAVE6=no
+if [ -d /proc/sys/net/ipv6 ]; then HAVE6=yes; fi
+blocked() { # $1 = address: is it sent into the tunnel interface or dropped?
+	ip -n $C route get "$1" 2>&1 | grep -Eq "dev snakey0|blackhole"
+}
+wait_log() { # $1 = text, $2 = how many times, $3 = tenths of a second
+	i=0
+	until [ "$(grep -c "$1" client.log 2>/dev/null)" -ge "$2" ]; do
+		i=$((i + 1))
+		[ $i -lt "$3" ] || return 1
+		sleep 0.1
+	done
+}
+
+# Kill switch before the first connection. The server is not running yet.
+echo "== kill switch from the start"
+client_config quic
+ip netns exec $C "$BIN" client -config client.json 2> client.log &
+CPID=$!
+PIDS="$PIDS $CPID"
+wait_log "kill switch on before connecting" 1 50 || fail "kill switch: not on at start"
+grep -q "first run" client.log || fail "kill switch: a first run did not say it blocks everything"
+blocked 8.8.8.8 || fail "kill switch: IPv4 can leave before the first connection"
+if [ $HAVE6 = yes ]; then
+	blocked 2001:db8::1 || fail "kill switch: IPv6 can leave before the first connection"
+fi
+echo "   first run, server unreachable: everything blocked"
+ip netns exec $S "$BIN" server -config server.json 2> server.log &
+SPID=$!
+PIDS="$PIDS $SPID"
+wait_log "tunnel up" 1 300 || fail "kill switch: the client did not connect once the server was there"
+ip netns exec $C ping -c 2 -W 2 -q 192.168.77.1 >/dev/null || fail "kill switch: ping after the first connection"
+# This server routes two networks only, so the rest is the client's own again.
+if blocked 8.8.8.8; then fail "kill switch: still blocking everything after a split-tunnel server connected"; fi
+kill $CPID
+wait $CPID 2>/dev/null || true
+[ -s client.state.json ] || fail "kill switch: no state was saved"
+# Second start, server gone again: the client blocks what the tunnel carried.
+kill $SPID
+wait $SPID 2>/dev/null || true
+ip netns exec $C "$BIN" client -config client.json 2> client.log &
+CPID=$!
+PIDS="$PIDS $CPID"
+wait_log "kill switch on before connecting" 1 50 || fail "kill switch: not on at the second start"
+grep -q "last time" client.log || fail "kill switch: the second start did not use the saved routes"
+blocked 192.168.77.1 || fail "kill switch: the tunnel's network is reachable outside the tunnel at start"
+if blocked 8.8.8.8; then fail "kill switch: a split tunnel blocks everything at the second start"; fi
+kill $CPID
+wait $CPID 2>/dev/null || true
+echo "   later runs: the tunnel's own routes blocked from the start"
 ip netns exec $S "$BIN" server -config server.json 2> server.log &
 SPID=$!
 PIDS="$PIDS $SPID"
 sleep 1
-
-fail() { echo "FAIL: $*"; echo "--- server log"; cat server.log; echo "--- client log"; cat client.log 2>/dev/null || true; exit 1; }
 
 for T in quic ws; do
 	echo "== transport: $T"
@@ -142,6 +192,10 @@ until grep -q "tunnel up" client.log 2>/dev/null; do
 done
 ip -n $C route get 172.31.0.1 | grep -q "dev e2e-c" || fail "default route: the server is no longer reached directly"
 ip -n $C route get 8.8.8.8 | grep -q "dev snakey0" || fail "default route: other traffic does not enter the tunnel"
+if [ $HAVE6 = yes ]; then
+	blocked 2001:db8::1 || fail "default route: IPv6 goes around a tunnel that carries all IPv4"
+	echo "   IPv6 blocked while all IPv4 is tunnelled"
+fi
 ip netns exec $C ping -c 3 -W 2 -q 192.168.77.1 >/dev/null || fail "default route: ping"
 # The tunnel must survive its own routes for longer than a keepalive.
 sleep 2
@@ -221,8 +275,8 @@ printf '%s\n' 1 443 172.31.0.1 2 8443 "" 1 "" 1 192.168.77.0/24 "" "" |
 INVITE=$(grep '^snakey-invite:' wiz-server.out)
 [ -n "$INVITE" ] || fail "the server wizard printed no invite"
 # Two devices set themselves up from the invite: one per transport.
-printf '%s\n' phone "$INVITE" 3 y | "$BIN" setup client -dir wiz-phone > wiz-phone.out || fail "client wizard (phone)"
-printf '%s\n' pad "$INVITE" 2 y | "$BIN" setup client -dir wiz-pad > wiz-pad.out || fail "client wizard (pad)"
+printf '%s\n' phone "$INVITE" 3 y y | "$BIN" setup client -dir wiz-phone > wiz-phone.out || fail "client wizard (phone)"
+printf '%s\n' pad "$INVITE" 2 y y | "$BIN" setup client -dir wiz-pad > wiz-pad.out || fail "client wizard (pad)"
 for D in phone pad; do
 	PIN=$(grep -o 'sha256:[A-Za-z0-9+/]*' wiz-$D.out | head -1)
 	printf '%s\n' "$PIN" | "$BIN" device add -dir wiz-server -name $D >/dev/null || fail "device add $D"

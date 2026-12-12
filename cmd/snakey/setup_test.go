@@ -128,13 +128,14 @@ func TestSetupServerThenClient(t *testing.T) {
 		inv,
 		"2", // WebSocket only
 		"",  // routes from the server
+		"",  // kill switch on
 	), &cout, cdir)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, cout.String())
 	}
 	pc, ppin := loadClient(t, filepath.Join(cdir, "client.json"))
 	if pc.ServerPin != serverPin || pc.QUIC == nil || pc.QUIC.KnockKey != sc.KnockKey || pc.WS.URL != lc.WS.URL ||
-		len(pc.Transports) != 1 || pc.Transports[0] != "ws" || pc.NoRoutes {
+		len(pc.Transports) != 1 || pc.Transports[0] != "ws" || pc.NoRoutes || pc.NoKillSwitch {
 		t.Fatalf("phone config: %+v", pc)
 	}
 	if got := pinRE.FindString(cout.String()); got != ppin {

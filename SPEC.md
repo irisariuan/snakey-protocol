@@ -564,10 +564,15 @@ These are **not** relied on anywhere above as settled fact:
     joining again, a new address or gateway) has not been run. The code path
     that re-pins the route to a server whose address changed between sessions
     (a CDN) has not been exercised either.
-17. **Kill switch scope** — it drops only traffic that the server's routes send
-    into the tunnel, only after the first successful connection, and only while
-    the `snakey` client process is running. It does not cover IPv6 unless the
-    server routes IPv6.
+17. **Kill switch scope** — it is made of routes into the client's own
+    interface, so it lasts only while the `snakey` client process runs; a
+    crash or a kill removes it. It blocks what the server's routes cover (and
+    all IPv6 when all IPv4 is tunnelled). A first run blocks everything until
+    the server has told the device its routes. Traffic to the local network
+    and to the server's own address is never blocked. If the system's DNS
+    resolver is not on the local network, a blocked device that has never
+    resolved its server's name cannot do so; addresses resolved earlier are
+    remembered. Not run on macOS.
 
 ---
 
@@ -585,7 +590,7 @@ Built in this repository (Go 1.26, `quic-go` v0.66.0, `connect-ip-go` v0.8.0,
 | Start-of-connection padding and chaff | `snakey/shape` | unit tests; chaff never leaves the tunnel endpoints |
 | Fallback between transports, session replacement | `snakey/transport`, `snakey/tunnel` | in-process test with a dead UDP port |
 | `snakey` program: `keygen`, `knockkey`, `server`, `client` | `cmd/snakey` | `scripts/e2e.sh` |
-| Client keeps its interface between sessions (kill switch), redials at once after a sleep | `cmd/snakey` | unit tests; `scripts/e2e.sh` stops the server and pauses the client until the server drops it |
+| Kill switch (interface held from before the first connection, IPv6 blocked on a full tunnel), redial at once after a sleep | `cmd/snakey` | unit tests; `scripts/e2e.sh` stops the server and pauses the client until the server drops it |
 | Setup wizards (`setup server`, `setup client`), invite, `device add/remove/list/invite` | `cmd/snakey` | scripted-answer tests; `scripts/e2e.sh` runs a tunnel on each transport from wizard-written files only |
 
 Not built: the HTTP/2 reach path (§4.3), racing and re-probing (§4.5), stream

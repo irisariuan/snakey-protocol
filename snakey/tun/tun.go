@@ -37,6 +37,12 @@ type Device struct {
 
 	cmu     sync.Mutex
 	cleanup map[string]func()
+
+	// What Configure applied last, so the next call can change it in
+	// place: new routes are added before old ones are removed, and the
+	// interface never stops covering what both have in common.
+	addrs  []netip.Prefix
+	routes []netip.Prefix
 }
 
 // addCleanup records how to undo a route outside the device, once per key.
@@ -128,6 +134,11 @@ type Settings struct {
 	Addresses []netip.Prefix
 	// Routes are sent into the tunnel.
 	Routes []netip.Prefix
+	// Block are routes that exist only so that traffic is dropped
+	// rather than sent over the normal network. They are treated like
+	// Routes, except that IPv6 ones are skipped without an error on a
+	// system that has no IPv6 at all.
+	Block []netip.Prefix
 	// Keep is an address that must stay reachable outside the tunnel
 	// even if a route covers it: the server's outer address, seen from a
 	// client. The zero value means none.

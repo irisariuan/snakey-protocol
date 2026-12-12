@@ -318,6 +318,13 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 		return err
 	}
 	cc.NoRoutes = !routes
+	if routes {
+		ks, err := w.yesNo("Block that traffic whenever the tunnel is down (kill switch)?", true)
+		if err != nil {
+			return err
+		}
+		cc.NoKillSwitch = !ks
+	}
 
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err

@@ -3,50 +3,108 @@ package tun
 import (
 	"fmt"
 	"net/netip"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 )
 
 const defaultName = "snakey0"
 
+// hasIPv6 reports whether the kernel has IPv6 at all.
+func hasIPv6() bool {
+	_, err := os.Stat("/proc/sys/net/ipv6")
+	return err == nil
+}
+
 // Configure applies the settings with the ip tool (iproute2 or BusyBox).
+// It can be called again with new settings: what is new is added first,
+// what is no longer wanted is removed after.
 func (d *Device) Configure(s Settings) error {
 	if err := run("ip", "link", "set", "dev", d.name, "mtu", strconv.Itoa(s.MTU), "up"); err != nil {
 		return err
 	}
 	for _, a := range s.Addresses {
-		if err := run("ip", "addr", "add", a.String(), "dev", d.name); err != nil {
+		if slices.Contains(d.addrs, a) {
+			continue
+		}
+		if err := run("ip", "addr", "replace", a.String(), "dev", d.name); err != nil {
 			return err
 		}
 	}
-	routes := splitDefault(s.Routes)
+	wanted := append([]netip.Prefix(nil), s.Routes...)
+	for _, b := range s.Block {
+		if b.Addr().Is6() && !hasIPv6() {
+			continue
+		}
+		wanted = append(wanted, b)
+	}
+	routes := splitDefault(wanted)
 	if covers(routes, s.Keep) {
 		// Pin the current route to the server before the tunnel's
 		// routes take over, or the tunnel would try to run inside
 		// itself.
-		via, dev, err := currentRoute(s.Keep)
-		if err != nil {
+		if err := d.pin(s.Keep); err != nil {
 			return err
 		}
-		host := netip.PrefixFrom(s.Keep, s.Keep.BitLen()).String()
-		args := []string{"route", "replace", host}
-		if via != "" {
-			args = append(args, "via", via)
-		}
-		args = append(args, "dev", dev)
-		if err := run("ip", args...); err != nil {
-			return err
-		}
-		d.addCleanup(host, func() { run("ip", "route", "del", host) })
 	}
+	blockOnly := splitDefault(s.Block)
+	var applied []netip.Prefix
 	for _, r := range routes {
 		if onLink(s.Addresses, r) {
 			continue
 		}
-		if err := run("ip", "route", "replace", r.String(), "dev", d.name); err != nil {
+		err := run("ip", "route", "replace", r.String(), "dev", d.name)
+		if err != nil && slices.Contains(blockOnly, r) {
+			// The interface cannot take this route (IPv6 can be
+			// switched off per interface). A route that drops the
+			// traffic does the same job without the interface.
+			if err = run("ip", "route", "replace", "blackhole", r.String()); err == nil {
+				key := r.String()
+				d.addCleanup(key, func() { run("ip", "route", "del", "blackhole", key) })
+				continue
+			}
+		}
+		if err != nil {
 			return err
 		}
+		applied = append(applied, r)
 	}
+	for _, old := range d.routes {
+		if !slices.Contains(applied, old) {
+			run("ip", "route", "del", old.String(), "dev", d.name)
+		}
+	}
+	for _, old := range d.addrs {
+		if !slices.Contains(s.Addresses, old) {
+			run("ip", "addr", "del", old.String(), "dev", d.name)
+		}
+	}
+	d.addrs = append([]netip.Prefix(nil), s.Addresses...)
+	d.routes = applied
+	return nil
+}
+
+// pin adds a host route for a through the route the system uses for it
+// right now, which must not be the tunnel.
+func (d *Device) pin(a netip.Addr) error {
+	via, dev, err := currentRoute(a)
+	if err != nil {
+		return err
+	}
+	if dev == d.name {
+		return d.Protect(a)
+	}
+	host := netip.PrefixFrom(a, a.BitLen()).String()
+	args := []string{"route", "replace", host}
+	if via != "" {
+		args = append(args, "via", via)
+	}
+	args = append(args, "dev", dev)
+	if err := run("ip", args...); err != nil {
+		return err
+	}
+	d.addCleanup(host, func() { run("ip", "route", "del", host) })
 	return nil
 }
 

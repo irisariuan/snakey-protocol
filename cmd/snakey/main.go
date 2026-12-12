@@ -14,6 +14,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -21,10 +22,12 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -286,9 +289,13 @@ func client(args []string) error {
 
 	ctx, stop := signalContext()
 	defer stop()
-	r := &clientRunner{cfg: c, targets: targets, dialer: d, log: log}
+	r := &clientRunner{cfg: c, targets: targets, dialer: d, log: log,
+		statePath: strings.TrimSuffix(*path, filepath.Ext(*path)) + ".state.json"}
 	defer r.close()
 	d.Protect = r.protect
+	if err := r.block(ctx); err != nil {
+		return err
+	}
 	backoff := time.Second
 	for ctx.Err() == nil {
 		start := time.Now()
@@ -317,20 +324,150 @@ func client(args []string) error {
 	return nil
 }
 
-// clientRunner keeps the tunnel interface across sessions. While no
-// session is up the interface and its routes stay in place and packets
-// sent into it go nowhere, so traffic meant for the tunnel cannot slip out
-// through the normal network during a reconnect.
+// clientRunner keeps the tunnel interface for as long as the client runs:
+// the kill switch. The interface and its routes are put in place before
+// the first connection and stay through every reconnect. While no session
+// is up, packets sent into the interface go nowhere, so traffic meant for
+// the tunnel cannot slip out through the normal network.
 type clientRunner struct {
-	cfg     clientConfig
-	targets []transport.Target
-	dialer  *tunnel.Dialer
-	log     *slog.Logger
+	cfg       clientConfig
+	statePath string
+	targets   []transport.Target
+	dialer    *tunnel.Dialer
+	log       *slog.Logger
 
 	mu      sync.Mutex
 	dev     *tun.Device
 	held    *heldDevice
-	applied tunnel.Params
+	applied tun.Settings
+}
+
+// clientState is what a client remembers between runs, so that the next
+// start can block the right traffic, and find its server, before it has
+// spoken to the server.
+type clientState struct {
+	Addresses []netip.Prefix          `json:"addresses"`
+	Routes    []netip.Prefix          `json:"routes"`
+	MTU       int                     `json:"mtu"`
+	Servers   map[string][]netip.Addr `json:"servers,omitempty"`
+}
+
+var (
+	all4 = netip.MustParsePrefix("0.0.0.0/0")
+	all6 = netip.MustParsePrefix("::/0")
+)
+
+// settings turns session parameters into interface settings. When all
+// IPv4 traffic goes through the tunnel and the server routes no IPv6, the
+// kill switch also takes all IPv6: otherwise IPv6 would quietly bypass a
+// tunnel that is meant to carry everything.
+func (r *clientRunner) settings(p tunnel.Params, keep netip.Addr) tun.Settings {
+	set := tun.Settings{MTU: p.MTU, Addresses: p.Addresses}
+	if r.cfg.NoRoutes {
+		return set
+	}
+	set.Routes = p.Routes
+	set.Keep = keep
+	if !r.cfg.NoKillSwitch {
+		var default4, any6 bool
+		for _, rt := range p.Routes {
+			default4 = default4 || rt.Masked() == all4
+			any6 = any6 || rt.Addr().Is6()
+		}
+		if default4 && !any6 {
+			set.Block = []netip.Prefix{all6}
+		}
+	}
+	return set
+}
+
+func sameSettings(a, b tun.Settings) bool {
+	return a.MTU == b.MTU && slices.Equal(a.Addresses, b.Addresses) &&
+		slices.Equal(a.Routes, b.Routes) && slices.Equal(a.Block, b.Block)
+}
+
+// apply puts settings on the interface, creating it if needed. An
+// interface that is already up is changed in place, so there is no moment
+// without it.
+func (r *clientRunner) apply(set tun.Settings) (*tun.Device, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.dev != nil && sameSettings(r.applied, set) {
+		return r.dev, nil
+	}
+	if r.dev == nil {
+		dev, err := tun.Open(r.cfg.TUN, set.MTU)
+		if err != nil {
+			return nil, err
+		}
+		r.dev, r.held = dev, hold(dev)
+	}
+	if err := r.dev.Configure(set); err != nil {
+		r.dev.Close()
+		r.dev, r.held = nil, nil
+		return nil, err
+	}
+	r.applied = set
+	return r.dev, nil
+}
+
+// block brings the kill switch up before the first connection. A client
+// that has connected before blocks what its tunnel carried last time. A
+// client that never has cannot know that yet, so it blocks everything
+// until the server tells it.
+func (r *clientRunner) block(ctx context.Context) error {
+	if r.cfg.NoKillSwitch || r.cfg.NoRoutes {
+		return nil
+	}
+	var st clientState
+	if b, err := os.ReadFile(r.statePath); err == nil {
+		json.Unmarshal(b, &st)
+	}
+	for host, addrs := range st.Servers {
+		r.dialer.Prime(host, addrs)
+	}
+	// Look the server up while the system's resolver is still reachable:
+	// once everything is blocked it may not be.
+	for _, t := range r.targets {
+		if host := targetHost(t); host != "" {
+			r.dialer.Resolve(ctx, host)
+		}
+	}
+	set := tun.Settings{MTU: tunnel.DefaultMTU, Block: []netip.Prefix{all4, all6}}
+	what := "all traffic (first run: the tunnel's routes are not known yet)"
+	if len(st.Routes) > 0 && st.MTU > 0 {
+		set = r.settings(tunnel.Params{Addresses: st.Addresses, Routes: st.Routes, MTU: st.MTU}, netip.Addr{})
+		what = "the traffic the tunnel carried last time"
+	}
+	dev, err := r.apply(set)
+	if err != nil {
+		return fmt.Errorf("kill switch: %w", err)
+	}
+	r.log.Info("kill switch on before connecting", "tun", dev.Name(), "blocking", what)
+	return nil
+}
+
+func targetHost(t transport.Target) string {
+	switch {
+	case t.Fast != nil:
+		host, _, _ := net.SplitHostPort(t.Fast.Addr)
+		return host
+	case t.WS != nil:
+		if u, err := url.Parse(t.WS.URL); err == nil {
+			return u.Hostname()
+		}
+	}
+	return ""
+}
+
+func (r *clientRunner) saveState(p tunnel.Params) {
+	if r.cfg.NoKillSwitch || r.cfg.NoRoutes {
+		return
+	}
+	st := clientState{Addresses: p.Addresses, Routes: p.Routes, MTU: p.MTU, Servers: r.dialer.Known()}
+	if err := writeJSON(r.statePath, st, 0o600); err != nil {
+		r.log.Warn("could not save the client state", "err", err)
+	}
 }
 
 // protect keeps a server address reachable outside the tunnel while the
@@ -350,42 +487,8 @@ func (r *clientRunner) close() {
 	defer r.mu.Unlock()
 	if r.dev != nil {
 		r.dev.Close()
-		r.dev = nil
+		r.dev, r.held = nil, nil
 	}
-}
-
-func sameParams(a, b tunnel.Params) bool {
-	return a.MTU == b.MTU && slices.Equal(a.Addresses, b.Addresses) && slices.Equal(a.Routes, b.Routes)
-}
-
-// device returns the interface for a session, reusing the one that is up
-// when the server's parameters have not changed.
-func (r *clientRunner) device(s tunnel.Session) (*tun.Device, error) {
-	p := s.Params()
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.dev != nil && sameParams(r.applied, p) {
-		return r.dev, nil
-	}
-	if r.dev != nil {
-		r.dev.Close()
-		r.dev = nil
-	}
-	dev, err := tun.Open(r.cfg.TUN, p.MTU)
-	if err != nil {
-		return nil, err
-	}
-	set := tun.Settings{MTU: p.MTU, Addresses: p.Addresses}
-	if !r.cfg.NoRoutes {
-		set.Routes = p.Routes
-		set.Keep = s.Underlay()
-	}
-	if err := dev.Configure(set); err != nil {
-		dev.Close()
-		return nil, err
-	}
-	r.dev, r.held, r.applied = dev, hold(dev), p
-	return dev, nil
 }
 
 // runOnce brings a session up and runs it until it ends. woke reports that
@@ -396,11 +499,12 @@ func (r *clientRunner) runOnce(ctx context.Context) (woke bool, err error) {
 		return false, err
 	}
 	defer s.Close()
-	dev, err := r.device(s)
+	p := s.Params()
+	dev, err := r.apply(r.settings(p, s.Underlay()))
 	if err != nil {
 		return false, err
 	}
-	p := s.Params()
+	r.saveState(p)
 	r.log.Info("tunnel up", "transport", s.Transport(), "server", s.Peer(), "tun", dev.Name(),
 		"addresses", p.Addresses, "routes", p.Routes, "dns", p.DNS, "mtu", p.MTU)
 
@@ -418,7 +522,12 @@ func (r *clientRunner) runOnce(ctx context.Context) (woke bool, err error) {
 	r.mu.Lock()
 	held := r.held
 	r.mu.Unlock()
-	err = tunnel.Pump(sctx, held.view(sctx), s)
+	var v4, v6 bool
+	for _, a := range p.Addresses {
+		v4 = v4 || a.Addr().Is4()
+		v6 = v6 || a.Addr().Is6()
+	}
+	err = tunnel.Pump(sctx, held.view(sctx, v4, v6), s)
 	if r.cfg.NoKillSwitch {
 		// The interface goes away with the session, and its routes
 		// with it.

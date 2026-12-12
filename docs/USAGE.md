@@ -198,14 +198,22 @@ snakey client -config client.json
 - **Longer sleep:** the server drops the session. When the device wakes, the
   client sees that the clock jumped by more than 30 seconds, gives the old
   session up at once and dials again. It does not wait for a timeout.
-- **While the tunnel is down** the interface and its routes stay in place, so
-  traffic that belongs in the tunnel is dropped until the tunnel is back. This
-  covers what the server's routes cover: with `"routes": ["0.0.0.0/0"]` that is
-  all IPv4 traffic except the local network; IPv6 is not covered unless the
-  server routes IPv6. It starts with the first successful connection, not
-  before, and ends when the client stops.
-- `"no_kill_switch": true` removes the interface whenever the tunnel is down,
-  so traffic uses the normal network in between.
+- **Kill switch.** The client puts its interface and routes in place before
+  it connects and keeps them until it stops. While the tunnel is down, traffic
+  that belongs in the tunnel is dropped, not sent over the normal network.
+  - It blocks what the server's routes cover. With `"routes": ["0.0.0.0/0"]`
+    that is all IPv4 traffic except the local network.
+  - If all IPv4 goes through the tunnel and the server routes no IPv6, all
+    IPv6 is blocked as well, so it cannot go around the tunnel.
+  - On its very first run a device does not know the server's routes yet, so
+    it blocks **everything** until the first connection. After that it
+    remembers the routes (in `client.state.json`, next to the config) and
+    blocks exactly those at the next start.
+  - It lasts as long as the `snakey client` process. If the process stops or
+    crashes, the interface goes away and traffic uses the normal network. It
+    is not a firewall rule that survives the program.
+- `"no_kill_switch": true` turns it off: the interface exists only while the
+  tunnel is up. The client wizard asks.
 - Tested by pausing the client process for about a minute and by stopping the
   server, not yet by putting a real laptop or phone to sleep.
 

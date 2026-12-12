@@ -21,6 +21,7 @@ cleanup() {
 	sleep 0.3
 	ip netns del $S 2>/dev/null || true
 	ip netns del $C 2>/dev/null || true
+	rm -rf "/etc/netns/$C"
 	rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -34,6 +35,12 @@ ip netns del $S 2>/dev/null || true
 ip netns del $C 2>/dev/null || true
 ip netns add $S
 ip netns add $C
+# The client namespace gets its own resolv.conf: `ip netns exec` mounts
+# /etc/netns/<name>/resolv.conf over /etc/resolv.conf, so the client's
+# DNS switch changes this file, not the machine's.
+RESOLV_ORIG="nameserver 172.31.0.53"
+mkdir -p "/etc/netns/$C"
+echo "$RESOLV_ORIG" > "/etc/netns/$C/resolv.conf"
 ip link add e2e-s netns $S type veth peer name e2e-c netns $C
 ip -n $S addr add 172.31.0.1/24 dev e2e-s
 ip -n $C addr add 172.31.0.2/24 dev e2e-c
@@ -151,6 +158,11 @@ for T in quic ws; do
 		sleep 0.1
 	done
 	grep -q "transport=$T" client.log || fail "$T: wrong transport in use"
+	# The server announces 10.99.0.1 as DNS; the client uses it.
+	wait_log "system DNS switched" 1 30 || fail "$T: the system's DNS was not switched"
+	grep -q "^nameserver 10.99.0.1$" "/etc/netns/$C/resolv.conf" || fail "$T: resolv.conf does not name the server's DNS"
+	grep -q "172.31.0.53" "/etc/netns/$C/resolv.conf" && fail "$T: the old resolver is still in resolv.conf"
+	echo "   system DNS: the server's (10.99.0.1)"
 
 	ip netns exec $C ping -c 3 -W 2 -q 10.99.0.1 >/dev/null || fail "$T: ping to the server's tunnel address"
 	ip netns exec $C ping -c 3 -W 2 -q 192.168.77.1 >/dev/null || fail "$T: ping to the network behind the server"
@@ -171,9 +183,32 @@ for T in quic ws; do
 
 	kill $CPID
 	wait $CPID 2>/dev/null || true
-	# After the client leaves, its routes must be gone.
+	# After the client leaves, its routes must be gone and DNS restored.
 	if ip -n $C route | grep -q 192.168.77; then fail "$T: routes left behind"; fi
+	[ "$(cat "/etc/netns/$C/resolv.conf")" = "$RESOLV_ORIG" ] || fail "$T: resolv.conf not restored"
 done
+
+# A client that is killed outright cannot restore DNS; its next start must
+# bring back the settings from before snakey, not snakey's own.
+echo "== DNS after a crash"
+client_config quic
+: > client.log
+ip netns exec $C "$BIN" client -config client.json 2>> client.log &
+CPID=$!
+PIDS="$PIDS $CPID"
+wait_log "system DNS switched" 1 100 || fail "crash: the system's DNS was not switched"
+kill -9 $CPID
+wait $CPID 2>/dev/null || true
+grep -q "^nameserver 10.99.0.1$" "/etc/netns/$C/resolv.conf" || fail "crash: expected the server's DNS to be left behind"
+: > client.log
+ip netns exec $C "$BIN" client -config client.json 2>> client.log &
+CPID=$!
+PIDS="$PIDS $CPID"
+wait_log "tunnel up" 1 100 || fail "crash: the tunnel did not come up again"
+kill $CPID
+wait $CPID 2>/dev/null || true
+[ "$(cat "/etc/netns/$C/resolv.conf")" = "$RESOLV_ORIG" ] || fail "crash: resolv.conf not restored to the original"
+echo "   the next run put the original resolv.conf back"
 
 # Whole-device mode: the server advertises a default route. The client must
 # keep reaching the server outside the tunnel and send everything else in.

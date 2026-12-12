@@ -583,8 +583,13 @@ These are **not** relied on anywhere above as settled fact:
     through the `tunnel.Device` interface).
 13. **IPv6 inside the tunnel** — the code handles both IP versions, but the
     test machine's kernel has no IPv6, so only IPv4 has been run.
-14. **DNS on the client** — the server's resolvers reach the client and are
-    logged, but the `snakey` program does not change the system's DNS settings.
+14. **DNS on the client** — *built:* the `snakey` client points the system at
+    the server's resolvers while it runs (default on, `no_server_dns` turns it
+    off), and the server routes those resolvers into the tunnel. Run on Linux
+    (resolv.conf method) in `scripts/e2e.sh`, including recovery after a
+    killed client. Not run: the systemd-resolved method and macOS
+    (`networksetup`); a NetworkManager or DHCP client may rewrite
+    /etc/resolv.conf while the tunnel is up.
 15. **No independent security review** has been done.
 16. **Real sleep and network changes** — recovery after sleep is tested by
     pausing the client process, which stops its keepalives the way a sleeping

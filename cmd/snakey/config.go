@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
 	"github.com/irisariuan/snakey-protocol/snakey/shape"
@@ -138,6 +139,11 @@ type clientConfig struct {
 	// tunnel is dropped, not sent over the normal network, until the
 	// tunnel is back.
 	NoKillSwitch bool `json:"no_kill_switch,omitempty"`
+	// NoServerDNS leaves the system's DNS settings alone. By default,
+	// while the client runs, the system uses the DNS servers the server
+	// announces, reached through the tunnel, so lookups do not go to the
+	// local network's resolver. Ignored with no_routes.
+	NoServerDNS bool `json:"no_server_dns,omitempty"`
 }
 
 func loadConfig(path string, v any) (dir string, err error) {
@@ -193,7 +199,7 @@ func (c *serverConfig) build() (allow *auth.AllowList, lookup func(auth.Device) 
 		if len(d.Addresses) == 0 {
 			return nil, nil, nil, nil, fmt.Errorf("device %q has no address", d.Name)
 		}
-		p := tunnel.Params{Routes: routes, DNS: c.DNS}
+		p := tunnel.Params{Routes: withHosts(routes, c.DNS), DNS: c.DNS}
 		for _, a := range d.Addresses {
 			if who, dup := used[a]; dup {
 				return nil, nil, nil, nil, fmt.Errorf("device %q: address %s is already used by %s", d.Name, a, who)
@@ -220,4 +226,21 @@ func (c *serverConfig) build() (allow *auth.AllowList, lookup func(auth.Device) 
 		return p, ok
 	}
 	return allow, lookup, gateways, routes, nil
+}
+
+// withHosts adds a host route for each address the routes do not cover
+// yet. The DNS servers a server announces must be reachable through the
+// tunnel, or a device told to use them could not.
+func withHosts(routes []netip.Prefix, addrs []netip.Addr) []netip.Prefix {
+	out := slices.Clone(routes)
+	for _, a := range addrs {
+		covered := false
+		for _, r := range out {
+			covered = covered || r.Contains(a)
+		}
+		if !covered {
+			out = append(out, netip.PrefixFrom(a, a.BitLen()))
+		}
+	}
+	return out
 }

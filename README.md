@@ -62,3 +62,14 @@ sudo sh scripts/e2e.sh        # Linux; needs iproute2 and ping, iperf3 optional
 
 The library is importable on its own. An application with its own packet
 source implements `tunnel.Device` and calls `transport.Dial` and `tunnel.Pump`.
+snakey uses a patched copy of quic-go (in `third_party/quic-go`, see
+`SNAKEY-PATCH.md` there) that turns off congestion control on the fast path, or picks BBR
+(`transport.CongestionBBR`).
+Go applies `replace` lines only in the main module, so a program that imports
+snakey must add the same line to its own `go.mod`:
+
+```
+replace github.com/quic-go/quic-go => <path to a copy of snakey>/third_party/quic-go
+```
+
+Speed against WireGuard and OpenVPN on emulated links: [docs/BENCHMARK.md](docs/BENCHMARK.md).

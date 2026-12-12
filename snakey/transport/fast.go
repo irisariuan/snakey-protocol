@@ -41,7 +41,51 @@ const datagramOverhead = 80
 
 const setupTimeout = 10 * time.Second
 
-func quicConfig(mtu int) *quic.Config {
+// Congestion picks the congestion control for what one end of the fast
+// path sends. Each end chooses for its own direction.
+type Congestion string
+
+const (
+	// CongestionNone (the default) sends tunnelled packets as soon as
+	// they are ready, like WireGuard. The connections inside the tunnel
+	// run their own congestion control; a second one on the outer
+	// connection starves them on lossy links (measured 2.8 Mbit/s
+	// instead of 40 on a 50 Mbit/s link with 1% loss, see
+	// docs/BENCHMARK.md). RFC 9484 Section 10 allows skipping it.
+	CongestionNone Congestion = ""
+	// CongestionBBR paces the outer connection with BBR (version 1,
+	// ported from Hysteria). It keeps a sender inside the tunnel that
+	// ignores congestion from flooding the link, at some cost in speed.
+	CongestionBBR Congestion = "bbr"
+)
+
+// ParseCongestion reads a congestion setting: "", "none" or "bbr".
+func ParseCongestion(s string) (Congestion, error) {
+	switch s {
+	case "", "none":
+		return CongestionNone, nil
+	case "bbr":
+		return CongestionBBR, nil
+	}
+	return "", fmt.Errorf("unknown congestion control %q (use none or bbr)", s)
+}
+
+// String names the setting as the config files spell it.
+func (c Congestion) String() string {
+	if c == CongestionBBR {
+		return "bbr"
+	}
+	return "none"
+}
+
+func (c Congestion) quic() string {
+	if c == CongestionBBR {
+		return "bbr"
+	}
+	return "none"
+}
+
+func quicConfig(mtu int, cc Congestion) *quic.Config {
 	return &quic.Config{
 		EnableDatagrams: true,
 		// Start with packets big enough for a full tunnel MTU, so the
@@ -51,12 +95,16 @@ func quicConfig(mtu int) *quic.Config {
 		KeepAlivePeriod:   15 * time.Second,
 		MaxIdleTimeout:    45 * time.Second,
 		Allow0RTT:         false,
+		// This field exists only in the patched quic-go in
+		// third_party/; see Congestion.
+		CongestionControl: cc.quic(),
 	}
 }
 
 // fastSession is a tunnel.Session over one CONNECT-IP stream.
 type fastSession struct {
 	conn     *connectip.Conn
+	mu       sync.Mutex // guards params.DNS, which can arrive late
 	params   tunnel.Params
 	peer     string
 	underlay netip.Addr
@@ -70,10 +118,16 @@ type fastSession struct {
 	closeFn   func()
 }
 
-func (s *fastSession) Params() tunnel.Params { return s.params }
-func (s *fastSession) Transport() string     { return "quic" }
-func (s *fastSession) Peer() string          { return s.peer }
-func (s *fastSession) Underlay() netip.Addr  { return s.underlay }
+func (s *fastSession) Params() tunnel.Params {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.params
+	p.DNS = append([]netip.Addr(nil), s.params.DNS...)
+	return p
+}
+func (s *fastSession) Transport() string    { return "quic" }
+func (s *fastSession) Peer() string         { return s.peer }
+func (s *fastSession) Underlay() netip.Addr { return s.underlay }
 
 func (s *fastSession) ReadPacket(b []byte) (int, error) {
 	for {
@@ -140,8 +194,9 @@ func (s *FastServer) Close() error {
 	return s.udp.Close()
 }
 
-// ListenFast starts the fast path on a UDP address.
-func ListenFast(addr string, knock [32]byte, ep *tunnel.Endpoint) (*FastServer, error) {
+// ListenFast starts the fast path on a UDP address. cc is the congestion
+// control for what the server sends (downloads).
+func ListenFast(addr string, knock [32]byte, ep *tunnel.Endpoint, cc Congestion) (*FastServer, error) {
 	uaddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
@@ -155,7 +210,7 @@ func ListenFast(addr string, knock [32]byte, ep *tunnel.Endpoint) (*FastServer, 
 	// connections it does not know.
 	tr := &quic.Transport{Conn: kc}
 	tlsConf := http3.ConfigureTLSConfig(tlsServer(ep))
-	ln, err := tr.ListenEarly(tlsConf, quicConfig(maxMTU(ep)))
+	ln, err := tr.ListenEarly(tlsConf, quicConfig(maxMTU(ep), cc))
 	if err != nil {
 		udp.Close()
 		return nil, err
@@ -321,6 +376,9 @@ type FastTarget struct {
 	// MTU is the tunnel MTU; it must match the server's. 0 means
 	// tunnel.DefaultMTU.
 	MTU int
+	// Congestion is the congestion control for what the client sends
+	// (uploads).
+	Congestion Congestion
 }
 
 // DialFast opens a session on the fast path.
@@ -388,7 +446,7 @@ func DialFast(ctx context.Context, t FastTarget, d *tunnel.Dialer) (tunnel.Sessi
 	}
 	ct := &connectip.Transport{
 		TLSClientConfig: tlsConf,
-		QUICConfig:      quicConfig(mtu),
+		QUICConfig:      quicConfig(mtu, t.Congestion),
 		DialAddr: func(ctx context.Context, _ string, tc *tls.Config, qc *quic.Config) (*quic.Conn, error) {
 			return tr.Dial(ctx, raddr, tc, qc)
 		},
@@ -460,17 +518,26 @@ func DialFast(ctx context.Context, t FastTarget, d *tunnel.Dialer) (tunnel.Sessi
 			}
 		}
 	}
-	// DNS arrives as a separate capsule and may come a moment later, or
-	// never if the server has none configured. Give it a short time.
-	dctx, dcancel := context.WithTimeout(sctx, 300*time.Millisecond)
-	if confs, err := conn.ReceiveDNSConfiguration(dctx); err == nil {
-		for _, c := range confs {
-			for _, ns := range c.Nameservers {
-				s.params.DNS = append(s.params.DNS, ns.IPv4Addresses...)
-				s.params.DNS = append(s.params.DNS, ns.IPv6Addresses...)
+	// DNS arrives as a separate capsule, a moment later or never (a
+	// server with no resolvers sends none). Do not hold the session up
+	// for it; take it, and any later update, when it comes.
+	go func() {
+		for {
+			confs, err := conn.ReceiveDNSConfiguration(sctx)
+			if err != nil {
+				return
 			}
+			var dns []netip.Addr
+			for _, c := range confs {
+				for _, ns := range c.Nameservers {
+					dns = append(dns, ns.IPv4Addresses...)
+					dns = append(dns, ns.IPv6Addresses...)
+				}
+			}
+			s.mu.Lock()
+			s.params.DNS = dns
+			s.mu.Unlock()
 		}
-	}
-	dcancel()
+	}()
 	return s, nil
 }

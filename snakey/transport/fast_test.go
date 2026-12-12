@@ -34,6 +34,11 @@ type world struct {
 
 func newWorld(t *testing.T, policy shape.Policy) *world {
 	t.Helper()
+	return newWorldCC(t, policy, CongestionNone)
+}
+
+func newWorldCC(t *testing.T, policy shape.Policy, cc Congestion) *world {
+	t.Helper()
 	serverID, serverPin := testkit.Identity(t, "server")
 	clientID, clientPin := testkit.Identity(t, "phone")
 	allow, err := auth.NewAllowList([]auth.Device{{Name: "phone", Pin: clientPin}})
@@ -58,7 +63,7 @@ func newWorld(t *testing.T, policy shape.Policy) *world {
 		Shape:    policy,
 		Serve:    router.Serve,
 	}
-	srv, err := ListenFast("127.0.0.1:0", knock, ep)
+	srv, err := ListenFast("127.0.0.1:0", knock, ep, cc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,8 +107,13 @@ func TestFastPathCarriesPacketsBothWays(t *testing.T) {
 		if len(p.Routes) != 2 {
 			t.Fatalf("routes = %v", p.Routes)
 		}
-		if len(p.DNS) != 1 || p.DNS[0] != gateway {
-			t.Fatalf("dns = %v", p.DNS)
+		// DNS may arrive a moment after the session is up.
+		deadline := time.Now().Add(2 * time.Second)
+		for len(s.Params().DNS) == 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if dns := s.Params().DNS; len(dns) != 1 || dns[0] != gateway {
+			t.Fatalf("dns = %v", dns)
 		}
 
 		cliDev := testkit.NewDevice(4096)

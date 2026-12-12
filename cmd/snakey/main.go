@@ -187,12 +187,16 @@ func server(args []string) error {
 		if err != nil {
 			return fmt.Errorf("quic_listen needs knock_key: %w", err)
 		}
-		fast, err := transport.ListenFast(c.QUICListen, knock, ep)
+		cc, err := transport.ParseCongestion(c.Congestion)
+		if err != nil {
+			return err
+		}
+		fast, err := transport.ListenFast(c.QUICListen, knock, ep, cc)
 		if err != nil {
 			return err
 		}
 		defer fast.Close()
-		log.Info("fast path listening", "udp", fast.Addr().String())
+		log.Info("fast path listening", "udp", fast.Addr().String(), "congestion", cc.String())
 	}
 	if c.WSListen != "" {
 		if len(c.WSPath) < 2 || c.WSPath[0] != '/' {
@@ -259,7 +263,11 @@ func client(args []string) error {
 		if err != nil {
 			return fmt.Errorf("quic: %w", err)
 		}
-		byName["quic"] = transport.Target{Fast: &transport.FastTarget{Addr: c.QUIC.Addr, ServerName: c.QUIC.ServerName, Knock: knock, MTU: mtu}}
+		cc, err := transport.ParseCongestion(c.QUIC.Congestion)
+		if err != nil {
+			return fmt.Errorf("quic: %w", err)
+		}
+		byName["quic"] = transport.Target{Fast: &transport.FastTarget{Addr: c.QUIC.Addr, ServerName: c.QUIC.ServerName, Knock: knock, MTU: mtu, Congestion: cc}}
 	}
 	if c.WS != nil {
 		t := &cdn.Target{URL: c.WS.URL}

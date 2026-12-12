@@ -39,7 +39,7 @@ func TestDialFallsBackAndReplacesSession(t *testing.T) {
 		Shape:    shape.Default,
 		Serve:    router.Serve,
 	}
-	fast, err := ListenFast("127.0.0.1:0", knock, ep)
+	fast, err := ListenFast("127.0.0.1:0", knock, ep, CongestionNone)
 	if err != nil {
 		t.Fatal(err)
 	}

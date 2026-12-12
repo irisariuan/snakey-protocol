@@ -225,6 +225,16 @@ snakey client -config client.json
 - **Packet size.** The tunnel carries packets up to 1280 bytes by default
   (`"mtu"`, the same value on both sides, at most 1372). The fast path needs a
   network path that carries UDP payloads of MTU + 80 bytes.
+- **Congestion control (optional BBR).** By default the fast path sends
+  tunnelled packets as soon as they are ready, like WireGuard; the connections
+  inside the tunnel do their own congestion control. `"congestion": "bbr"`
+  paces the fast path with BBR instead. It is set per direction: in the
+  server's config it covers what the server sends (downloads), under `"quic"`
+  in a device's config it covers what the device sends (uploads). BBR keeps a
+  sender inside the tunnel that ignores congestion (a UDP flood) from filling
+  the link, but on lossy links uploads were sometimes much slower with it (see
+  [BENCHMARK.md](BENCHMARK.md)). The WebSocket path runs over TCP and ignores
+  this setting.
 - **Padding.** The first 32 packets of each connection are padded or mixed with
   dummy packets. `"shape": {"off": true}` turns that off.
 - **A silent server looks like a dead one.** A wrong knock key, a wrong clock

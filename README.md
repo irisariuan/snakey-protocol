@@ -46,14 +46,19 @@ snakey/tunnel      what the protocols share: session, device, router
 snakey/tun         the operating system's TUN interface (Linux, macOS)
 cmd/snakey         the program: setup wizards, device management, server, client
 scripts/e2e.sh     end-to-end test over real interfaces (Linux, root)
+scripts/service-test.sh  installs a server as a systemd/launchd service (CI)
 ```
 
 ## Quick start
+
+Get the program from [releases](https://github.com/irisariuan/snakey-protocol/releases)
+(Linux amd64/arm64/armv7, macOS). Later: `sudo snakey upgrade`.
 
 ```
 snakey setup server      # on the server: asks a few questions, prints an invite
 snakey setup client      # on each device: paste the invite, get a pin
 snakey device add -name phone    # on the server: paste the pin
+sudo snakey service install server   # start at boot (systemd, launchd)
 ```
 
 Details in [docs/USAGE.md](docs/USAGE.md).

@@ -9,7 +9,86 @@ order it is given.
 This sets up one server and one device. Run the server and client as root: they
 create a network interface.
 
-Tested on Linux x86-64. The macOS interface setup compiles but has not been run.
+Tested on Linux x86-64. The macOS interface setup compiles but has not been run
+in a tunnel; CI starts a server as a launchd service on macOS.
+
+## Install
+
+Download the program for your system from the
+[releases](https://github.com/irisariuan/snakey-protocol/releases):
+`snakey-linux-amd64`, `snakey-linux-arm64`, `snakey-linux-armv7`,
+`snakey-darwin-arm64` (Apple silicon) or `snakey-darwin-amd64` (Intel Mac).
+There is no Windows build: the program's network interface code covers Linux
+and macOS only.
+
+```
+sudo install -m 755 snakey-linux-amd64 /usr/local/bin/snakey
+snakey version
+```
+
+Each release lists the SHA-256 of every file in `SHA256SUMS`, and GitHub keeps
+a signed record of which workflow run built each file. To check a download
+yourself:
+
+```
+sha256sum -c --ignore-missing SHA256SUMS   # on macOS compare: shasum -a 256 snakey-darwin-arm64
+gh attestation verify snakey-linux-amd64 -R irisariuan/snakey-protocol
+```
+
+Or build it: `go build -o snakey ./cmd/snakey` (Go 1.26; keep the `replace`
+line in go.mod, it points at the patched quic-go in `third_party/`).
+
+### Upgrade
+
+```
+sudo snakey upgrade          # latest release
+snakey upgrade -check        # only say whether there is a newer one
+sudo snakey upgrade -version v0.1.0   # a given release, also to go back
+```
+
+`snakey upgrade` asks GitHub for the latest release (prereleases are skipped
+unless named with `-version`), downloads the file for this system next to the
+running program, checks it against the release's `SHA256SUMS`, runs it once
+(`version`) to see that it starts here, then renames it over the old program.
+If a check fails nothing is changed. Afterwards it restarts the snakey services
+installed with `snakey service` that run this same file (`-no-restart` to
+leave them). It uses `HTTPS_PROXY` if set.
+
+`SHA256SUMS` comes from the same release as the program, so it catches a broken
+download, not a release that was tampered with on GitHub; for that, check the
+attestation as above.
+
+## Run as a service
+
+To start the server or a client at boot and bring it back if it stops:
+
+```
+sudo snakey service install server -config snakey-server/server.json
+sudo snakey service install client -config snakey-client/client.json
+```
+
+`-config` defaults to the folder the wizard writes (`snakey-server/server.json`
+or `snakey-client/client.json` under the current folder). The config is read
+once at install, so a mistake shows now. The service runs the program from where
+it is when you install it, so put it somewhere it stays, such as
+`/usr/local/bin`.
+
+```
+sudo snakey service restart server   # after editing the config or the devices
+snakey service status server
+sudo snakey service uninstall server # stops it; config and keys stay
+```
+
+| | Linux | macOS |
+|---|---|---|
+| Service manager | systemd | launchd |
+| File | `/etc/systemd/system/snakey-server.service` | `/Library/LaunchDaemons/io.github.irisariuan.snakey-server.plist` |
+| If it stops | restarted after 5 s if it failed (`Restart=on-failure`) | restarted (`KeepAlive`; launchd waits at least 10 s between starts) |
+| Output | `journalctl -u snakey-server -f` | `/var/log/snakey-server.log` |
+
+Linux systems without systemd (OpenWrt, router firmware) are not covered:
+start `snakey server` from the system's own init scripts. Windows has no build
+(see Install).
 
 ## The quick way: the setup wizards
 

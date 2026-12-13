@@ -8,6 +8,10 @@
 //	snakey mambakey                       create a Mamba key pair
 //	snakey server -config FILE            run a server
 //	snakey client -config FILE            run a client
+//	snakey service install|uninstall|restart|status server|client
+//	                                      run a server or client as a system service
+//	snakey upgrade [-check]               replace this program with the latest release
+//	snakey version                        print the version
 //
 // See docs/USAGE.md.
 package main
@@ -71,6 +75,12 @@ func main() {
 		err = server(os.Args[2:])
 	case "client":
 		err = client(os.Args[2:])
+	case "service":
+		err = service(os.Args[2:])
+	case "upgrade":
+		err = upgrade(os.Args[2:])
+	case "version", "-version", "--version":
+		err = printVersion()
 	default:
 		usage()
 	}
@@ -89,7 +99,11 @@ func usage() {
   snakey knockkey
   snakey mambakey
   snakey server -config FILE
-  snakey client -config FILE`)
+  snakey client -config FILE
+  snakey service install server|client [-config FILE]   start at boot (systemd, launchd)
+  snakey service uninstall|restart|status server|client
+  snakey upgrade [-check] [-version TAG] [-force] [-no-restart]
+  snakey version`)
 	os.Exit(2)
 }
 

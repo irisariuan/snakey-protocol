@@ -377,6 +377,8 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 	w.say("   then restart the server.")
 	w.say("2. Here, connect (as root, it creates a network interface):")
 	w.say("     snakey client -config %s", filepath.Join(dir, "client.json"))
+	w.say("   or keep it connected from boot on (systemd or launchd):")
+	w.say("     sudo snakey service install client -config %s", filepath.Join(dir, "client.json"))
 	w.say("")
 	w.say("Until step 1 is done the server refuses this device.")
 	return nil
@@ -750,6 +752,8 @@ func runSetup(in io.Reader, out io.Writer, dir string) error {
 	w.say("")
 	w.say("Start the server (as root, it creates a network interface):")
 	w.say("  snakey server -config %s", filepath.Join(dir, serverFile))
+	w.say("or run it from boot on (systemd or launchd):")
+	w.say("  sudo snakey service install server -config %s", filepath.Join(dir, serverFile))
 	w.say("")
 	w.say("Still to do by hand:")
 	n := 1

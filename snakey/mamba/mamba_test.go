@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"syscall"
@@ -522,7 +523,13 @@ func TestPlainSockets(t *testing.T) {
 // it (127.0.0.1) would choose 127.0.0.1 as the source, which the client's
 // connected socket throws away: the same as a client at home dialing the
 // router's public address and getting the answer from its LAN address.
+//
+// Sticky sources exist on Linux and Darwin only (sticky_other.go): a
+// snakey server does not run on Windows (cmd/snakey does not build there).
 func TestRepliesFromDialedAddress(t *testing.T) {
+	if stickyOOB == 0 {
+		t.Skip("no sticky source addresses on " + runtime.GOOS + ": servers run on Linux and macOS")
+	}
 	for _, plain := range []bool{false, true} {
 		name := "batched"
 		if plain {

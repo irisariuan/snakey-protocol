@@ -88,6 +88,10 @@ type serverConfig struct {
 	MambaListen string `json:"mamba_listen,omitempty"`
 	// MambaKey is the server's Mamba private key (snakey mambakey).
 	MambaKey string `json:"mamba_key,omitempty"`
+	// MambaNoOffload turns off UDP offload on Mamba (the kernel joining
+	// datagrams: GSO and GRO, Linux only). Offload is on by default
+	// where the kernel supports it.
+	MambaNoOffload bool `json:"mamba_no_offload,omitempty"`
 	// WSListen is the TCP address of the WebSocket transport, e.g.
 	// "127.0.0.1:8443" behind a Cloudflare Tunnel. Empty turns it off.
 	WSListen string `json:"ws_listen,omitempty"`
@@ -127,6 +131,9 @@ type mambaClientConfig struct {
 	ServerKey string `json:"server_key"`
 	// Key is this device's Mamba private key.
 	Key string `json:"key"`
+	// NoOffload turns off UDP offload (GSO and GRO, Linux only). On by
+	// default where the kernel supports it.
+	NoOffload bool `json:"no_offload,omitempty"`
 }
 
 type wsClientConfig struct {

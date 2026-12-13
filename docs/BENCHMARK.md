@@ -21,6 +21,47 @@ Measured 2026-12-12 on emulated links. Raw numbers:
 - Connecting takes one round trip more than WireGuard (the CONNECT-IP request
   after the QUIC handshake), and is far faster than OpenVPN.
 
+## Mamba after batching (2026-12-13)
+
+Mamba now moves packets in batches (one system call for up to 128), encrypts
+and decrypts them on several cores while keeping their order, and on Linux
+lets the kernel join and split datagrams (UDP GSO/GRO). The protocol on the
+wire did not change. Same machine, same script. Medians of 3 runs, iperf3
+10 s. Raw numbers:
+[bench/results/2026-12-13-mamba-batch.csv](../bench/results/2026-12-13-mamba-batch.csv).
+Down / up in Mbit/s; "delay" is the ping time while the download runs.
+
+| Link | Mamba | Mamba, offload off | WireGuard (wireguard-go) | OpenVPN UDP |
+|---|---|---|---|---|
+| clean, no limit | **2040 / 1714**, delay 5.3 ms | 1599 / 1528, 4.4 ms | 1552 / 1298, 6.4 ms | 1022 / 1026, 2.2 ms |
+| fiber 200 Mbit/s, 10 ms RTT | 184 / 184, 17.9 ms | 184 / 184, 18.0 ms | 184 / 184, 18.0 ms | 185 / 185, 18.3 ms |
+| far 50 Mbit/s, 60 ms RTT, 1% loss | 44.2 / 43.8, 66.8 ms | 44.0 / 43.8, 66.5 ms | 43.9 / 44.0, 67.0 ms | 44.5 / 44.4, 67.1 ms |
+| lossy 20 Mbit/s, 100 ms RTT, 3% loss | 16.8 / 15.9, 111 ms | 16.7 / 16.5, 110 ms | 16.4 / 16.6, 111 ms | 16.9 / 16.6, 109 ms |
+
+A second clean-link check, 5 runs alternating WireGuard and Mamba
+([raw](../bench/results/2026-12-13-clean-5runs.csv)), medians:
+
+| | Down | Up | Delay under load |
+|---|--:|--:|--:|
+| WireGuard (wireguard-go) | 1721 | 1404 | 6.3 ms |
+| Mamba | **2168 (+26%)** | **2028 (+44%)** | **4.8 ms (−24%)** |
+| Mamba before batching (run above) | 791 | 780 | |
+
+- On the clean link Mamba is now 26 to 44% faster than wireguard-go and
+  keeps the delay under load lower. Before this change it was at half of
+  wireguard-go's speed.
+- On the links with a speed cap every protocol fills the link; the link is
+  the limit, not the tunnel.
+- Turning offload off costs about 20% of the speed on the clean link and
+  lowers the delay under load a little (fewer packets wait in one large
+  datagram).
+- Two bugs found by these runs were fixed with it: about 1 download in 20
+  stalled (the server cut packets short after padding the first packets of a
+  session), and about 6% of packets were dropped in a full receive queue at
+  full speed.
+- Speed varies with load on the shared machine by up to 15% between runs at
+  different times, so compare columns of one table, not across tables.
+
 ## Mamba (second run, same machine)
 
 Mamba, snakey's plain-UDP protocol ([MAMBA.md](MAMBA.md)), measured with

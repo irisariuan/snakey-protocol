@@ -1,0 +1,11 @@
+condition,tunnel,rep,connect_ms,idle_rtt_ms,loaded_rtt_ms,down_mbps,up_mbps
+clean,wireguard,1,37,0.740,6.277,1531.4,1445.3
+clean,wireguard,2,37,0.938,5.759,1869.3,1378.9
+clean,wireguard,3,38,0.872,6.044,1859.5,1404.3
+clean,wireguard,4,36,0.872,6.366,1645.7,1517.5
+clean,wireguard,5,39,0.767,6.328,1721.0,1381.1
+clean,mamba,1,33,0.774,4.679,2168.4,1964.1
+clean,mamba,2,33,0.932,4.880,2074.9,2128.6
+clean,mamba,3,33,0.812,5.180,2242.2,2166.3
+clean,mamba,4,32,0.802,4.751,1970.0,1956.2
+clean,mamba,5,34,0.859,3.951,2388.8,2028.4

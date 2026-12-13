@@ -1,0 +1,269 @@
+package mamba
+
+import (
+	"errors"
+	"net"
+	"net/netip"
+	"runtime"
+	"sync"
+	"sync/atomic"
+
+	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
+)
+
+// Batched UDP. On Linux one system call moves up to batchSize datagrams
+// (recvmmsg and sendmmsg, through golang.org/x/net). With offload on, the
+// kernel also joins equal-sized datagrams to one peer into one large send
+// (UDP_SEGMENT, "GSO") and hands over runs of datagrams from one peer as
+// one large read (UDP_GRO), so a whole batch costs about one trip through
+// the network stack. Elsewhere the same calls move one datagram each.
+//
+// The offload handling follows wireguard-go's conn package (MIT,
+// golang.zx2c4.com/wireguard/conn: bind_std.go, gso_linux.go).
+
+const (
+	batchSize    = 128
+	socketBuffer = 7 << 20
+	// groMsgs is how many large reads one batch makes when the kernel
+	// joins datagrams (each read holds up to 64 of them).
+	groMsgs = 4
+	// maxSegments is the kernel's limit of datagrams in one GSO send.
+	maxSegments = 64
+	// bigBuf is the size of a buffer that holds a joined send or read.
+	bigBuf = 65535
+)
+
+type batchRW interface {
+	ReadBatch(ms []ipv4.Message, flags int) (int, error)
+	WriteBatch(ms []ipv4.Message, flags int) (int, error)
+}
+
+// udpSock is one UDP socket with batched reads and writes. Reads happen on
+// one goroutine only; writes may come from any.
+type udpSock struct {
+	conn      *net.UDPConn
+	rw        batchRW
+	connected bool
+	txOff     atomic.Bool // GSO in use
+	rxOff     bool        // GRO in use
+
+	// Read state, owned by the reading goroutine.
+	rmsgs []ipv4.Message
+	pkts  [][]byte
+	from  []netip.AddrPort
+
+	wmu   sync.Mutex
+	wpool sync.Pool // *writeState
+}
+
+type writeState struct {
+	msgs []ipv4.Message
+	big  [][]byte
+}
+
+// newSock wraps conn. offload asks for GSO and GRO; it is used only where
+// the kernel supports it.
+func newSock(conn *net.UDPConn, connected, offload bool) *udpSock {
+	s := &udpSock{conn: conn, connected: connected}
+	// Room for whole bursts, as wireguard-go asks for (7 MiB). Without
+	// it a batch of 128 datagrams can overflow the default receive
+	// buffer before the reader gets to it.
+	conn.SetReadBuffer(socketBuffer)
+	conn.SetWriteBuffer(socketBuffer)
+	forceBuffers(conn)
+	if la, ok := conn.LocalAddr().(*net.UDPAddr); ok && la.IP.To4() == nil && !la.IP.IsUnspecified() {
+		s.rw = ipv6.NewPacketConn(conn)
+	} else if ok && la.IP.IsUnspecified() && len(la.IP) == net.IPv6len && la.IP.To4() == nil {
+		s.rw = ipv6.NewPacketConn(conn)
+	} else {
+		s.rw = ipv4.NewPacketConn(conn)
+	}
+	if offload {
+		tx, rx := enableOffload(conn)
+		s.txOff.Store(tx)
+		s.rxOff = rx
+	}
+	n, size := batchSize, bufSize
+	if s.rxOff {
+		n, size = groMsgs, bigBuf
+	}
+	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
+		n = 1
+	}
+	s.rmsgs = make([]ipv4.Message, n)
+	for i := range s.rmsgs {
+		s.rmsgs[i].Buffers = [][]byte{make([]byte, size)}
+		s.rmsgs[i].OOB = make([]byte, oobSize)
+	}
+	s.pkts = make([][]byte, 0, max(n*maxSegments, batchSize))
+	s.from = make([]netip.AddrPort, 0, cap(s.pkts))
+	s.wpool.New = func() any {
+		ws := &writeState{msgs: make([]ipv4.Message, batchSize)}
+		for i := range ws.msgs {
+			ws.msgs[i].Buffers = make([][]byte, 1)
+			ws.msgs[i].OOB = make([]byte, 0, oobSize)
+		}
+		return ws
+	}
+	return s
+}
+
+// offloading reports whether GSO and GRO are in use.
+func (s *udpSock) offloading() (tx, rx bool) { return s.txOff.Load(), s.rxOff }
+
+// read waits for datagrams and returns them, each with its sender. The
+// slices are valid until the next read.
+func (s *udpSock) read() ([][]byte, []netip.AddrPort, error) {
+	for i := range s.rmsgs {
+		s.rmsgs[i].OOB = s.rmsgs[i].OOB[:cap(s.rmsgs[i].OOB)]
+		s.rmsgs[i].N, s.rmsgs[i].NN = 0, 0
+	}
+	n, err := s.rw.ReadBatch(s.rmsgs, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.pkts, s.from = s.pkts[:0], s.from[:0]
+	for i := range n {
+		m := &s.rmsgs[i]
+		var from netip.AddrPort
+		if ua, ok := m.Addr.(*net.UDPAddr); ok {
+			from = ua.AddrPort()
+			from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
+		}
+		data := m.Buffers[0][:m.N]
+		seg := 0
+		if s.rxOff {
+			seg = groSize(m.OOB[:m.NN])
+		}
+		if seg <= 0 || seg >= len(data) {
+			s.pkts = append(s.pkts, data)
+			s.from = append(s.from, from)
+			continue
+		}
+		for len(data) > 0 {
+			k := min(seg, len(data))
+			s.pkts = append(s.pkts, data[:k])
+			s.from = append(s.from, from)
+			data = data[k:]
+		}
+	}
+	return s.pkts, s.from, nil
+}
+
+// write sends datagrams to one peer, in order. On a connected socket to
+// is ignored.
+func (s *udpSock) write(pkts [][]byte, to netip.AddrPort) error {
+	if len(pkts) == 0 {
+		return nil
+	}
+	var addr net.Addr
+	if !s.connected {
+		addr = net.UDPAddrFromAddrPort(to)
+	}
+	ws := s.wpool.Get().(*writeState)
+	defer s.wpool.Put(ws)
+	for len(pkts) > 0 {
+		var n, used int
+		if s.txOff.Load() {
+			n, used = s.coalesce(ws, pkts, addr)
+		} else {
+			n = min(len(pkts), len(ws.msgs))
+			for i := range n {
+				m := &ws.msgs[i]
+				m.Buffers[0], m.OOB, m.Addr = pkts[i], m.OOB[:0], addr
+			}
+			used = n
+		}
+		err := s.send(ws.msgs[:n])
+		if err != nil && s.txOff.Load() && gsoRefused(err) {
+			// The interface cannot segment (no checksum offload):
+			// send these and the rest one datagram each.
+			s.txOff.Store(false)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		pkts = pkts[used:]
+	}
+	return nil
+}
+
+func (s *udpSock) send(msgs []ipv4.Message) error {
+	for len(msgs) > 0 {
+		n, err := s.rw.WriteBatch(msgs, 0)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return errors.New("mamba: nothing sent")
+		}
+		msgs = msgs[n:]
+	}
+	return nil
+}
+
+// coalesce packs runs of datagrams into GSO sends: each message carries
+// datagrams of one size, the last one may be shorter. It returns how many
+// messages it filled and how many datagrams they hold.
+func (s *udpSock) coalesce(ws *writeState, pkts [][]byte, addr net.Addr) (msgs, used int) {
+	for used < len(pkts) && msgs < len(ws.msgs) {
+		if len(ws.big) <= msgs {
+			ws.big = append(ws.big, make([]byte, 0, bigBuf))
+		}
+		buf := ws.big[msgs][:0]
+		seg := len(pkts[used])
+		cnt := 0
+		for used < len(pkts) && cnt < maxSegments {
+			p := pkts[used]
+			if len(p) > seg || len(buf)+len(p) > bigBuf-48 {
+				break
+			}
+			buf = append(buf, p...)
+			used++
+			cnt++
+			if len(p) < seg {
+				break // a shorter datagram ends the run
+			}
+		}
+		m := &ws.msgs[msgs]
+		m.Buffers[0], m.OOB, m.Addr = buf, m.OOB[:0], addr
+		if cnt > 1 {
+			m.OOB = setGSO(m.OOB, uint16(seg))
+		}
+		ws.big[msgs] = buf
+		msgs++
+	}
+	return msgs, used
+}
+
+// parallel runs f(i) for every i below n, spread over the CPU cores in
+// contiguous chunks. Each f(i) touches only slot i, so the order of the
+// results is the order of i. Small batches stay on the calling goroutine.
+func parallel(n int, f func(i int)) {
+	const perWorker = 16
+	w := min(runtime.GOMAXPROCS(0), n/perWorker)
+	if w <= 1 {
+		for i := range n {
+			f(i)
+		}
+		return
+	}
+	var wg sync.WaitGroup
+	chunk := (n + w - 1) / w
+	for start := chunk; start < n; start += chunk {
+		end := min(start+chunk, n)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := start; i < end; i++ {
+				f(i)
+			}
+		}()
+	}
+	for i := range min(chunk, n) {
+		f(i)
+	}
+	wg.Wait()
+}

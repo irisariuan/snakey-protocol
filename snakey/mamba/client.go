@@ -34,6 +34,17 @@ const (
 	// DeadAfter is how long a client waits without hearing from the
 	// server before it gives the session up.
 	DeadAfter = 35 * time.Second
+	// UnansweredAfter is how long a client keeps sending without hearing
+	// anything back before it runs a new handshake on the same socket.
+	// A server answers any packet within AnswerWithin, so a longer
+	// silence means the server lost the session (it restarted, or a NAT
+	// mapping changed); the new handshake recovers in one round trip
+	// instead of waiting for DeadAfter.
+	UnansweredAfter = 3 * time.Second
+	// AnswerWithin is how soon a server answers a client's packet with an
+	// empty one when it has sent nothing else meanwhile, so a client
+	// that only sends (an upload) still hears from the server.
+	AnswerWithin = time.Second
 	// IdleAfter is how long a server keeps a session nobody speaks on.
 	IdleAfter = 60 * time.Second
 	// retryAfter is how long a client waits for message 2 before it
@@ -47,8 +58,9 @@ const (
 // Tests shorten these. Each session and server copies them when it
 // starts, so a change never races with one that is running.
 var (
-	rekeyAfter = RekeyAfter
-	freshFor   = FreshFor
+	rekeyAfter      = RekeyAfter
+	unansweredAfter = UnansweredAfter
+	freshFor        = FreshFor
 )
 
 // Target says how to reach a Mamba server.
@@ -59,6 +71,10 @@ type Target struct {
 	ServerKey Key
 	// Key is this device's Mamba private key.
 	Key Key
+	// NoOffload keeps the kernel from joining datagrams (UDP GSO and
+	// GRO on Linux). Batched sends and receives stay on. Offload is used
+	// only where the kernel supports it.
+	NoOffload bool
 }
 
 // Dial runs the handshake and returns the session. If d.Early is set, the
@@ -94,17 +110,19 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 			continue
 		}
 		s := &clientSession{
-			conn:   conn,
-			server: t.ServerKey,
-			me:     me,
-			myMac:  newMacKey(Key(me.Public)),
-			srvMac: newMacKey(t.ServerKey),
-			shape:  d.Shape,
-			peer:   t.Addr,
-			rekey:  rekeyAfter,
-			under:  a,
-			in:     make(chan *[]byte, 256),
-			done:   make(chan struct{}),
+			conn:       conn,
+			sock:       newSock(conn, true, !t.NoOffload),
+			server:     t.ServerKey,
+			me:         me,
+			myMac:      newMacKey(Key(me.Public)),
+			srvMac:     newMacKey(t.ServerKey),
+			shape:      d.Shape,
+			peer:       t.Addr,
+			rekey:      rekeyAfter,
+			unanswered: unansweredAfter,
+			under:      a,
+			in:         make(chan *[]byte, queueLen),
+			done:       make(chan struct{}),
 		}
 		var early []byte
 		if d.Early != nil {
@@ -129,6 +147,8 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 
 type clientSession struct {
 	conn          *net.UDPConn
+	sock          *udpSock
+	slots         []rxSlot // owned by readLoop
 	server        Key
 	me            noise.DHKey
 	myMac, srvMac macKey
@@ -142,6 +162,10 @@ type clientSession struct {
 	sent      atomic.Uint64 // data packets sent, for shaping
 	lastSend  atomic.Int64
 	lastRecv  atomic.Int64
+	// waitSince is when the client first sent after it last heard from
+	// the server, 0 while nothing is unanswered.
+	waitSince  atomic.Int64
+	unanswered time.Duration
 
 	mu       sync.Mutex
 	pending  *noise.HandshakeState
@@ -250,7 +274,7 @@ func (s *clientSession) handshake(ctx context.Context, early []byte) error {
 				s.conn.SetReadDeadline(time.Time{})
 				s.cur.Store(k)
 				now := time.Now().UnixNano()
-				s.lastRecv.Store(now)
+				s.heard(now)
 				return nil
 			}
 		}
@@ -282,36 +306,65 @@ func (s *clientSession) fail(err error) {
 }
 
 func (s *clientSession) readLoop() {
-	buf := make([]byte, maxPacket)
+	s.slots = make([]rxSlot, cap(s.sock.pkts))
 	for {
-		n, err := s.conn.Read(buf)
+		pkts, _, err := s.sock.read()
 		if err != nil {
 			s.fail(err)
 			return
 		}
-		pkt := buf[:n]
-		if s.receive(pkt) {
-			continue
-		}
-		// Not data under any current key: maybe the answer to a
-		// rekey.
-		s.mu.Lock()
-		hs := s.pending
-		s.mu.Unlock()
-		if hs == nil {
-			continue
-		}
-		if k, _, ok := s.finish(hs, pkt); ok {
-			s.mu.Lock()
-			s.pending = nil
-			s.mu.Unlock()
-			if old := s.cur.Load(); old != nil {
-				s.prev.Store(old)
+		s.receiveBatch(pkts)
+	}
+}
+
+// receiveBatch handles one read's datagrams: data under the current keys
+// is decrypted on several cores; anything else takes the slow path.
+func (s *clientSession) receiveBatch(pkts [][]byte) {
+	k := s.cur.Load()
+	slots := s.slots[:len(pkts)]
+	for i := range slots {
+		slots[i].k = k
+	}
+	openBatch(pkts, slots)
+	got := false
+	for i, p := range pkts {
+		sl := &slots[i]
+		if sl.ok {
+			if sl.keep() {
+				got = true
+				queueWait(s.in, s.done, sl.bp, sl.pt)
 			}
-			s.cur.Store(k)
-			s.lastRecv.Store(time.Now().UnixNano())
-			s.send(nil) // confirms the new keys to the server
+			continue
 		}
+		s.slow(p)
+	}
+	if got {
+		s.heard(time.Now().UnixNano())
+	}
+}
+
+// slow handles a datagram that is not data under the current keys: data
+// under the previous keys, or the answer to a rekey.
+func (s *clientSession) slow(pkt []byte) {
+	if s.receive(pkt) {
+		return
+	}
+	s.mu.Lock()
+	hs := s.pending
+	s.mu.Unlock()
+	if hs == nil {
+		return
+	}
+	if k, _, ok := s.finish(hs, pkt); ok {
+		s.mu.Lock()
+		s.pending = nil
+		s.mu.Unlock()
+		if old := s.cur.Load(); old != nil {
+			s.prev.Store(old)
+		}
+		s.cur.Store(k)
+		s.heard(time.Now().UnixNano())
+		s.send(nil) // confirms the new keys to the server
 	}
 }
 
@@ -327,7 +380,7 @@ func (s *clientSession) receive(pkt []byte) bool {
 			continue
 		}
 		k.window.accept(n)
-		s.lastRecv.Store(time.Now().UnixNano())
+		s.heard(time.Now().UnixNano())
 		if l := ipLen(pt); l > 0 {
 			*bp = pt[:l]
 			select {
@@ -340,6 +393,22 @@ func (s *clientSession) receive(pkt []byte) bool {
 		return true
 	}
 	return false
+}
+
+// heard notes a packet from the server.
+func (s *clientSession) heard(now int64) {
+	s.lastRecv.Store(now)
+	if s.waitSince.Load() != 0 {
+		s.waitSince.Store(0)
+	}
+}
+
+// sentAt notes a packet sent to the server.
+func (s *clientSession) sentAt(now int64) {
+	s.lastSend.Store(now)
+	if s.waitSince.Load() == 0 {
+		s.waitSince.CompareAndSwap(0, now)
+	}
 }
 
 func (s *clientSession) timers() {
@@ -361,8 +430,10 @@ func (s *clientSession) timers() {
 		}
 		cur := s.cur.Load()
 		s.mu.Lock()
-		due := now.Sub(time.Unix(0, cur.born)) >= s.rekey &&
-			(s.pending == nil || now.Sub(s.pendAt) >= 5*time.Second)
+		ws := s.waitSince.Load()
+		lost := ws != 0 && now.Sub(time.Unix(0, ws)) >= s.unanswered
+		due := (lost || now.Sub(time.Unix(0, cur.born)) >= s.rekey) &&
+			(s.pending == nil || now.Sub(s.pendAt) >= s.unanswered)
 		s.mu.Unlock()
 		if due {
 			hs, msg, _, err := s.newInit(nil)
@@ -387,10 +458,51 @@ func (s *clientSession) send(pt []byte) error {
 		}
 	}
 	bp := bufs.Get().(*[]byte)
-	_, err := s.conn.Write(k.seal((*bp)[:0], n, pt))
+	*bp = k.seal((*bp)[:0], n, pt)
+	err := s.sock.write([][]byte{*bp}, netip.AddrPort{})
 	bufs.Put(bp)
-	s.lastSend.Store(time.Now().UnixNano())
+	s.sentAt(time.Now().UnixNano())
 	return err
+}
+
+// WritePackets sends a batch: encrypted on several cores, sent with as
+// few system calls as the kernel allows.
+func (s *clientSession) WritePackets(pkts [][]byte) error {
+	select {
+	case <-s.done:
+		return tunnel.ErrClosed
+	default:
+	}
+	for i, pt := range pkts {
+		if seq := s.sent.Add(1) - 1; s.shape.Active(seq) {
+			pkts[i] = append(slices.Clip(pt), make([]byte, s.shape.PadLen(len(pt), s.params.MTU))...)
+		}
+	}
+	k := s.cur.Load()
+	outs := make([]*[]byte, len(pkts))
+	sealBatch(k, pkts, outs)
+	wire := make([][]byte, len(outs))
+	for i, bp := range outs {
+		wire[i] = *bp
+	}
+	err := s.sock.write(wire, netip.AddrPort{})
+	for _, bp := range outs {
+		bufs.Put(bp)
+	}
+	s.sentAt(time.Now().UnixNano())
+	return err
+}
+
+// ReadPackets reads at least one packet and whatever else is waiting.
+func (s *clientSession) ReadPackets(b [][]byte, sizes []int) (int, error) {
+	n, ok := readQueued(s.in, s.done, b, sizes)
+	if !ok {
+		if err, ok := s.err.Load().(error); ok && err != nil {
+			return 0, err
+		}
+		return 0, tunnel.ErrClosed
+	}
+	return n, nil
 }
 
 func (s *clientSession) ReadPacket(b []byte) (int, error) {

@@ -135,6 +135,11 @@ snakey server -config server.json
 - `quic_listen` turns Viper on (UDP). `mamba_listen` and `mamba_key` turn
   Mamba on (UDP, another port). Leave both out to never expose a UDP port. A
   device without `mamba_key` cannot use Mamba.
+- Mamba lets the Linux kernel join and split its datagrams (UDP GSO/GRO),
+  which is the fastest way to move them. It is on wherever the kernel
+  supports it and turns itself off if the network card cannot. Add
+  `"mamba_no_offload": true` to turn it off (slightly lower delay under load,
+  about 20% less speed).
 - `ws_listen` and `ws_path` turn the WebSocket path on (TCP). Leave them out if
   you do not use it.
 - `addresses` is the server's own address in the tunnel network.
@@ -205,6 +210,8 @@ snakey client -config client.json
   `["mamba", "quic", "ws"]` (the default when left out) prefers the lightest
   and falls back after 5 seconds each. `["ws"]` never contacts the server's
   own address. Leave out a protocol to never use it.
+- `"no_offload": true` in the `mamba` block turns off UDP offload on this
+  device, like `mamba_no_offload` on the server.
 - The device gets its address and routes from the server. Add
   `"no_routes": true` to get the interface without any routes.
 - **DNS.** While the client runs, the system uses the server's `dns`

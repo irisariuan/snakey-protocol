@@ -30,6 +30,7 @@ type world struct {
 	cliPub       Key
 	policy       shape.Policy
 	sessionsSeen chan tunnel.Session
+	listen       func(addr string) (*Server, error)
 }
 
 func newWorld(t *testing.T, policy shape.Policy) *world {
@@ -58,14 +59,17 @@ func newWorld(t *testing.T, policy shape.Policy) *world {
 			return router.Serve(s)
 		},
 	}
-	srv, err := Listen("127.0.0.1:0", Config{Key: srvKey, Device: func(pub Key) (auth.Device, bool) {
-		return auth.Device{Name: "phone"}, pub == cliPub
-	}}, ep)
+	w.listen = func(addr string) (*Server, error) {
+		return Listen(addr, Config{Key: srvKey, Device: func(pub Key) (auth.Device, bool) {
+			return auth.Device{Name: "phone"}, pub == cliPub
+		}}, ep)
+	}
+	srv, err := w.listen("127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	w.srv = srv
-	t.Cleanup(func() { srv.Close(); dev.Close() })
+	t.Cleanup(func() { w.srv.Close(); dev.Close() })
 	return w
 }
 
@@ -345,6 +349,68 @@ func TestOverhead(t *testing.T) {
 	}
 }
 
+// TestBatchesKeepOrder pushes bursts through the batched path, with and
+// without kernel offload, both ways, and checks that every packet arrives
+// once and in order: the decryption on several cores must not reorder.
+func TestBatchesKeepOrder(t *testing.T) {
+	for _, noOff := range []bool{false, true} {
+		srvKey, srvPub, _ := GenerateKey()
+		cliKey, cliPub, _ := GenerateKey()
+		dev := testkit.NewBatchDevice(8192)
+		router := tunnel.NewRouter(dev, nil)
+		go router.Run()
+		ep := &tunnel.Endpoint{
+			Lookup: func(auth.Device) (tunnel.Params, bool) {
+				return tunnel.Params{Addresses: []netip.Prefix{netip.PrefixFrom(clientAddr, 32)},
+					Routes: []netip.Prefix{netip.MustParsePrefix("192.168.50.0/24")}}, true
+			},
+			Serve: router.Serve,
+		}
+		srv, err := Listen("127.0.0.1:0", Config{Key: srvKey, NoOffload: noOff, Device: func(pub Key) (auth.Device, bool) {
+			return auth.Device{Name: "phone"}, pub == cliPub
+		}}, ep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, rx := srv.Offload()
+		t.Logf("no_offload=%v: kernel GSO %v, GRO %v", noOff, tx, rx)
+		if noOff && (tx || rx) {
+			t.Fatal("offload on although turned off")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		s, err := Dial(ctx, Target{Addr: srv.Addr().String(), ServerKey: srvPub, Key: cliKey, NoOffload: noOff}, &tunnel.Dialer{})
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cli := testkit.NewBatchDevice(8192)
+		go tunnel.Pump(context.Background(), cli, s)
+
+		check := func(name string, in, out chan []byte, src, dst netip.Addr) {
+			const bursts, per = 8, 128
+			next := uint32(1)
+			for b := range bursts {
+				for i := range per {
+					in <- testkit.UDP4(src, dst, 1200, uint32(b*per+i+1))
+				}
+				for range per {
+					got := recv(t, out)
+					if tag := testkit.Tag(got); tag != next || len(got) != 1200 {
+						t.Fatalf("%s (no_offload=%v): got tag %d (%d bytes), want %d", name, noOff, tag, len(got), next)
+					}
+					next++
+				}
+			}
+		}
+		check("up", cli.In, dev.Out, clientAddr, lanHost)
+		check("down", dev.In, cli.Out, lanHost, clientAddr)
+		s.Close()
+		srv.Close()
+		dev.Close()
+		cli.Close()
+	}
+}
+
 func TestControlAndLookupAreUsed(t *testing.T) {
 	w := newWorld(t, shape.Off)
 	var controlled, looked atomic.Int32
@@ -371,5 +437,54 @@ func TestControlAndLookupAreUsed(t *testing.T) {
 	s.Close()
 	if controlled.Load() == 0 || looked.Load() == 0 {
 		t.Fatalf("Control called %d times, Lookup %d times", controlled.Load(), looked.Load())
+	}
+}
+
+func TestRecoversFromServerRestart(t *testing.T) {
+	// A restarted server has no session; the client notices that its
+	// packets go unanswered and runs a new handshake on the same socket,
+	// well before DeadAfter.
+	w := newWorld(t, shape.Off)
+	unansweredAfter = 500 * time.Millisecond
+	s := w.dial(t, nil).(*clientSession)
+	unansweredAfter = UnansweredAfter
+	defer s.Close()
+	cliDev := testkit.NewDevice(4096)
+	go tunnel.Pump(context.Background(), cliDev, s)
+	defer cliDev.Close()
+	cliDev.In <- testkit.UDP4(clientAddr, lanHost, 100, 1)
+	recv(t, w.srvDev.Out)
+
+	addr := w.srv.Addr().String()
+	w.srv.Close()
+	srv, err := w.listen(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.srv = srv
+	start := time.Now()
+	for tag := uint32(2); ; tag++ {
+		cliDev.In <- testkit.UDP4(clientAddr, lanHost, 100, tag)
+		select {
+		case p := <-w.srvDev.Out:
+			if testkit.Tag(p) < 2 {
+				t.Fatalf("got tag %d", testkit.Tag(p))
+			}
+			if d := time.Since(start); d > 4*time.Second {
+				t.Fatalf("recovered after %v", d)
+			} else {
+				t.Logf("recovered after %v", d)
+			}
+			// Answers reach the client under the new keys.
+			w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, 100, 77)
+			if got := recv(t, cliDev.Out); testkit.Tag(got) != 77 {
+				t.Fatalf("down: tag %d", testkit.Tag(got))
+			}
+			return
+		case <-time.After(200 * time.Millisecond):
+		}
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("no recovery")
+		}
 	}
 }

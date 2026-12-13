@@ -83,6 +83,25 @@ func Pump(parent context.Context, dev Device, s Session) error {
 	if mtu <= 0 {
 		mtu = DefaultMTU
 	}
+	bd, okd := dev.(BatchDevice)
+	bs, oks := s.(BatchSession)
+	if okd && oks {
+		pumpBatches(ctx, cancel, bd, bs, mtu)
+	} else {
+		pumpPackets(ctx, cancel, dev, s, mtu)
+	}
+	<-ctx.Done()
+	// Closing the session ends the tunnel-side loop. The device belongs
+	// to the caller; its Close ends the device-side loop.
+	s.Close()
+	if parent.Err() != nil {
+		return nil
+	}
+	return context.Cause(ctx)
+}
+
+// pumpPackets is Pump one packet at a time.
+func pumpPackets(ctx context.Context, cancel context.CancelCauseFunc, dev Device, s Session, mtu int) {
 	go func() {
 		buf := make([]byte, MaxMTU+64)
 		for {
@@ -121,14 +140,6 @@ func Pump(parent context.Context, dev Device, s Session) error {
 			}
 		}
 	}()
-	<-ctx.Done()
-	// Closing the session ends the tunnel-side loop. The device belongs
-	// to the caller; its Close ends the device-side loop.
-	s.Close()
-	if parent.Err() != nil {
-		return nil
-	}
-	return context.Cause(ctx)
 }
 
 // Addrs returns the source and destination address of an IP packet.

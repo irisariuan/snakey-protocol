@@ -103,3 +103,39 @@ func Tag(p []byte) uint32 {
 	}
 	return binary.BigEndian.Uint32(p[28:32])
 }
+
+// BatchDevice is a Device that also moves batches (tunnel.BatchDevice).
+type BatchDevice struct{ *Device }
+
+// NewBatchDevice returns a batch device with room for n packets each way.
+func NewBatchDevice(n int) BatchDevice { return BatchDevice{NewDevice(n)} }
+
+// ReadBatch waits for one packet, then takes what else is queued.
+func (d BatchDevice) ReadBatch(bufs [][]byte, sizes []int) (int, error) {
+	n, err := d.Read(bufs[0])
+	if err != nil {
+		return 0, err
+	}
+	sizes[0] = n
+	k := 1
+	for k < len(bufs) {
+		select {
+		case p := <-d.In:
+			sizes[k] = copy(bufs[k], p)
+			k++
+		default:
+			return k, nil
+		}
+	}
+	return k, nil
+}
+
+// WriteBatch writes the packets in order.
+func (d BatchDevice) WriteBatch(pkts [][]byte) error {
+	for _, p := range pkts {
+		if _, err := d.Write(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}

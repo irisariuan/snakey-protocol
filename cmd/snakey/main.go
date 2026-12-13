@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/pprof"
 	"slices"
 	"strings"
 	"sync"
@@ -45,6 +46,14 @@ import (
 func main() {
 	if len(os.Args) < 2 {
 		usage()
+	}
+	// SNAKEY_CPUPROFILE=DIR writes a CPU profile per process into DIR,
+	// for measuring where time goes (bench/run.sh, go tool pprof).
+	if dir := os.Getenv("SNAKEY_CPUPROFILE"); dir != "" {
+		f, perr := os.Create(filepath.Join(dir, fmt.Sprintf("%s-%d.pprof", os.Args[1], os.Getpid())))
+		if perr == nil && pprof.StartCPUProfile(f) == nil {
+			defer func() { pprof.StopCPUProfile(); f.Close() }()
+		}
 	}
 	var err error
 	switch os.Args[1] {
@@ -66,6 +75,7 @@ func main() {
 		usage()
 	}
 	if err != nil {
+		pprof.StopCPUProfile()
 		fmt.Fprintln(os.Stderr, "snakey:", err)
 		os.Exit(1)
 	}
@@ -221,7 +231,7 @@ func server(args []string) error {
 		if err != nil {
 			return err
 		}
-		ms, err := mamba.Listen(c.MambaListen, mamba.Config{Key: key, Device: func(pub mamba.Key) (auth.Device, bool) {
+		ms, err := mamba.Listen(c.MambaListen, mamba.Config{Key: key, NoOffload: c.MambaNoOffload, Device: func(pub mamba.Key) (auth.Device, bool) {
 			d, ok := devs[pub]
 			return d, ok
 		}}, ep)
@@ -230,7 +240,8 @@ func server(args []string) error {
 		}
 		defer ms.Close()
 		pub, _ := mamba.PublicKey(key)
-		log.Info("Mamba listening", "udp", ms.Addr().String(), "key", pub.String(), "devices", len(devs))
+		gso, gro := ms.Offload()
+		log.Info("Mamba listening", "udp", ms.Addr().String(), "key", pub.String(), "devices", len(devs), "gso", gso, "gro", gro)
 	}
 	if c.WSListen != "" {
 		if len(c.WSPath) < 2 || c.WSPath[0] != '/' {
@@ -316,6 +327,7 @@ func client(args []string) error {
 	if c.Mamba != nil {
 		var t mamba.Target
 		t.Addr = c.Mamba.Addr
+		t.NoOffload = c.Mamba.NoOffload
 		if t.ServerKey, err = mamba.ParseKey(c.Mamba.ServerKey); err != nil {
 			return fmt.Errorf("mamba: server_key: %w", err)
 		}

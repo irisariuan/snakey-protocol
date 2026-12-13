@@ -202,3 +202,49 @@ func TestReconnectReplacesSession(t *testing.T) {
 		t.Fatalf("sessions = %d, want 1", r.Sessions())
 	}
 }
+
+// padSession is a BatchSession whose WritePackets replaces every packet
+// with a new, short slice, as Mamba does when it pads a packet.
+type padSession struct {
+	*fakeSession
+}
+
+func (s padSession) ReadPackets(b [][]byte, sizes []int) (int, error) {
+	n, err := s.ReadPacket(b[0])
+	sizes[0] = n
+	return 1, err
+}
+
+func (s padSession) WritePackets(pkts [][]byte) error {
+	for i, p := range pkts {
+		s.fromDev <- append([]byte(nil), p...)
+		pkts[i] = make([]byte, 40) // a different, small buffer
+	}
+	return nil
+}
+
+// The router's buffers must stay its own: before, it returned the slices
+// a session had put into its batch to its pool, and a later read into one
+// of those short buffers cut a full-size packet off.
+func TestBatchSessionCannotShrinkBuffers(t *testing.T) {
+	fs := newFakeSession("10.99.0.2/32", false)
+	ps := padSession{fs}
+	dev := newChanDevice()
+	r := NewRouter(dev, nil)
+	go r.Run()
+	go r.Serve(ps)
+	defer func() { fs.Close(); dev.Close() }()
+	for r.Sessions() < 1 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	for i := range 200 {
+		p := make([]byte, 1200)
+		copy(p, ipv4("192.168.1.1", "10.99.0.2"))
+		p[100] = byte(i)
+		dev.in <- p
+		got := <-fs.fromDev
+		if len(got) != 1200 {
+			t.Fatalf("packet %d: %d bytes, want 1200", i, len(got))
+		}
+	}
+}

@@ -32,8 +32,10 @@ type Device struct {
 	next  int
 	count int
 
-	wmu  sync.Mutex
-	wbuf []byte
+	wmu   sync.Mutex
+	wbuf  []byte
+	wbufs [][]byte // for WriteBatch, made on first use
+	wlist [][]byte
 
 	cmu     sync.Mutex
 	cleanup map[string]func()
@@ -99,6 +101,60 @@ func (d *Device) Read(b []byte) (int, error) {
 	i := d.next
 	d.next++
 	return copy(b, d.bufs[i][offset:offset+d.sizes[i]]), nil
+}
+
+// ReadBatch reads the packets of one read from the interface (the kernel
+// may hand over a large TCP segment that becomes many packets).
+func (d *Device) ReadBatch(bufs [][]byte, sizes []int) (int, error) {
+	d.rmu.Lock()
+	defer d.rmu.Unlock()
+	for d.next >= d.count {
+		n, err := d.dev.Read(d.bufs, d.sizes, offset)
+		if err != nil {
+			if errors.Is(err, wgtun.ErrTooManySegments) {
+				continue
+			}
+			return 0, err
+		}
+		d.next, d.count = 0, n
+	}
+	n := 0
+	for ; n < len(bufs) && d.next < d.count; n++ {
+		sizes[n] = copy(bufs[n], d.bufs[d.next][offset:offset+d.sizes[d.next]])
+		d.next++
+	}
+	return n, nil
+}
+
+// WriteBatch writes packets in one call. On Linux the library joins TCP
+// and UDP packets of one flow into large segments for the kernel (GRO),
+// which needs room in the buffers: each is 64 KiB.
+func (d *Device) WriteBatch(pkts [][]byte) error {
+	d.wmu.Lock()
+	defer d.wmu.Unlock()
+	if d.wbufs == nil {
+		d.wbufs = make([][]byte, len(d.bufs))
+		for i := range d.wbufs {
+			d.wbufs[i] = make([]byte, offset+65535)
+		}
+		d.wlist = make([][]byte, 0, len(d.bufs))
+	}
+	for len(pkts) > 0 {
+		k := min(len(pkts), len(d.wbufs))
+		d.wlist = d.wlist[:0]
+		for i, p := range pkts[:k] {
+			if len(p) > len(d.wbufs[i])-offset {
+				return errors.New("tun: packet too large")
+			}
+			n := copy(d.wbufs[i][offset:], p)
+			d.wlist = append(d.wlist, d.wbufs[i][:offset+n])
+		}
+		if _, err := d.dev.Write(d.wlist, offset); err != nil {
+			return err
+		}
+		pkts = pkts[k:]
+	}
+	return nil
 }
 
 func (d *Device) Write(b []byte) (int, error) {

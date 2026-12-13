@@ -411,7 +411,7 @@ func DialFast(ctx context.Context, t FastTarget, d *tunnel.Dialer) (tunnel.Sessi
 		return nil, fmt.Errorf("fast path: %w", err)
 	}
 	raddr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(ips[0], uint16(portNum)))
-	udp, err := net.ListenUDP("udp", nil)
+	udp, err := d.ListenUDP(ctx)
 	if err != nil {
 		return nil, err
 	}

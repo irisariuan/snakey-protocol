@@ -103,8 +103,9 @@ this page.
    → prints an invite ───────────────▶  snakey setup client
                                            (name, paste the invite)
                                            → device key, client.json
- snakey device add phone  ◀────────────── prints the device's pin
-   (paste the pin)
+ snakey device add phone  ◀────────────── prints a device code
+   (shows the invite again,               (snakey-device:…: pin + Mamba key)
+    then paste the device code)
  snakey server -config …                 snakey client -config …
 ```
 
@@ -129,13 +130,17 @@ snakey setup client
 ```
 
 It asks for a name and the invite, makes the device's key on the device, writes
-a `snakey-client` folder and prints the device's **pin**. Without an invite it
-asks for the server's details one by one.
+a `snakey-client` folder and prints a **device code**: one line,
+`snakey-device:…`, holding the device's pin and its Mamba public key. Nothing in
+it is secret. Without an invite it asks for the server's details one by one.
+
+A snake router or the snake app works the same way: paste the invite there
+first, and it then shows its device code.
 
 Back on the server, allow the device:
 
 ```
-snakey device add phone            # paste the pin (and Mamba key) when asked
+snakey device add phone            # shows the invite, then paste the device code
 ```
 
 ### Managing devices
@@ -146,7 +151,7 @@ also works on its own:
 ```
 snakey device list                 # name, address, protocols, pin (-json for scripts)
 snakey device show phone           # one device in full
-snakey device add tv               # press Enter at the pin question to make the
+snakey device add tv               # press Enter at the code question to make the
                                    # key on the server: it writes devices/tv/ to
                                    # copy to the device
 snakey device add phone -pin sha256:… -mamba-key …   # no questions
@@ -156,6 +161,12 @@ snakey device rename phone pixel   # the device keeps its key
 snakey device address pixel 10.99.0.30
 snakey device invite               # print the invite again
 ```
+
+`device add` also takes a code or a bare pin with `-pin`. With a bare pin on a
+server that offers Mamba, give the device's Mamba key too (`-mamba-key`, or
+when asked). A device without one is refused by Mamba, so a device that tries
+Mamba first waits for it to time out (`mamba: context deadline exceeded`)
+before it falls back.
 
 Names can go after the command or with `-name`. The server's folder is
 `-dir`; without it, `./snakey-server` is used, or else the folder of the config

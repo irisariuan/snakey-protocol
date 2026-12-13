@@ -60,7 +60,7 @@ func device(args []string) error {
 	name := fs.String("name", "", "device name (or give it after the command)")
 	fs.BoolVar(&o.json, "json", false, "list: print JSON")
 	fs.BoolVar(&o.yes, "yes", false, "remove: do not ask to confirm")
-	fs.StringVar(&o.pin, "pin", "", "add: the device's pin, printed by snakey setup client")
+	fs.StringVar(&o.pin, "pin", "", "add: the device code (snakey-device:…) or pin, printed by snakey setup client")
 	fs.StringVar(&o.mambaKey, "mamba-key", "", "add: the device's Mamba key, printed by snakey setup client")
 	fs.StringVar(&o.address, "address", "", "add: the device's tunnel address (default: the lowest free one)")
 	fs.BoolVar(&o.restart, "restart", false, "restart the installed server service after a change without asking")
@@ -381,6 +381,20 @@ func (d *deviceCmd) add(c *serverConfig, name string) error {
 	if err != nil {
 		return err
 	}
+	if isDeviceCode(d.o.pin) {
+		// A device code brings the pin, the Mamba key and a name.
+		code, err := parseDeviceCode(d.o.pin)
+		if err != nil {
+			return err
+		}
+		if d.o.mambaKey != "" && d.o.mambaKey != code.MambaKey {
+			return errors.New("-mamba-key differs from the one in the device code; give only the code")
+		}
+		d.o.pin, d.o.mambaKey = code.Pin, code.MambaKey
+		if name == "" {
+			name = code.Name
+		}
+	}
 	if name == "" {
 		if name, err = d.w.askValid("Name of the device", "", func(s string) error { return checkDeviceName(c, s) }); err != nil {
 			return err
@@ -410,11 +424,16 @@ func (d *deviceCmd) add(c *serverConfig, name string) error {
 		}
 		c.Devices = append(c.Devices, deviceConfig{Name: name, Pin: d.o.pin, MambaKey: d.o.mambaKey, Addresses: []netip.Addr{addr}})
 		d.w.say("%s: allowed, address %s", name, addr)
+		if c.MambaKey != "" && d.o.mambaKey == "" {
+			d.w.say("%s has no Mamba key here, so Mamba refuses it: a device that tries Mamba first", name)
+			d.w.say("waits for it to time out. Add its Mamba key, or set the device to Viper or Boa.")
+		}
 		return nil
 	}
 	if d.o.mambaKey != "" {
 		return errors.New("-mamba-key goes with -pin")
 	}
+	sayInvite(d.w, newInvite(c, serverPin, ep))
 	if err := enroll(d.w, d.o.dir, c, ep, serverPin, name); err != nil {
 		return err
 	}

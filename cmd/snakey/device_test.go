@@ -169,3 +169,39 @@ func TestDevicePositionalAndFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDeviceAddByCode(t *testing.T) {
+	dir := newTestServer(t)
+	_, _, pin, _ := auth.GenerateIdentity("tv")
+	_, mpub, _ := mamba.GenerateKey()
+	code := deviceCode{Version: 1, Name: "tv", Pin: pin, MambaKey: mpub.String()}.String()
+	// -pin takes a device code; with no name given, the code's is used.
+	d, out := newCmd(dir, "", deviceOptions{pin: code})
+	if err := d.run("add", nil); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	sc := loadServer(t, dir)
+	if last := sc.Devices[len(sc.Devices)-1]; last.Name != "tv" || last.Pin != pin || last.MambaKey != mpub.String() {
+		t.Fatalf("after add by code: %+v", sc.Devices)
+	}
+	_, other, _ := mamba.GenerateKey()
+	_, _, pin2, _ := auth.GenerateIdentity("x")
+	code2 := deviceCode{Version: 1, Pin: pin2, MambaKey: mpub.String()}.String()
+	for _, bad := range []deviceOptions{
+		{pin: "snakey-device:broken"},
+		{pin: code},  // pin taken
+		{pin: code2}, // Mamba key taken
+		{pin: deviceCode{Version: 1, Pin: pin2}.String(), mambaKey: other.String() + "x"}, // differs from the code
+	} {
+		d, out := newCmd(dir, "", bad)
+		if err := d.run("add", []string{"other"}); err == nil {
+			t.Errorf("add %+v succeeded\n%s", bad, out)
+		}
+	}
+	// The interactive add shows the invite before it asks.
+	d, out = newCmd(dir, "\n", deviceOptions{})
+	_ = d.run("add", []string{"box"})
+	if i, a := strings.Index(out.String(), "snakey-invite:"), strings.Index(out.String(), "Device code or pin"); i < 0 || a < i {
+		t.Fatalf("no invite before the question:\n%s", out)
+	}
+}

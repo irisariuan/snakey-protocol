@@ -332,9 +332,11 @@ printf '%s\n' phone "$INVITE" 4 y y | "$BIN" setup client -dir wiz-phone > wiz-p
 printf '%s\n' pad "$INVITE" 2 y y | "$BIN" setup client -dir wiz-pad > wiz-pad.out || fail "client wizard (pad)"
 printf '%s\n' box "$INVITE" 3 y y | "$BIN" setup client -dir wiz-box > wiz-box.out || fail "client wizard (box)"
 for D in phone pad box; do
-	PIN=$(grep -o 'sha256:[A-Za-z0-9+/]*' wiz-$D.out | head -1)
-	MK=$(grep -A1 'Mamba key, paste' wiz-$D.out | tail -1 | tr -d ' ')
-	printf '%s\n' "$PIN" "$MK" | "$BIN" device add -dir wiz-server -name $D >/dev/null || fail "device add $D"
+	# One paste of the device code brings the pin and the Mamba key.
+	CODE=$(grep -o 'snakey-device:[A-Za-z0-9_-]*' wiz-$D.out | head -1)
+	[ -n "$CODE" ] || fail "the client wizard ($D) printed no device code"
+	printf '%s\n' "$CODE" | "$BIN" device add -dir wiz-server -name $D > wiz-add-$D.out || fail "device add $D"
+	grep -q '^snakey-invite:' wiz-add-$D.out || fail "device add $D did not show the invite"
 done
 "$BIN" device list -dir wiz-server | grep -q pad || fail "device list"
 : > server.log # empty it here: a background job opens its file later

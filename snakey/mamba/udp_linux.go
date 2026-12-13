@@ -9,8 +9,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// oobSize is room for one UDP_GRO or UDP_SEGMENT control message.
-var oobSize = unix.CmsgSpace(2)
+// oobSize is room for one UDP_GRO or UDP_SEGMENT control message (the
+// kernel reports GRO as an int) and one IP_PKTINFO / IPV6_PKTINFO.
+var oobSize = unix.CmsgSpace(4) + stickyOOB
 
 // enableOffload turns on GRO for reads and checks whether the kernel
 // supports GSO for sends (as wireguard-go's supportsUDPOffload does).

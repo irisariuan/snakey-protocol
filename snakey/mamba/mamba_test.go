@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"runtime"
+	"strconv"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -511,6 +513,128 @@ func TestPlainSockets(t *testing.T) {
 		w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, 100, uint32(i+100))
 		if got := recv(t, cliDev.Out); testkit.Tag(got) != uint32(i+100) {
 			t.Fatalf("down: tag %d", testkit.Tag(got))
+		}
+	}
+}
+
+// TestRepliesFromDialedAddress: a server on the wildcard address answers
+// from the address the client dialed, not the one the kernel would pick
+// for the way back. Here the client dials 127.0.0.2 and the route back to
+// it (127.0.0.1) would choose 127.0.0.1 as the source, which the client's
+// connected socket throws away: the same as a client at home dialing the
+// router's public address and getting the answer from its LAN address.
+//
+// Sticky sources exist on Linux and Darwin only (sticky_other.go): a
+// snakey server does not run on Windows (cmd/snakey does not build there).
+func TestRepliesFromDialedAddress(t *testing.T) {
+	if stickyOOB == 0 {
+		t.Skip("no sticky source addresses on " + runtime.GOOS + ": servers run on Linux and macOS")
+	}
+	for _, plain := range []bool{false, true} {
+		name := "batched"
+		if plain {
+			name = "plain"
+		}
+		t.Run(name, func(t *testing.T) {
+			plainSockets = plain
+			defer func() { plainSockets = false }()
+			checkDialedAddress(t, "0.0.0.0:0", "127.0.0.2")
+		})
+	}
+	t.Run("ipv6", func(t *testing.T) {
+		if c, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback}); err != nil {
+			t.Skip("no IPv6 loopback")
+		} else {
+			c.Close()
+		}
+		checkDialedAddress(t, "[::]:0", "::1")
+	})
+}
+
+func checkDialedAddress(t *testing.T, listen, dial string) {
+	if dial == "127.0.0.2" {
+		if c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2)}); err != nil {
+			// Linux has all of 127/8 on lo; macOS needs an alias (CI
+			// adds it).
+			t.Skip("127.0.0.2 is not an address here")
+		} else {
+			c.Close()
+		}
+	}
+	w := newWorld(t, shape.Off)
+	w.srv.Close()
+	srv, err := w.listen(listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.srv = srv
+	port := srv.Addr().(*net.UDPAddr).Port
+	if dial == "::1" {
+		port = srv.socks[len(srv.socks)-1].conn.LocalAddr().(*net.UDPAddr).Port
+	}
+	tg := w.target()
+	tg.Addr = net.JoinHostPort(dial, strconv.Itoa(port))
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	s, err := Dial(ctx, tg, &tunnel.Dialer{Shape: shape.Off})
+	if err != nil {
+		t.Fatalf("dial %s: %v", tg.Addr, err)
+	}
+	defer s.Close()
+	cliDev := testkit.NewDevice(4096)
+	go tunnel.Pump(context.Background(), cliDev, s)
+	defer cliDev.Close()
+	for i := range 20 {
+		cliDev.In <- testkit.UDP4(clientAddr, lanHost, 100, uint32(i+10))
+		if got := recv(t, w.srvDev.Out); testkit.Tag(got) != uint32(i+10) {
+			t.Fatalf("up: tag %d", testkit.Tag(got))
+		}
+		w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, 100, uint32(i+100))
+		if got := recv(t, cliDev.Out); testkit.Tag(got) != uint32(i+100) {
+			t.Fatalf("down: tag %d", testkit.Tag(got))
+		}
+	}
+	// A burst, so batched sends (and GSO where the kernel has it) carry
+	// the source address too.
+	tx, _ := srv.Offload()
+	t.Logf("GSO %v", tx)
+	const burst = 300
+	go func() {
+		for i := range burst {
+			w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, 1200, uint32(1000+i))
+		}
+	}()
+	for range burst {
+		recv(t, cliDev.Out)
+	}
+}
+
+func TestSourceControlMessage(t *testing.T) {
+	for _, l := range []local{
+		{addr: netip.MustParseAddr("203.0.113.9"), ifindex: 3},
+		{addr: netip.MustParseAddr("2001:db8::9"), ifindex: 3},
+		{addr: netip.MustParseAddr("fe80::1"), ifindex: 3},
+	} {
+		oob := appendSource(make([]byte, 0, oobSize), l)
+		if stickyOOB == 0 {
+			if len(oob) != 0 {
+				t.Fatal("control message on a system without one")
+			}
+			continue
+		}
+		if len(oob) == 0 {
+			t.Fatalf("%v: no control message", l.addr)
+		}
+		if l.addr.Is6() {
+			// IPV6_PKTINFO reads back the same way it is sent.
+			got := localFrom(oob)
+			want := l
+			if !l.addr.IsLinkLocalUnicast() {
+				want.ifindex = 0
+			}
+			if got != want {
+				t.Fatalf("got %+v, want %+v", got, want)
+			}
 		}
 	}
 }

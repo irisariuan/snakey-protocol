@@ -74,6 +74,11 @@ func Listen(addr string, cfg Config, ep *tunnel.Endpoint) (*Server, error) {
 	}
 	for _, c := range conns {
 		sock := newSock(c, false, !cfg.NoOffload)
+		if la, ok := c.LocalAddr().(*net.UDPAddr); ok && la.IP.IsUnspecified() {
+			// A wildcard socket must answer from the address each
+			// client dialed (sticky.go).
+			sock.stick()
+		}
 		s.socks = append(s.socks, sock)
 		go s.readLoop(sock)
 	}
@@ -156,7 +161,7 @@ func (s *Server) readLoop(sock *udpSock) {
 	slots := make([]rxSlot, cap(sock.pkts))
 	sess := make([]*serverSession, cap(sock.pkts))
 	for {
-		pkts, from, err := sock.read()
+		pkts, from, dst, err := sock.read()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
@@ -183,6 +188,9 @@ func (s *Server) readLoop(sock *udpSock) {
 			if sl.ok {
 				if sl.keep() {
 					ss.accepted(sl.k, now)
+					if sock.sticky {
+						ss.setLocal(dst[i])
+					}
 					if ipLen(sl.pt) > 0 {
 						queue(ss.in, sl.bp, sl.pt)
 					} else {
@@ -192,24 +200,29 @@ func (s *Server) readLoop(sock *udpSock) {
 				}
 				continue
 			}
-			s.slow(sock, pkt, from[i], ss)
+			var d local
+			if sock.sticky {
+				d = dst[i]
+			}
+			s.slow(sock, pkt, from[i], d, ss)
 		}
 	}
 }
 
 // slow handles a datagram the batch could not: data under the session's
 // other keys, a message 1, or a client that moved to a new address.
-func (s *Server) slow(sock *udpSock, pkt []byte, from netip.AddrPort, known *serverSession) {
+func (s *Server) slow(sock *udpSock, pkt []byte, from netip.AddrPort, dst local, known *serverSession) {
 	if known != nil && known.receive(pkt) {
+		known.setLocal(dst)
 		return
 	}
 	if len(pkt) >= msg1Min {
 		if body, ok := s.mac.open(pkt); ok {
-			s.handshake(sock, body, from)
+			s.handshake(sock, body, from, dst)
 			return
 		}
 	}
-	if s.roam(sock, pkt, from, known) {
+	if s.roam(sock, pkt, from, dst, known) {
 		return
 	}
 	s.dropped.Add(1)
@@ -217,7 +230,7 @@ func (s *Server) slow(sock *udpSock, pkt []byte, from netip.AddrPort, known *ser
 
 // roam tries a packet from an unknown address against every session: a
 // client whose network changed keeps its keys but not its address.
-func (s *Server) roam(sock *udpSock, pkt []byte, from netip.AddrPort, skip *serverSession) bool {
+func (s *Server) roam(sock *udpSock, pkt []byte, from netip.AddrPort, dst local, skip *serverSession) bool {
 	s.mu.Lock()
 	all := make([]*serverSession, 0, len(s.byKey))
 	for _, ss := range s.byKey {
@@ -233,6 +246,7 @@ func (s *Server) roam(sock *udpSock, pkt []byte, from netip.AddrPort, skip *serv
 				delete(s.byAddr, ss.addr())
 			}
 			ss.setAddr(from)
+			ss.setLocal(dst)
 			ss.sock.Store(sock)
 			s.byAddr[from] = ss
 			s.mu.Unlock()
@@ -243,7 +257,7 @@ func (s *Server) roam(sock *udpSock, pkt []byte, from netip.AddrPort, skip *serv
 }
 
 // handshake answers a message 1 whose mac1 checked out.
-func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort) {
+func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst local) {
 	hs, err := noise.NewHandshakeState(noise.Config{
 		CipherSuite:   suite,
 		Pattern:       noise.HandshakeIK,
@@ -308,6 +322,7 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort) {
 		delete(s.byAddr, ss.addr())
 	}
 	ss.setAddr(from)
+	ss.setLocal(dst)
 	ss.sock.Store(sock)
 	s.byAddr[from] = ss
 	// The new keys are used for sending only once the client shows it
@@ -315,7 +330,7 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort) {
 	ss.next.Store(k)
 	s.mu.Unlock()
 
-	sock.write([][]byte{out}, from)
+	ss.write([][]byte{out})
 
 	// The IP packet in message 1, unless it is old enough to be a
 	// replay from before a restart.
@@ -379,6 +394,7 @@ type serverSession struct {
 	params tunnel.Params
 
 	to             atomic.Pointer[netip.AddrPort]
+	src            atomic.Pointer[local] // address the client sends to
 	sock           atomic.Pointer[udpSock]
 	next, cur, old atomic.Pointer[keys]
 	sent           atomic.Uint64
@@ -398,6 +414,35 @@ func (ss *serverSession) addr() netip.AddrPort {
 }
 
 func (ss *serverSession) setAddr(a netip.AddrPort) { ss.to.Store(&a) }
+
+// setLocal notes the local address the client's packets arrive at; replies
+// go out from it.
+func (ss *serverSession) setLocal(l local) {
+	if !l.ok() {
+		return
+	}
+	if p := ss.src.Load(); p != nil && *p == l {
+		return
+	}
+	ss.src.Store(&l)
+}
+
+// write sends datagrams to the client from the address it sends to. If
+// that address is gone from this machine, the kernel chooses again.
+func (ss *serverSession) write(pkts [][]byte) error {
+	sock := ss.sock.Load()
+	p := ss.src.Load()
+	var src local
+	if p != nil {
+		src = *p
+	}
+	err := sock.write(pkts, ss.addr(), src)
+	if err != nil && src.ok() && sourceRefused(err) {
+		ss.src.CompareAndSwap(p, nil)
+		err = sock.write(pkts, ss.addr(), local{})
+	}
+	return err
+}
 
 // receive decrypts a data packet if it belongs to this session. It runs
 // only on the server's read goroutine.
@@ -470,7 +515,7 @@ func (ss *serverSession) send(pt []byte) error {
 	}
 	bp := bufs.Get().(*[]byte)
 	*bp = k.seal((*bp)[:0], n, pt)
-	err := ss.sock.Load().write([][]byte{*bp}, ss.addr())
+	err := ss.write([][]byte{*bp})
 	bufs.Put(bp)
 	ss.lastSend.Store(time.Now().UnixNano())
 	return err
@@ -511,7 +556,7 @@ func (ss *serverSession) WritePackets(pkts [][]byte) error {
 		wire[i] = *bp
 	}
 	// A failed UDP send is lost packets, not the end of the session.
-	ss.sock.Load().write(wire, ss.addr())
+	ss.write(wire)
 	for _, bp := range outs {
 		bufs.Put(bp)
 	}

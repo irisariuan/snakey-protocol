@@ -1,0 +1,87 @@
+name: release
+
+# Publishes a GitHub release with a snakey binary per system, a SHA256SUMS
+# file and a build provenance attestation for each binary.
+#
+# Two ways to start it:
+#   - push a tag:  git tag v0.1.0 && git push origin v0.1.0
+#   - Actions tab > release > Run workflow, with a version: the workflow
+#     makes the tag on the chosen branch's commit.
+# A tag with a suffix (v0.2.0-rc.1) becomes a prerelease, which
+# "snakey upgrade" skips unless asked for it with -version.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, like v0.1.0"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and its tag
+      id-token: write # attestations
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check the version
+        env:
+          # From an input: kept out of the script text.
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then v=$INPUT_VERSION; else v=$GITHUB_REF_NAME; fi
+          if ! printf '%s' "$v" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "::error::'$v' is not a version like v0.1.0 or v0.2.0-rc.1"
+            exit 1
+          fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test ./...
+
+      # The program builds for Linux and macOS (snakey/tun has no other
+      # systems). armv7 covers older 32-bit ARM routers.
+      - name: Build
+        run: |
+          mkdir dist
+          build() { # name GOOS GOARCH [GOARM]
+            echo "building $1"
+            CGO_ENABLED=0 GOOS=$2 GOARCH=$3 GOARM=${4:-} go build -trimpath \
+              -ldflags "-s -w -X main.version=$VERSION -X main.assetName=$1" \
+              -o "dist/$1" ./cmd/snakey
+          }
+          build snakey-linux-amd64  linux  amd64
+          build snakey-linux-arm64  linux  arm64
+          build snakey-linux-armv7  linux  arm 7
+          build snakey-darwin-amd64 darwin amd64
+          build snakey-darwin-arm64 darwin arm64
+          ./dist/snakey-linux-amd64 version | grep -F "$VERSION"
+          cd dist && sha256sum snakey-* > SHA256SUMS && cat SHA256SUMS
+
+      - uses: actions/attest@v4
+        with:
+          subject-path: "dist/snakey-*"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -- --title "snakey $VERSION" --generate-notes --target "$GITHUB_SHA"
+          case $VERSION in *-*) set -- "$@" --prerelease ;; esac
+          if [ "$GITHUB_EVENT_NAME" = push ]; then set -- "$@" --verify-tag; fi
+          gh release create "$VERSION" "$@" dist/*

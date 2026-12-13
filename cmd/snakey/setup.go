@@ -367,7 +367,7 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 	w.say("Done. Files are in %s. The private key stays on this device.", dir)
 	w.say("")
 	w.say("1. On the server, allow this device:")
-	w.say("     snakey device add -name %s", name)
+	w.say("     snakey device add %s", name)
 	w.say("   and when it asks for the device code, paste this one line:")
 	w.say("     %s", deviceCode{Version: 1, Name: name, Pin: pin, MambaKey: mambaPub})
 	w.say("   (it holds this device's pin %s", pin)
@@ -377,6 +377,8 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 	w.say("   and nothing secret), then restart the server.")
 	w.say("2. Here, connect (as root, it creates a network interface):")
 	w.say("     snakey client -config %s", filepath.Join(dir, "client.json"))
+	w.say("   or keep it connected from boot on (systemd or launchd):")
+	w.say("     sudo snakey service install client -config %s", filepath.Join(dir, "client.json"))
 	w.say("")
 	w.say("Until step 1 is done the server refuses this device.")
 	return nil
@@ -751,6 +753,8 @@ func runSetup(in io.Reader, out io.Writer, dir string) error {
 	w.say("")
 	w.say("Start the server (as root, it creates a network interface):")
 	w.say("  snakey server -config %s", filepath.Join(dir, serverFile))
+	w.say("or run it from boot on (systemd or launchd):")
+	w.say("  sudo snakey service install server -config %s", filepath.Join(dir, serverFile))
 	w.say("")
 	w.say("Still to do by hand:")
 	n := 1
@@ -957,97 +961,5 @@ func enroll(w *wizard, dir string, c *serverConfig, ep endpoints, serverPin, nam
 	}
 	c.Devices = append(c.Devices, deviceConfig{Name: name, Pin: pin, MambaKey: mambaPub, Addresses: []netip.Addr{addr}})
 	w.say("  %s: address %s, key and config written to %s", name, addr, devDir)
-	return nil
-}
-
-// device handles "snakey device add|remove|list".
-func device(args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: snakey device add|remove|list|invite [-dir DIR] [-name NAME]")
-	}
-	fs := flag.NewFlagSet("device "+args[0], flag.ExitOnError)
-	dir := fs.String("dir", "snakey-server", "the server's directory, as given to snakey setup")
-	name := fs.String("name", "", "device name")
-	fs.Parse(args[1:])
-	return runDevice(os.Stdin, os.Stdout, args[0], *dir, *name)
-}
-
-func runDevice(in io.Reader, out io.Writer, verb, dir, name string) error {
-	w := newWizard(in, out)
-	path := filepath.Join(dir, serverFile)
-	var c serverConfig
-	if _, err := loadConfig(path, &c); err != nil {
-		return err
-	}
-	switch verb {
-	case "list":
-		if len(c.Devices) == 0 {
-			w.say("No devices yet.")
-		}
-		for _, d := range c.Devices {
-			w.say("%-20s %-16s %s", d.Name, d.Addresses[0], d.Pin)
-		}
-		return nil
-	case "invite":
-		var ep endpoints
-		if _, err := loadConfig(filepath.Join(dir, endpointsFile), &ep); err != nil {
-			return fmt.Errorf("%w (it is written by snakey setup server)", err)
-		}
-		id, err := c.Identity.load(dir)
-		if err != nil {
-			return err
-		}
-		serverPin, err := auth.IdentityPin(id)
-		if err != nil {
-			return err
-		}
-		w.say("%s", newInvite(&c, serverPin, ep))
-		return nil
-	case "add":
-		var ep endpoints
-		if _, err := loadConfig(filepath.Join(dir, endpointsFile), &ep); err != nil {
-			return fmt.Errorf("%w (it is written by snakey setup)", err)
-		}
-		id, err := c.Identity.load(dir)
-		if err != nil {
-			return err
-		}
-		serverPin, err := auth.IdentityPin(id)
-		if err != nil {
-			return err
-		}
-		if name == "" {
-			if name, err = w.askValid("Name of the device", "", func(s string) error { return checkDeviceName(&c, s) }); err != nil {
-				return err
-			}
-		} else if err := checkDeviceName(&c, name); err != nil {
-			return err
-		}
-		sayInvite(w, newInvite(&c, serverPin, ep))
-		if err := enroll(w, dir, &c, ep, serverPin, name); err != nil {
-			return err
-		}
-	case "remove":
-		kept := c.Devices[:0]
-		for _, d := range c.Devices {
-			if d.Name != name {
-				kept = append(kept, d)
-			}
-		}
-		if name == "" || len(kept) == len(c.Devices) {
-			return fmt.Errorf("no device named %q", name)
-		}
-		c.Devices = kept
-		w.say("Removed %s. Its key is refused from the next start on.", name)
-	default:
-		return fmt.Errorf("unknown device command %q", verb)
-	}
-	if _, _, _, _, err := c.build(); err != nil {
-		return err
-	}
-	if err := writeJSON(path, c, 0o600); err != nil {
-		return err
-	}
-	w.say("Restart the server for this to take effect.")
 	return nil
 }

@@ -2,12 +2,16 @@
 // as a client and creates the keys both need.
 //
 //	snakey setup [server|client]          set a server or a device up, step by step
-//	snakey device add|remove|list|invite  manage a server's devices
+//	snakey device [list|show|add|remove|rename|address|invite]  manage a server's devices (menu without a command)
 //	snakey keygen -name NAME [-dir DIR]   create a key pair, print its pin
 //	snakey knockkey                       create a knock key for Viper (the HTTP/3 path)
 //	snakey mambakey                       create a Mamba key pair
 //	snakey server -config FILE            run a server
 //	snakey client -config FILE            run a client
+//	snakey service install|uninstall|restart|status server|client
+//	                                      run a server or client as a system service
+//	snakey upgrade [-check]               replace this program with the latest release
+//	snakey version                        print the version
 //
 // See docs/USAGE.md.
 package main
@@ -71,6 +75,12 @@ func main() {
 		err = server(os.Args[2:])
 	case "client":
 		err = client(os.Args[2:])
+	case "service":
+		err = service(os.Args[2:])
+	case "upgrade":
+		err = upgrade(os.Args[2:])
+	case "version", "-version", "--version":
+		err = printVersion()
 	default:
 		usage()
 	}
@@ -84,12 +94,16 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   snakey setup [server|client] [-dir DIR]  set a server or a device up, step by step
-  snakey device add|remove|list|invite [-dir DIR] [-name NAME]
+  snakey device [list|show|add|remove|rename|address|invite] [NAME] [-dir DIR]   (snakey device help)
   snakey keygen -name NAME [-dir DIR]
   snakey knockkey
   snakey mambakey
   snakey server -config FILE
-  snakey client -config FILE`)
+  snakey client -config FILE
+  snakey service install server|client [-config FILE]   start at boot (systemd, launchd)
+  snakey service uninstall|restart|status server|client
+  snakey upgrade [-check] [-version TAG] [-force] [-no-restart]
+  snakey version`)
 	os.Exit(2)
 }
 

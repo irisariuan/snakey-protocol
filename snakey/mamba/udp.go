@@ -43,6 +43,16 @@ var plainSockets = false
 type plainRW struct{ c *net.UDPConn }
 
 func (p plainRW) ReadBatch(ms []ipv4.Message, _ int) (int, error) {
+	if len(ms[0].OOB) > 0 {
+		// Control messages wanted (the destination address).
+		n, oobn, flags, from, err := p.c.ReadMsgUDPAddrPort(ms[0].Buffers[0], ms[0].OOB)
+		if err != nil {
+			return 0, err
+		}
+		ms[0].N, ms[0].NN, ms[0].Flags = n, oobn, flags
+		ms[0].Addr = net.UDPAddrFromAddrPort(from)
+		return 1, nil
+	}
 	n, from, err := p.c.ReadFromUDPAddrPort(ms[0].Buffers[0])
 	if err != nil {
 		return 0, err
@@ -57,6 +67,8 @@ func (p plainRW) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
 		var err error
 		if ms[i].Addr == nil {
 			_, err = p.c.Write(ms[i].Buffers[0])
+		} else if ua, ok := ms[i].Addr.(*net.UDPAddr); ok && len(ms[i].OOB) > 0 {
+			_, _, err = p.c.WriteMsgUDP(ms[i].Buffers[0], ms[i].OOB, ua)
 		} else {
 			_, err = p.c.WriteTo(ms[i].Buffers[0], ms[i].Addr)
 		}
@@ -78,13 +90,17 @@ type udpSock struct {
 	conn      *net.UDPConn
 	rw        batchRW
 	connected bool
-	txOff     atomic.Bool // GSO in use
-	rxOff     bool        // GRO in use
+	// sticky: read() reports each datagram's destination address and
+	// write() can name the source (see sticky.go).
+	sticky bool
+	txOff  atomic.Bool // GSO in use
+	rxOff  bool        // GRO in use
 
 	// Read state, owned by the reading goroutine.
 	rmsgs []ipv4.Message
 	pkts  [][]byte
 	from  []netip.AddrPort
+	dst   []local
 
 	wmu   sync.Mutex
 	wpool sync.Pool // *writeState
@@ -137,6 +153,7 @@ func newSock(conn *net.UDPConn, connected, offload bool) *udpSock {
 	}
 	s.pkts = make([][]byte, 0, max(n*maxSegments, batchSize))
 	s.from = make([]netip.AddrPort, 0, cap(s.pkts))
+	s.dst = make([]local, 0, cap(s.pkts))
 	s.wpool.New = func() any {
 		ws := &writeState{msgs: make([]ipv4.Message, batchSize)}
 		for i := range ws.msgs {
@@ -148,21 +165,30 @@ func newSock(conn *net.UDPConn, connected, offload bool) *udpSock {
 	return s
 }
 
+// stick turns on sticky source addresses, where the system has them. Call
+// it before the first read.
+func (s *udpSock) stick() {
+	if !s.connected && enableSticky(s.conn) {
+		s.sticky = true
+	}
+}
+
 // offloading reports whether GSO and GRO are in use.
 func (s *udpSock) offloading() (tx, rx bool) { return s.txOff.Load(), s.rxOff }
 
-// read waits for datagrams and returns them, each with its sender. The
-// slices are valid until the next read.
-func (s *udpSock) read() ([][]byte, []netip.AddrPort, error) {
+// read waits for datagrams and returns them, each with its sender and, on
+// a sticky socket, the local address it was sent to. The slices are valid
+// until the next read.
+func (s *udpSock) read() ([][]byte, []netip.AddrPort, []local, error) {
 	for i := range s.rmsgs {
 		s.rmsgs[i].OOB = s.rmsgs[i].OOB[:cap(s.rmsgs[i].OOB)]
 		s.rmsgs[i].N, s.rmsgs[i].NN = 0, 0
 	}
 	n, err := s.rw.ReadBatch(s.rmsgs, 0)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	s.pkts, s.from = s.pkts[:0], s.from[:0]
+	s.pkts, s.from, s.dst = s.pkts[:0], s.from[:0], s.dst[:0]
 	for i := range n {
 		m := &s.rmsgs[i]
 		var from netip.AddrPort
@@ -171,6 +197,10 @@ func (s *udpSock) read() ([][]byte, []netip.AddrPort, error) {
 			from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
 		}
 		data := m.Buffers[0][:m.N]
+		var dst local
+		if s.sticky {
+			dst = localFrom(m.OOB[:m.NN])
+		}
 		seg := 0
 		if s.rxOff {
 			seg = groSize(m.OOB[:m.NN])
@@ -178,21 +208,23 @@ func (s *udpSock) read() ([][]byte, []netip.AddrPort, error) {
 		if seg <= 0 || seg >= len(data) {
 			s.pkts = append(s.pkts, data)
 			s.from = append(s.from, from)
+			s.dst = append(s.dst, dst)
 			continue
 		}
 		for len(data) > 0 {
 			k := min(seg, len(data))
 			s.pkts = append(s.pkts, data[:k])
 			s.from = append(s.from, from)
+			s.dst = append(s.dst, dst)
 			data = data[k:]
 		}
 	}
-	return s.pkts, s.from, nil
+	return s.pkts, s.from, s.dst, nil
 }
 
 // write sends datagrams to one peer, in order. On a connected socket to
-// is ignored.
-func (s *udpSock) write(pkts [][]byte, to netip.AddrPort) error {
+// is ignored. src, if set, is the source address to send from.
+func (s *udpSock) write(pkts [][]byte, to netip.AddrPort, src local) error {
 	if len(pkts) == 0 {
 		return nil
 	}
@@ -205,12 +237,12 @@ func (s *udpSock) write(pkts [][]byte, to netip.AddrPort) error {
 	for len(pkts) > 0 {
 		var n, used int
 		if s.txOff.Load() {
-			n, used = s.coalesce(ws, pkts, addr)
+			n, used = s.coalesce(ws, pkts, addr, src)
 		} else {
 			n = min(len(pkts), len(ws.msgs))
 			for i := range n {
 				m := &ws.msgs[i]
-				m.Buffers[0], m.OOB, m.Addr = pkts[i], m.OOB[:0], addr
+				m.Buffers[0], m.OOB, m.Addr = pkts[i], appendSource(m.OOB[:0], src), addr
 			}
 			used = n
 		}
@@ -246,7 +278,7 @@ func (s *udpSock) send(msgs []ipv4.Message) error {
 // coalesce packs runs of datagrams into GSO sends: each message carries
 // datagrams of one size, the last one may be shorter. It returns how many
 // messages it filled and how many datagrams they hold.
-func (s *udpSock) coalesce(ws *writeState, pkts [][]byte, addr net.Addr) (msgs, used int) {
+func (s *udpSock) coalesce(ws *writeState, pkts [][]byte, addr net.Addr, src local) (msgs, used int) {
 	for used < len(pkts) && msgs < len(ws.msgs) {
 		if len(ws.big) <= msgs {
 			ws.big = append(ws.big, make([]byte, 0, bigBuf))
@@ -267,7 +299,7 @@ func (s *udpSock) coalesce(ws *writeState, pkts [][]byte, addr net.Addr) (msgs, 
 			}
 		}
 		m := &ws.msgs[msgs]
-		m.Buffers[0], m.OOB, m.Addr = buf, m.OOB[:0], addr
+		m.Buffers[0], m.OOB, m.Addr = buf, appendSource(m.OOB[:0], src), addr
 		if cnt > 1 {
 			m.OOB = setGSO(m.OOB, uint16(seg))
 		}

@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"net"
 	"net/netip"
+	"strconv"
 	"testing"
 	"time"
 
@@ -39,6 +40,11 @@ func newWorld(t *testing.T, policy shape.Policy) *world {
 
 func newWorldCC(t *testing.T, policy shape.Policy, cc Congestion) *world {
 	t.Helper()
+	return newWorldOn(t, "127.0.0.1:0", policy, cc)
+}
+
+func newWorldOn(t *testing.T, addr string, policy shape.Policy, cc Congestion) *world {
+	t.Helper()
 	serverID, serverPin := testkit.Identity(t, "server")
 	clientID, clientPin := testkit.Identity(t, "phone")
 	allow, err := auth.NewAllowList([]auth.Device{{Name: "phone", Pin: clientPin}})
@@ -63,7 +69,7 @@ func newWorldCC(t *testing.T, policy shape.Policy, cc Congestion) *world {
 		Shape:    policy,
 		Serve:    router.Serve,
 	}
-	srv, err := ListenFast("127.0.0.1:0", knock, ep, cc)
+	srv, err := ListenFast(addr, knock, ep, cc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,9 +79,14 @@ func newWorldCC(t *testing.T, policy shape.Policy, cc Congestion) *world {
 
 func (w *world) dial(t *testing.T, policy shape.Policy) tunnel.Session {
 	t.Helper()
+	return w.dialAt(t, w.srv.Addr().String(), policy)
+}
+
+func (w *world) dialAt(t *testing.T, addr string, policy shape.Policy) tunnel.Session {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	s, err := DialFast(ctx, FastTarget{Addr: w.srv.Addr().String(), ServerName: "snakey.test", Knock: w.knock},
+	s, err := DialFast(ctx, FastTarget{Addr: addr, ServerName: "snakey.test", Knock: w.knock},
 		&tunnel.Dialer{Identity: w.clientID, ServerPin: w.serverPin, Shape: policy})
 	if err != nil {
 		t.Fatal(err)
@@ -296,5 +307,28 @@ func TestRoutesAreOrderedAndDoNotOverlap(t *testing.T) {
 	all := ipRoutes([]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("10.99.0.0/24")})
 	if len(all) != 1 || all[0].StartIP.String() != "0.0.0.0" || all[0].EndIP.String() != "255.255.255.255" {
 		t.Fatalf("default route = %v", all)
+	}
+}
+
+// TestFastPathRepliesFromDialedAddress: a Viper server on the wildcard
+// address answers from the address the client dialed (quic-go reads
+// IP_PKTINFO on wildcard sockets and sends from it), the case that broke
+// Mamba for clients at home dialing the router's public address.
+func TestFastPathRepliesFromDialedAddress(t *testing.T) {
+	w := newWorldOn(t, ":0", shape.Off, CongestionNone)
+	port := w.srv.Addr().(*net.UDPAddr).Port
+	s := w.dialAt(t, net.JoinHostPort("127.0.0.2", strconv.Itoa(port)), shape.Off)
+	cliDev := testkit.NewDevice(4096)
+	go tunnel.Pump(context.Background(), cliDev, s)
+	defer cliDev.Close()
+	for i := range 10 {
+		cliDev.In <- testkit.UDP4(clientAddr, lanHost, 200, uint32(i+1))
+		if got := recv(t, w.srvDev.Out); testkit.Tag(got) != uint32(i+1) {
+			t.Fatalf("up: tag %d", testkit.Tag(got))
+		}
+		w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, 200, uint32(i+100))
+		if got := recv(t, cliDev.Out); testkit.Tag(got) != uint32(i+100) {
+			t.Fatalf("down: tag %d", testkit.Tag(got))
+		}
 	}
 }

@@ -4,7 +4,8 @@ package mamba
 
 import "net"
 
-const oobSize = 0
+// oobSize is room for one IP_PKTINFO / IPV6_PKTINFO, where there is one.
+var oobSize = stickyOOB
 
 func enableOffload(*net.UDPConn) (tx, rx bool) { return false, false }
 func groSize([]byte) int                       { return 0 }

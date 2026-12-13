@@ -308,7 +308,7 @@ func (s *clientSession) fail(err error) {
 func (s *clientSession) readLoop() {
 	s.slots = make([]rxSlot, cap(s.sock.pkts))
 	for {
-		pkts, _, err := s.sock.read()
+		pkts, _, _, err := s.sock.read()
 		if err != nil {
 			s.fail(err)
 			return
@@ -459,7 +459,7 @@ func (s *clientSession) send(pt []byte) error {
 	}
 	bp := bufs.Get().(*[]byte)
 	*bp = k.seal((*bp)[:0], n, pt)
-	err := s.sock.write([][]byte{*bp}, netip.AddrPort{})
+	err := s.sock.write([][]byte{*bp}, netip.AddrPort{}, local{})
 	bufs.Put(bp)
 	s.sentAt(time.Now().UnixNano())
 	return err
@@ -485,7 +485,7 @@ func (s *clientSession) WritePackets(pkts [][]byte) error {
 	for i, bp := range outs {
 		wire[i] = *bp
 	}
-	err := s.sock.write(wire, netip.AddrPort{})
+	err := s.sock.write(wire, netip.AddrPort{}, local{})
 	for _, bp := range outs {
 		bufs.Put(bp)
 	}

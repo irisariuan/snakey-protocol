@@ -2,7 +2,7 @@
 // as a client and creates the keys both need.
 //
 //	snakey setup [server|client]          set a server or a device up, step by step
-//	snakey device add|remove|list|invite  manage a server's devices
+//	snakey device [list|show|add|remove|rename|address|invite]  manage a server's devices (menu without a command)
 //	snakey keygen -name NAME [-dir DIR]   create a key pair, print its pin
 //	snakey knockkey                       create a knock key for Viper (the HTTP/3 path)
 //	snakey mambakey                       create a Mamba key pair
@@ -94,7 +94,7 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   snakey setup [server|client] [-dir DIR]  set a server or a device up, step by step
-  snakey device add|remove|list|invite [-dir DIR] [-name NAME]
+  snakey device [list|show|add|remove|rename|address|invite] [NAME] [-dir DIR]   (snakey device help)
   snakey keygen -name NAME [-dir DIR]
   snakey knockkey
   snakey mambakey

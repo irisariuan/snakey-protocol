@@ -96,17 +96,23 @@ func (systemd) logsHint(role string) string {
 	return "Its output goes to the journal: journalctl -u " + unitName(role) + " -f"
 }
 
-func (systemd) binary(def []byte) string {
+func (systemd) args(def []byte) []string {
 	sc := bufio.NewScanner(bytes.NewReader(def))
+	unescape := strings.NewReplacer(`\\`, `\`, `\"`, `"`, `%%`, `%`, `$$`, `$`)
 	for sc.Scan() {
 		line, ok := strings.CutPrefix(sc.Text(), "ExecStart=")
 		if !ok {
 			continue
 		}
-		first, _, _ := cutQuoted(line)
-		return strings.NewReplacer(`\\`, `\`, `\"`, `"`, `%%`, `%`, `$$`, `$`).Replace(first)
+		var out []string
+		for line != "" {
+			var w string
+			w, line, _ = cutQuoted(line)
+			out = append(out, unescape.Replace(w))
+		}
+		return out
 	}
-	return ""
+	return nil
 }
 
 // cutQuoted splits off the first word, which may be in double quotes.

@@ -103,7 +103,7 @@ this page.
    → prints an invite ───────────────▶  snakey setup client
                                            (name, paste the invite)
                                            → device key, client.json
- snakey device add -name phone  ◀──────── prints the device's pin
+ snakey device add phone  ◀────────────── prints the device's pin
    (paste the pin)
  snakey server -config …                 snakey client -config …
 ```
@@ -132,25 +132,40 @@ It asks for a name and the invite, makes the device's key on the device, writes
 a `snakey-client` folder and prints the device's **pin**. Without an invite it
 asks for the server's details one by one.
 
-Back on the server, allow the device and restart the server:
+Back on the server, allow the device:
 
 ```
-snakey device add -name phone      # paste the pin when asked
+snakey device add phone            # paste the pin (and Mamba key) when asked
 ```
 
-Other device commands (all take `-dir`, default `snakey-server`):
+### Managing devices
+
+`snakey device` on its own opens a menu with everything below. Each command
+also works on its own:
 
 ```
-snakey device list
-snakey device remove -name phone
+snakey device list                 # name, address, protocols, pin (-json for scripts)
+snakey device show phone           # one device in full
+snakey device add tv               # press Enter at the pin question to make the
+                                   # key on the server: it writes devices/tv/ to
+                                   # copy to the device
+snakey device add phone -pin sha256:… -mamba-key …   # no questions
+snakey device add phone -address 10.99.0.20          # pick the address
+snakey device remove phone         # asks first (-yes to skip)
+snakey device rename phone pixel   # the device keeps its key
+snakey device address pixel 10.99.0.30
 snakey device invite               # print the invite again
-snakey device add -name tv         # press Enter at the pin question to make
-                                   # the key on the server instead: it writes
-                                   # devices/tv/ to copy to the device
 ```
 
-The server reads its config when it starts, so restart it after adding or
-removing a device.
+Names can go after the command or with `-name`. The server's folder is
+`-dir`; without it, `./snakey-server` is used, or else the folder of the config
+the installed server service runs (see Run as a service), so on a server set up
+with `snakey service` the commands work from any folder.
+
+The server reads its config when it starts. After a change, if the server runs
+as a service with this config, `snakey device` offers to restart it
+(`-restart` does it without asking, `-no-restart` leaves it); otherwise restart
+the server yourself.
 
 The rest of this page is the same setup by hand.
 

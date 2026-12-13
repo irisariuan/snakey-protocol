@@ -115,8 +115,8 @@ func (launchd) logsHint(role string) string {
 	return "Its output goes to " + logPath(role) + ": tail -f " + logPath(role)
 }
 
-// binary reads the first ProgramArguments string.
-func (launchd) binary(def []byte) string {
+// args reads ProgramArguments.
+func (launchd) args(def []byte) []string {
 	var p struct {
 		Dict struct {
 			Items []struct {
@@ -127,13 +127,13 @@ func (launchd) binary(def []byte) string {
 		} `xml:"dict"`
 	}
 	if xml.Unmarshal(def, &p) != nil {
-		return ""
+		return nil
 	}
 	items := p.Dict.Items
 	for i := 0; i+1 < len(items); i++ {
 		if items[i].XMLName.Local == "key" && items[i].Value == "ProgramArguments" && len(items[i+1].Strings) > 0 {
-			return items[i+1].Strings[0]
+			return items[i+1].Strings
 		}
 	}
-	return ""
+	return nil
 }

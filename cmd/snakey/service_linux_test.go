@@ -11,8 +11,8 @@ func TestSystemdUnit(t *testing.T) {
 		if mode != 0o644 {
 			t.Errorf("mode %o", mode)
 		}
-		if got := (systemd{}).binary(def); got != exe {
-			t.Errorf("binary() = %q, want %q\n%s", got, exe, def)
+		if got := (systemd{}).args(def); len(got) != 4 || got[0] != exe || got[3] != "/etc/snakey/server.json" {
+			t.Errorf("args() = %q, exe %q\n%s", got, exe, def)
 		}
 		for _, want := range []string{"Restart=on-failure", "WantedBy=multi-user.target", "After=network-online.target", ` server -config "/etc/snakey/server.json"`} {
 			if !strings.Contains(string(def), want) {

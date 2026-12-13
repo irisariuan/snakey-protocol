@@ -43,8 +43,9 @@ type serviceManager interface {
 	status(role string) error
 	// logsHint says where the output goes.
 	logsHint(role string) string
-	// binary reads the executable path back out of a definition.
-	binary(def []byte) string
+	// args reads the command line back out of a definition: the
+	// executable, the role, -config and the config file.
+	args(def []byte) []string
 }
 
 var roles = []string{"server", "client"}
@@ -174,17 +175,34 @@ func serviceUninstall(m serviceManager, role string) error {
 	return nil
 }
 
+// installed is a service definition snakey wrote.
+type installed struct {
+	exe, config string
+}
+
 // installedServices lists the roles that have a service definition, with
-// the executable each one runs.
-func installedServices(m serviceManager) map[string]string {
-	out := map[string]string{}
+// the executable and config each one runs.
+func installedServices(m serviceManager) map[string]installed {
+	out := map[string]installed{}
 	if m.available() != nil {
 		return out
 	}
 	for _, r := range roles {
-		if def, err := os.ReadFile(m.path(r)); err == nil {
-			out[r] = m.binary(def)
+		def, err := os.ReadFile(m.path(r))
+		if err != nil {
+			continue
 		}
+		var s installed
+		a := m.args(def)
+		if len(a) > 0 {
+			s.exe = a[0]
+		}
+		for i := 1; i+1 < len(a); i++ {
+			if a[i] == "-config" {
+				s.config = a[i+1]
+			}
+		}
+		out[r] = s
 	}
 	return out
 }

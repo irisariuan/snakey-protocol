@@ -189,12 +189,13 @@ func doUpgrade(ctx context.Context, o upgradeOptions) error {
 
 	m := newServiceManager()
 	restarted := 0
-	installed := installedServices(m)
+	services := installedServices(m)
 	for _, role := range roles {
-		bin, ok := installed[role]
+		svc, ok := services[role]
 		if !ok {
 			continue
 		}
+		bin := svc.exe
 		if bin != exe {
 			fmt.Printf("The %s service runs %s, not %s: upgrade that one with: sudo %s upgrade\n", role, bin, exe, bin)
 			continue

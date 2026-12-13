@@ -80,10 +80,37 @@ counter (4) | ChaCha20-Poly1305( IP packet [+ padding] ) | tag (16)
   keeps sending on the old keys until the client proves it has the new ones,
   so a lost message 2 does not cut the tunnel.
 - Either side sends an empty packet (20 bytes) after 10 s of silence. A
-  client gives up after 35 s without hearing from the server; a server drops a
-  session after 60 s.
+  server also answers any packet with an empty one when it has sent nothing
+  for 1 s, so a device that only uploads still hears from it.
+- A client that has sent for 3 s without hearing anything back runs a new
+  handshake on the same socket: the server restarted or lost the session (a
+  NAT mapping changed). That takes one round trip, so the tunnel is back
+  within about 1 to 4 s. The server still never answers what it cannot
+  authenticate. A client gives up after 35 s without hearing from the server;
+  a server drops a session after 60 s.
 - The first 32 packets are padded to random lengths when shaping is on
   (padding sits inside the encryption, so it costs no header).
+
+## Speed
+
+How the implementation keeps up with the network (none of this changes the
+wire format):
+
+- Packets move in batches: up to 128 per `recvmmsg`/`sendmmsg` system call
+  on Linux, and batches from the TUN interface pass straight through.
+- Encryption and decryption of a batch run on several CPU cores; counters
+  are taken and checked in order first, so packets leave and arrive in
+  order.
+- On Linux the kernel joins datagrams of one size into one large send (UDP
+  GSO) and hands received runs over in one piece (UDP GRO), as wireguard-go
+  does. On by default where the kernel supports it; it turns itself off when
+  the network card refuses (EIO). `mamba_no_offload` (server) and
+  `"no_offload": true` (client `mamba` block) turn it off.
+- Socket buffers are 7 MiB, like wireguard-go's.
+
+Measured on one machine (see [BENCHMARK.md](BENCHMARK.md)): about 2,000
+Mbit/s each way on a clean link, 26 to 44% above wireguard-go, with lower
+delay under load.
 
 ## Size comparison
 

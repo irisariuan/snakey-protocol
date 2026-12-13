@@ -316,6 +316,12 @@ func TestRoutesAreOrderedAndDoNotOverlap(t *testing.T) {
 // Mamba for clients at home dialing the router's public address.
 func TestFastPathRepliesFromDialedAddress(t *testing.T) {
 	w := newWorldOn(t, ":0", shape.Off, CongestionNone)
+	if c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2)}); err != nil {
+		// Linux has all of 127/8 on lo; macOS needs an alias (CI adds it).
+		t.Skip("127.0.0.2 is not an address here")
+	} else {
+		c.Close()
+	}
 	port := w.srv.Addr().(*net.UDPAddr).Port
 	s := w.dialAt(t, net.JoinHostPort("127.0.0.2", strconv.Itoa(port)), shape.Off)
 	cliDev := testkit.NewDevice(4096)

@@ -43,5 +43,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      # macOS puts only 127.0.0.1 on lo0; the "replies from the dialed
+      # address" tests dial 127.0.0.2.
+      - name: Second loopback address
+        if: runner.os == 'macOS'
+        run: sudo ifconfig lo0 alias 127.0.0.2 up
       - name: Test
         run: go test ./snakey/mamba/ ./snakey/tunnel/ ./snakey/transport/ ./snakey/cdn/ ./snakey/auth/ ./snakey/shape/

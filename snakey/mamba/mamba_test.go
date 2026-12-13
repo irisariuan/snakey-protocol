@@ -552,6 +552,15 @@ func TestRepliesFromDialedAddress(t *testing.T) {
 }
 
 func checkDialedAddress(t *testing.T, listen, dial string) {
+	if dial == "127.0.0.2" {
+		if c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2)}); err != nil {
+			// Linux has all of 127/8 on lo; macOS needs an alias (CI
+			// adds it).
+			t.Skip("127.0.0.2 is not an address here")
+		} else {
+			c.Close()
+		}
+	}
 	w := newWorld(t, shape.Off)
 	w.srv.Close()
 	srv, err := w.listen(listen)

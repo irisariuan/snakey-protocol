@@ -488,3 +488,29 @@ func TestRecoversFromServerRestart(t *testing.T) {
 		}
 	}
 }
+
+// TestPlainSockets runs Mamba with one datagram per call, as on Windows
+// and macOS (x/net has no recvmsg/sendmsg on Windows).
+func TestPlainSockets(t *testing.T) {
+	plainSockets = true
+	defer func() { plainSockets = false }()
+	w := newWorld(t, shape.Off)
+	s := w.dial(t, testkit.UDP4(clientAddr, lanHost, 100, 1))
+	defer s.Close()
+	if got := recv(t, w.srvDev.Out); testkit.Tag(got) != 1 {
+		t.Fatalf("early packet: tag %d", testkit.Tag(got))
+	}
+	cliDev := testkit.NewDevice(4096)
+	go tunnel.Pump(context.Background(), cliDev, s)
+	defer cliDev.Close()
+	for i := range 50 {
+		cliDev.In <- testkit.UDP4(clientAddr, lanHost, 100, uint32(i+10))
+		if got := recv(t, w.srvDev.Out); testkit.Tag(got) != uint32(i+10) {
+			t.Fatalf("up: tag %d", testkit.Tag(got))
+		}
+		w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, 100, uint32(i+100))
+		if got := recv(t, cliDev.Out); testkit.Tag(got) != uint32(i+100) {
+			t.Fatalf("down: tag %d", testkit.Tag(got))
+		}
+	}
+}

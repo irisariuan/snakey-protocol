@@ -34,6 +34,39 @@ const (
 	bigBuf = 65535
 )
 
+// plainSockets makes every socket use plainRW, as on systems without
+// batches. Tests set it.
+var plainSockets = false
+
+// plainRW moves one datagram per call with the standard library's own
+// calls, which work everywhere.
+type plainRW struct{ c *net.UDPConn }
+
+func (p plainRW) ReadBatch(ms []ipv4.Message, _ int) (int, error) {
+	n, from, err := p.c.ReadFromUDPAddrPort(ms[0].Buffers[0])
+	if err != nil {
+		return 0, err
+	}
+	ms[0].N, ms[0].NN, ms[0].Flags = n, 0, 0
+	ms[0].Addr = net.UDPAddrFromAddrPort(from)
+	return 1, nil
+}
+
+func (p plainRW) WriteBatch(ms []ipv4.Message, _ int) (int, error) {
+	for i := range ms {
+		var err error
+		if ms[i].Addr == nil {
+			_, err = p.c.Write(ms[i].Buffers[0])
+		} else {
+			_, err = p.c.WriteTo(ms[i].Buffers[0], ms[i].Addr)
+		}
+		if err != nil {
+			return i, err
+		}
+	}
+	return len(ms), nil
+}
+
 type batchRW interface {
 	ReadBatch(ms []ipv4.Message, flags int) (int, error)
 	WriteBatch(ms []ipv4.Message, flags int) (int, error)
@@ -72,7 +105,13 @@ func newSock(conn *net.UDPConn, connected, offload bool) *udpSock {
 	conn.SetReadBuffer(socketBuffer)
 	conn.SetWriteBuffer(socketBuffer)
 	forceBuffers(conn)
-	if la, ok := conn.LocalAddr().(*net.UDPAddr); ok && la.IP.To4() == nil && !la.IP.IsUnspecified() {
+	batched := (runtime.GOOS == "linux" || runtime.GOOS == "android") && !plainSockets
+	if !batched {
+		// x/net reads and writes through recvmsg/sendmsg, which it does
+		// not implement on Windows, and batches only on Linux anyway.
+		s.rw = plainRW{conn}
+		offload = false
+	} else if la, ok := conn.LocalAddr().(*net.UDPAddr); ok && la.IP.To4() == nil && !la.IP.IsUnspecified() {
 		s.rw = ipv6.NewPacketConn(conn)
 	} else if ok && la.IP.IsUnspecified() && len(la.IP) == net.IPv6len && la.IP.To4() == nil {
 		s.rw = ipv6.NewPacketConn(conn)
@@ -88,7 +127,7 @@ func newSock(conn *net.UDPConn, connected, offload bool) *udpSock {
 	if s.rxOff {
 		n, size = groMsgs, bigBuf
 	}
-	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
+	if !batched {
 		n = 1
 	}
 	s.rmsgs = make([]ipv4.Message, n)

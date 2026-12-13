@@ -89,6 +89,11 @@ func (r *Router) Serve(s Session) error {
 		s.Close()
 	}()
 
+	if bs, ok := s.(BatchSession); ok {
+		if bd, ok := r.dev.(BatchDevice); ok {
+			return r.serveBatches(bs, bd, addrs)
+		}
+	}
 	buf := make([]byte, MaxMTU+64)
 	for {
 		n, err := s.ReadPacket(buf)
@@ -100,6 +105,32 @@ func (r *Router) Serve(s Session) error {
 			continue
 		}
 		if _, err := r.dev.Write(buf[:n]); err != nil {
+			return fmt.Errorf("tunnel: device write: %w", err)
+		}
+	}
+}
+
+// serveBatches is the receiving half of Serve for a session and a device
+// that both move batches.
+func (r *Router) serveBatches(s BatchSession, dev BatchDevice, addrs []netip.Prefix) error {
+	bufs, sizes := newBufs(BatchSize, MaxMTU+64)
+	out := make([][]byte, 0, BatchSize)
+	for {
+		n, err := s.ReadPackets(bufs, sizes)
+		if err != nil {
+			return err
+		}
+		out = out[:0]
+		for i := range n {
+			p := bufs[i][:sizes[i]]
+			if src, _, ok := Addrs(p); ok && owns(addrs, src) {
+				out = append(out, p)
+			}
+		}
+		if len(out) == 0 {
+			continue
+		}
+		if err := dev.WriteBatch(out); err != nil {
 			return fmt.Errorf("tunnel: device write: %w", err)
 		}
 	}
@@ -150,6 +181,10 @@ func (r *Router) Run() error {
 
 // send writes one session's queued packets until the session ends.
 func (r *Router) send(qs *queued) {
+	if bs, ok := qs.s.(BatchSession); ok {
+		r.sendBatches(qs, bs)
+		return
+	}
 	for {
 		select {
 		case <-qs.done:
@@ -162,6 +197,35 @@ func (r *Router) send(qs *queued) {
 			// On an error the session's own read loop notices the
 			// failure and detaches it.
 			r.bufs.Put(pkt[:cap(pkt)])
+		}
+	}
+}
+
+// sendBatches is send for a session that takes batches: whatever has
+// queued up goes out in one call.
+func (r *Router) sendBatches(qs *queued, s BatchSession) {
+	batch := make([][]byte, 0, BatchSize)
+	for {
+		select {
+		case <-qs.done:
+			return
+		case pkt := <-qs.q:
+			batch = append(batch[:0], pkt)
+		}
+	more:
+		for len(batch) < BatchSize {
+			select {
+			case pkt := <-qs.q:
+				batch = append(batch, pkt)
+			default:
+				break more
+			}
+		}
+		// On an error the session's own read loop notices the
+		// failure and detaches it.
+		s.WritePackets(batch)
+		for _, p := range batch {
+			r.bufs.Put(p[:cap(p)])
 		}
 	}
 }

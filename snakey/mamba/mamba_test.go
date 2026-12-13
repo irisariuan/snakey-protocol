@@ -343,3 +343,65 @@ func TestOverhead(t *testing.T) {
 		t.Fatalf("data packet %d bytes for 1000", len(pkt))
 	}
 }
+
+// TestBatchesKeepOrder pushes bursts through the batched path, with and
+// without kernel offload, both ways, and checks that every packet arrives
+// once and in order: the decryption on several cores must not reorder.
+func TestBatchesKeepOrder(t *testing.T) {
+	for _, noOff := range []bool{false, true} {
+		srvKey, srvPub, _ := GenerateKey()
+		cliKey, cliPub, _ := GenerateKey()
+		dev := testkit.NewBatchDevice(8192)
+		router := tunnel.NewRouter(dev, nil)
+		go router.Run()
+		ep := &tunnel.Endpoint{
+			Lookup: func(auth.Device) (tunnel.Params, bool) {
+				return tunnel.Params{Addresses: []netip.Prefix{netip.PrefixFrom(clientAddr, 32)},
+					Routes: []netip.Prefix{netip.MustParsePrefix("192.168.50.0/24")}}, true
+			},
+			Serve: router.Serve,
+		}
+		srv, err := Listen("127.0.0.1:0", Config{Key: srvKey, NoOffload: noOff, Device: func(pub Key) (auth.Device, bool) {
+			return auth.Device{Name: "phone"}, pub == cliPub
+		}}, ep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, rx := srv.Offload()
+		t.Logf("no_offload=%v: kernel GSO %v, GRO %v", noOff, tx, rx)
+		if noOff && (tx || rx) {
+			t.Fatal("offload on although turned off")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		s, err := Dial(ctx, Target{Addr: srv.Addr().String(), ServerKey: srvPub, Key: cliKey, NoOffload: noOff}, &tunnel.Dialer{})
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cli := testkit.NewBatchDevice(8192)
+		go tunnel.Pump(context.Background(), cli, s)
+
+		check := func(name string, in, out chan []byte, src, dst netip.Addr) {
+			const bursts, per = 8, 128
+			next := uint32(1)
+			for b := range bursts {
+				for i := range per {
+					in <- testkit.UDP4(src, dst, 1200, uint32(b*per+i+1))
+				}
+				for range per {
+					got := recv(t, out)
+					if tag := testkit.Tag(got); tag != next || len(got) != 1200 {
+						t.Fatalf("%s (no_offload=%v): got tag %d (%d bytes), want %d", name, noOff, tag, len(got), next)
+					}
+					next++
+				}
+			}
+		}
+		check("up", cli.In, dev.Out, clientAddr, lanHost)
+		check("down", dev.In, cli.Out, lanHost, clientAddr)
+		s.Close()
+		srv.Close()
+		dev.Close()
+		cli.Close()
+	}
+}

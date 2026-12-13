@@ -59,6 +59,10 @@ type Target struct {
 	ServerKey Key
 	// Key is this device's Mamba private key.
 	Key Key
+	// NoOffload keeps the kernel from joining datagrams (UDP GSO and
+	// GRO on Linux). Batched sends and receives stay on. Offload is used
+	// only where the kernel supports it.
+	NoOffload bool
 }
 
 // Dial runs the handshake and returns the session. If d.Early is set, the
@@ -88,13 +92,14 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 			continue
 		}
 		raddr := netip.AddrPortFrom(a, uint16(pn))
-		conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(raddr))
+		conn, err := d.DialUDP(ctx, raddr)
 		if err != nil {
 			lastErr = err
 			continue
 		}
 		s := &clientSession{
 			conn:   conn,
+			sock:   newSock(conn, true, !t.NoOffload),
 			server: t.ServerKey,
 			me:     me,
 			myMac:  newMacKey(Key(me.Public)),
@@ -129,6 +134,8 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 
 type clientSession struct {
 	conn          *net.UDPConn
+	sock          *udpSock
+	slots         []rxSlot // owned by readLoop
 	server        Key
 	me            noise.DHKey
 	myMac, srvMac macKey
@@ -282,36 +289,65 @@ func (s *clientSession) fail(err error) {
 }
 
 func (s *clientSession) readLoop() {
-	buf := make([]byte, maxPacket)
+	s.slots = make([]rxSlot, cap(s.sock.pkts))
 	for {
-		n, err := s.conn.Read(buf)
+		pkts, _, err := s.sock.read()
 		if err != nil {
 			s.fail(err)
 			return
 		}
-		pkt := buf[:n]
-		if s.receive(pkt) {
-			continue
-		}
-		// Not data under any current key: maybe the answer to a
-		// rekey.
-		s.mu.Lock()
-		hs := s.pending
-		s.mu.Unlock()
-		if hs == nil {
-			continue
-		}
-		if k, _, ok := s.finish(hs, pkt); ok {
-			s.mu.Lock()
-			s.pending = nil
-			s.mu.Unlock()
-			if old := s.cur.Load(); old != nil {
-				s.prev.Store(old)
+		s.receiveBatch(pkts)
+	}
+}
+
+// receiveBatch handles one read's datagrams: data under the current keys
+// is decrypted on several cores; anything else takes the slow path.
+func (s *clientSession) receiveBatch(pkts [][]byte) {
+	k := s.cur.Load()
+	slots := s.slots[:len(pkts)]
+	for i := range slots {
+		slots[i].k = k
+	}
+	openBatch(pkts, slots)
+	got := false
+	for i, p := range pkts {
+		sl := &slots[i]
+		if sl.ok {
+			if sl.keep() {
+				got = true
+				queue(s.in, sl.bp, sl.pt)
 			}
-			s.cur.Store(k)
-			s.lastRecv.Store(time.Now().UnixNano())
-			s.send(nil) // confirms the new keys to the server
+			continue
 		}
+		s.slow(p)
+	}
+	if got {
+		s.lastRecv.Store(time.Now().UnixNano())
+	}
+}
+
+// slow handles a datagram that is not data under the current keys: data
+// under the previous keys, or the answer to a rekey.
+func (s *clientSession) slow(pkt []byte) {
+	if s.receive(pkt) {
+		return
+	}
+	s.mu.Lock()
+	hs := s.pending
+	s.mu.Unlock()
+	if hs == nil {
+		return
+	}
+	if k, _, ok := s.finish(hs, pkt); ok {
+		s.mu.Lock()
+		s.pending = nil
+		s.mu.Unlock()
+		if old := s.cur.Load(); old != nil {
+			s.prev.Store(old)
+		}
+		s.cur.Store(k)
+		s.lastRecv.Store(time.Now().UnixNano())
+		s.send(nil) // confirms the new keys to the server
 	}
 }
 
@@ -387,10 +423,51 @@ func (s *clientSession) send(pt []byte) error {
 		}
 	}
 	bp := bufs.Get().(*[]byte)
-	_, err := s.conn.Write(k.seal((*bp)[:0], n, pt))
+	*bp = k.seal((*bp)[:0], n, pt)
+	err := s.sock.write([][]byte{*bp}, netip.AddrPort{})
 	bufs.Put(bp)
 	s.lastSend.Store(time.Now().UnixNano())
 	return err
+}
+
+// WritePackets sends a batch: encrypted on several cores, sent with as
+// few system calls as the kernel allows.
+func (s *clientSession) WritePackets(pkts [][]byte) error {
+	select {
+	case <-s.done:
+		return tunnel.ErrClosed
+	default:
+	}
+	for i, pt := range pkts {
+		if seq := s.sent.Add(1) - 1; s.shape.Active(seq) {
+			pkts[i] = append(slices.Clip(pt), make([]byte, s.shape.PadLen(len(pt), s.params.MTU))...)
+		}
+	}
+	k := s.cur.Load()
+	outs := make([]*[]byte, len(pkts))
+	sealBatch(k, pkts, outs)
+	wire := make([][]byte, len(outs))
+	for i, bp := range outs {
+		wire[i] = *bp
+	}
+	err := s.sock.write(wire, netip.AddrPort{})
+	for _, bp := range outs {
+		bufs.Put(bp)
+	}
+	s.lastSend.Store(time.Now().UnixNano())
+	return err
+}
+
+// ReadPackets reads at least one packet and whatever else is waiting.
+func (s *clientSession) ReadPackets(b [][]byte, sizes []int) (int, error) {
+	n, ok := readQueued(s.in, s.done, b, sizes)
+	if !ok {
+		if err, ok := s.err.Load().(error); ok && err != nil {
+			return 0, err
+		}
+		return 0, tunnel.ErrClosed
+	}
+	return n, nil
 }
 
 func (s *clientSession) ReadPacket(b []byte) (int, error) {

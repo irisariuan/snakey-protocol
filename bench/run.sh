@@ -22,6 +22,8 @@ IPERF_T=${IPERF_T:-10}
 log() { echo "$*" >&2; }
 cleanup() {
 	stop_all
+	# KEEP_LOG=FILE keeps the programs' error output.
+	[ -z "${KEEP_LOG:-}" ] || cp "$WORK/bg.log" "$KEEP_LOG" 2>/dev/null || true
 	ip netns del $S 2>/dev/null || true
 	ip netns del $C 2>/dev/null || true
 	rm -rf "$WORK"
@@ -93,6 +95,9 @@ for T in quic ws mamba; do
 EOF
 done
 sed 's/"knock_key": "\([^"]*\)"}/"knock_key": "\1", "congestion": "bbr"}/' client-quic.json > client-quic_bbr.json
+# Mamba without UDP offload (GSO/GRO), both ends.
+sed 's/"mamba_listen"/"mamba_no_offload": true,\n  "mamba_listen"/' server.json > server-nooff.json
+sed '/"mamba":/s/"key": "\([^"]*\)"}/"key": "\1", "no_offload": true}/' client-mamba.json > client-mamba_nooff.json
 
 bg() { # run in background, remember the pid
 	"$@" > /dev/null 2>> "$WORK/bg.log" &
@@ -123,6 +128,8 @@ server_quic() { server_snakey; }
 server_ws() { server_snakey; }
 server_mamba() { server_snakey; }
 client_mamba() { bg ip netns exec $C ./snakey client -config client-mamba.json; }
+server_mamba_nooff() { server_snakey server-nooff.json; }
+client_mamba_nooff() { bg ip netns exec $C ./snakey client -config client-mamba_nooff.json; }
 client_quic() { bg ip netns exec $C ./snakey client -config client-quic.json; }
 client_ws() { bg ip netns exec $C ./snakey client -config client-ws.json; }
 server_quic_bbr() { server_snakey server-bbr.json; }
@@ -174,7 +181,7 @@ far 50 30ms 0.01
 lossy 20 50ms 0.03
 "
 # ONLY="far lossy" limits the run to those links.
-TUNNELS=${TUNNELS:-"none mamba quic quic_bbr ws wireguard openvpn_udp openvpn_tcp"}
+TUNNELS=${TUNNELS:-"none mamba mamba_nooff quic quic_bbr ws wireguard openvpn_udp openvpn_tcp"}
 
 echo "condition,tunnel,rep,connect_ms,idle_rtt_ms,loaded_rtt_ms,down_mbps,up_mbps"
 echo "$CONDITIONS" | while read -r COND RATE DELAY LOSS; do
@@ -219,7 +226,7 @@ echo "$CONDITIONS" | while read -r COND RATE DELAY LOSS; do
 			# through its tunnel. Ping alongside shows queueing delay.
 			ip netns exec $C ping -i 0.2 -w $IPERF_T -q $TARGET > loaded.out 2>/dev/null &
 			PP=$!
-			DOWN=$(ip netns exec $C iperf3 -c $TARGET -p 5201 -R -t $IPERF_T -J 2>/dev/null |
+			DOWN=$(ip netns exec $C iperf3 -c $TARGET -p 5201 -R -t $IPERF_T -J 2>/dev/null | tee down.json |
 				python3 -c 'import json,sys; print(round(json.load(sys.stdin)["end"]["sum_received"]["bits_per_second"]/1e6,1))' || echo 0)
 			wait $PP || true
 			LOADED=$(awk -F/ '/rtt/ {print $5}' loaded.out)

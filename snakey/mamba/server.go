@@ -4,9 +4,11 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,15 +26,18 @@ type Config struct {
 	// Device returns the allowed device with this Mamba public key. The
 	// device's session parameters come from the endpoint's Lookup.
 	Device func(pub Key) (auth.Device, bool)
+	// NoOffload keeps the kernel from joining datagrams (UDP GSO and
+	// GRO on Linux). Batched sends and receives stay on.
+	NoOffload bool
 }
 
 // Server is a listening Mamba server.
 type Server struct {
-	conn *net.UDPConn
-	me   noise.DHKey
-	mac  macKey
-	cfg  Config
-	ep   *tunnel.Endpoint
+	socks []*udpSock
+	me    noise.DHKey
+	mac   macKey
+	cfg   Config
+	ep    *tunnel.Endpoint
 	// fresh is FreshFor, copied at start.
 	fresh time.Duration
 
@@ -55,29 +60,73 @@ func Listen(addr string, cfg Config, ep *tunnel.Endpoint) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	ua, err := net.ResolveUDPAddr("udp", addr)
-	if err != nil {
-		return nil, err
-	}
-	conn, err := net.ListenUDP("udp", ua)
+	conns, err := listenUDP(addr)
 	if err != nil {
 		return nil, err
 	}
 	s := &Server{
-		conn: conn, me: me, mac: newMacKey(Key(me.Public)), cfg: cfg, ep: ep,
+		me: me, mac: newMacKey(Key(me.Public)), cfg: cfg, ep: ep,
 		byAddr: map[netip.AddrPort]*serverSession{},
 		byKey:  map[Key]*serverSession{},
 		lastTS: map[Key]uint64{},
 		done:   make(chan struct{}),
 		fresh:  freshFor,
 	}
-	go s.readLoop()
+	for _, c := range conns {
+		sock := newSock(c, false, !cfg.NoOffload)
+		s.socks = append(s.socks, sock)
+		go s.readLoop(sock)
+	}
 	go s.reap()
 	return s, nil
 }
 
+// listenUDP opens the server's sockets: one for an address with a host,
+// one per IP version for a bare port, so each is read in batches with its
+// own address family.
+func listenUDP(addr string) ([]*net.UDPConn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	if h, err := netip.ParseAddr(host); host != "" && (err != nil || !h.IsUnspecified()) {
+		ua, err := net.ResolveUDPAddr("udp", addr)
+		if err != nil {
+			return nil, err
+		}
+		network := "udp4"
+		if ua.IP.To4() == nil {
+			network = "udp6"
+		}
+		c, err := net.ListenUDP(network, ua)
+		if err != nil {
+			return nil, err
+		}
+		return []*net.UDPConn{c}, nil
+	}
+	pn, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return nil, fmt.Errorf("mamba: bad port %q", port)
+	}
+	c4, err := net.ListenUDP("udp4", &net.UDPAddr{Port: int(pn)})
+	if err != nil {
+		return nil, err
+	}
+	conns := []*net.UDPConn{c4}
+	// IPv6 too, on the same port, where the machine has it.
+	p := c4.LocalAddr().(*net.UDPAddr).Port
+	if c6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6unspecified, Port: p}); err == nil {
+		conns = append(conns, c6)
+	}
+	return conns, nil
+}
+
 // Addr is the address the server listens on.
-func (s *Server) Addr() net.Addr { return s.conn.LocalAddr() }
+func (s *Server) Addr() net.Addr { return s.socks[0].conn.LocalAddr() }
+
+// Offload reports whether the kernel joins datagrams for sending (GSO)
+// and receiving (GRO) on the server's first socket.
+func (s *Server) Offload() (tx, rx bool) { return s.socks[0].offloading() }
 
 // Dropped counts packets the server threw away without answering.
 func (s *Server) Dropped() uint64 { return s.dropped.Load() }
@@ -85,7 +134,12 @@ func (s *Server) Dropped() uint64 { return s.dropped.Load() }
 // Close stops the server and ends its sessions.
 func (s *Server) Close() error {
 	s.once.Do(func() { close(s.done) })
-	err := s.conn.Close()
+	var err error
+	for _, sock := range s.socks {
+		if e := sock.conn.Close(); e != nil {
+			err = e
+		}
+	}
 	s.mu.Lock()
 	all := make([]*serverSession, 0, len(s.byKey))
 	for _, ss := range s.byKey {
@@ -98,40 +152,72 @@ func (s *Server) Close() error {
 	return err
 }
 
-func (s *Server) readLoop() {
-	buf := make([]byte, maxPacket)
+func (s *Server) readLoop(sock *udpSock) {
+	slots := make([]rxSlot, cap(sock.pkts))
+	sess := make([]*serverSession, cap(sock.pkts))
 	for {
-		n, from, err := s.conn.ReadFromUDPAddrPort(buf)
+		pkts, from, err := sock.read()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
 			continue
 		}
-		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
-		pkt := buf[:n]
+		// Which session each datagram claims to belong to, by source
+		// address, and that session's current keys.
 		s.mu.Lock()
-		known := s.byAddr[from]
-		s.mu.Unlock()
-		if known != nil && known.receive(pkt) {
-			continue
+		for i := range pkts {
+			sess[i] = s.byAddr[from[i]]
 		}
-		if n >= msg1Min {
-			if body, ok := s.mac.open(pkt); ok {
-				s.handshake(body, from)
-				continue
+		s.mu.Unlock()
+		for i := range pkts {
+			slots[i].k = nil
+			if ss := sess[i]; ss != nil {
+				slots[i].k = ss.sendKeys()
 			}
 		}
-		if s.roam(pkt, from, known) {
-			continue
+		openBatch(pkts, slots[:len(pkts)])
+		now := time.Now().UnixNano()
+		for i, pkt := range pkts {
+			sl, ss := &slots[i], sess[i]
+			if sl.ok {
+				if sl.keep() {
+					ss.accepted(sl.k, now)
+					if ipLen(sl.pt) > 0 {
+						queue(ss.in, sl.bp, sl.pt)
+					} else {
+						bufs.Put(sl.bp)
+						ss.keepalive()
+					}
+				}
+				continue
+			}
+			s.slow(sock, pkt, from[i], ss)
 		}
-		s.dropped.Add(1)
 	}
+}
+
+// slow handles a datagram the batch could not: data under the session's
+// other keys, a message 1, or a client that moved to a new address.
+func (s *Server) slow(sock *udpSock, pkt []byte, from netip.AddrPort, known *serverSession) {
+	if known != nil && known.receive(pkt) {
+		return
+	}
+	if len(pkt) >= msg1Min {
+		if body, ok := s.mac.open(pkt); ok {
+			s.handshake(sock, body, from)
+			return
+		}
+	}
+	if s.roam(sock, pkt, from, known) {
+		return
+	}
+	s.dropped.Add(1)
 }
 
 // roam tries a packet from an unknown address against every session: a
 // client whose network changed keeps its keys but not its address.
-func (s *Server) roam(pkt []byte, from netip.AddrPort, skip *serverSession) bool {
+func (s *Server) roam(sock *udpSock, pkt []byte, from netip.AddrPort, skip *serverSession) bool {
 	s.mu.Lock()
 	all := make([]*serverSession, 0, len(s.byKey))
 	for _, ss := range s.byKey {
@@ -147,6 +233,7 @@ func (s *Server) roam(pkt []byte, from netip.AddrPort, skip *serverSession) bool
 				delete(s.byAddr, ss.addr())
 			}
 			ss.setAddr(from)
+			ss.sock.Store(sock)
 			s.byAddr[from] = ss
 			s.mu.Unlock()
 			return true
@@ -156,7 +243,7 @@ func (s *Server) roam(pkt []byte, from netip.AddrPort, skip *serverSession) bool
 }
 
 // handshake answers a message 1 whose mac1 checked out.
-func (s *Server) handshake(msg []byte, from netip.AddrPort) {
+func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort) {
 	hs, err := noise.NewHandshakeState(noise.Config{
 		CipherSuite:   suite,
 		Pattern:       noise.HandshakeIK,
@@ -221,13 +308,14 @@ func (s *Server) handshake(msg []byte, from netip.AddrPort) {
 		delete(s.byAddr, ss.addr())
 	}
 	ss.setAddr(from)
+	ss.sock.Store(sock)
 	s.byAddr[from] = ss
 	// The new keys are used for sending only once the client shows it
 	// has them, so a lost message 2 does not cut the tunnel.
 	ss.next.Store(k)
 	s.mu.Unlock()
 
-	s.conn.WriteToUDPAddrPort(out, from)
+	sock.write([][]byte{out}, from)
 
 	// The IP packet in message 1, unless it is old enough to be a
 	// replay from before a restart.
@@ -291,6 +379,7 @@ type serverSession struct {
 	params tunnel.Params
 
 	to             atomic.Pointer[netip.AddrPort]
+	sock           atomic.Pointer[udpSock]
 	next, cur, old atomic.Pointer[keys]
 	sent           atomic.Uint64
 	lastSend       atomic.Int64
@@ -313,7 +402,7 @@ func (ss *serverSession) setAddr(a netip.AddrPort) { ss.to.Store(&a) }
 // receive decrypts a data packet if it belongs to this session. It runs
 // only on the server's read goroutine.
 func (ss *serverSession) receive(pkt []byte) bool {
-	for i, k := range []*keys{ss.next.Load(), ss.cur.Load(), ss.old.Load()} {
+	for _, k := range []*keys{ss.next.Load(), ss.cur.Load(), ss.old.Load()} {
 		if k == nil {
 			continue
 		}
@@ -324,31 +413,36 @@ func (ss *serverSession) receive(pkt []byte) bool {
 			continue
 		}
 		k.window.accept(n)
-		if i == 0 {
-			// The client uses the newest keys: switch to them.
-			ss.old.Store(ss.cur.Load())
-			ss.cur.Store(k)
-			ss.next.CompareAndSwap(k, nil)
-		}
-		ss.lastRecv.Store(time.Now().UnixNano())
-		if l := ipLen(pt); l > 0 {
-			*bp = pt[:l]
-			select {
-			case ss.in <- bp:
-			default:
-				bufs.Put(bp)
-			}
+		ss.accepted(k, time.Now().UnixNano())
+		if ipLen(pt) > 0 {
+			queue(ss.in, bp, pt)
 		} else {
 			bufs.Put(bp)
-			// A keepalive. Answer it if we have been quiet, so
-			// the client knows the tunnel is alive.
-			if time.Since(time.Unix(0, ss.lastSend.Load())) >= KeepaliveAfter/2 {
-				ss.send(nil)
-			}
+			ss.keepalive()
 		}
 		return true
 	}
 	return false
+}
+
+// accepted notes a packet that decrypted under k: the session is alive,
+// and if k are the newest keys the client has them, so the server switches
+// to them too.
+func (ss *serverSession) accepted(k *keys, now int64) {
+	if k == ss.next.Load() {
+		ss.old.Store(ss.cur.Load())
+		ss.cur.Store(k)
+		ss.next.CompareAndSwap(k, nil)
+	}
+	ss.lastRecv.Store(now)
+}
+
+// keepalive answers an empty packet if the server has been quiet, so the
+// client knows the tunnel is alive.
+func (ss *serverSession) keepalive() {
+	if time.Since(time.Unix(0, ss.lastSend.Load())) >= KeepaliveAfter/2 {
+		ss.send(nil)
+	}
 }
 
 func (ss *serverSession) deliver(p []byte) {
@@ -362,14 +456,9 @@ func (ss *serverSession) deliver(p []byte) {
 }
 
 func (ss *serverSession) send(pt []byte) error {
-	k := ss.cur.Load()
+	k := ss.sendKeys()
 	if k == nil {
-		// A new session: the client has these keys as soon as
-		// message 2 reaches it. Answers to the packet that came in
-		// message 1 must not wait for its confirmation.
-		if k = ss.next.Load(); k == nil {
-			return nil
-		}
+		return nil
 	}
 	n := atomic.AddUint64(&k.sendCtr, 1) - 1
 	pol := ss.srv.ep.Shape
@@ -379,10 +468,63 @@ func (ss *serverSession) send(pt []byte) error {
 		}
 	}
 	bp := bufs.Get().(*[]byte)
-	_, err := ss.srv.conn.WriteToUDPAddrPort(k.seal((*bp)[:0], n, pt), ss.addr())
+	*bp = k.seal((*bp)[:0], n, pt)
+	err := ss.sock.Load().write([][]byte{*bp}, ss.addr())
 	bufs.Put(bp)
 	ss.lastSend.Store(time.Now().UnixNano())
 	return err
+}
+
+// sendKeys returns the keys to send with: the confirmed ones, or for a
+// new session the ones message 2 just gave the client (the answer to the
+// packet that came in message 1 must not wait for its confirmation).
+func (ss *serverSession) sendKeys() *keys {
+	if k := ss.cur.Load(); k != nil {
+		return k
+	}
+	return ss.next.Load()
+}
+
+// WritePackets sends a batch: encrypted on several cores, sent with as
+// few system calls as the kernel allows.
+func (ss *serverSession) WritePackets(pkts [][]byte) error {
+	select {
+	case <-ss.done:
+		return tunnel.ErrClosed
+	default:
+	}
+	k := ss.sendKeys()
+	if k == nil {
+		return nil
+	}
+	pol := ss.srv.ep.Shape
+	for i, pt := range pkts {
+		if seq := ss.sent.Add(1) - 1; pol.Active(seq) {
+			pkts[i] = append(slices.Clip(pt), make([]byte, pol.PadLen(len(pt), ss.params.MTU))...)
+		}
+	}
+	outs := make([]*[]byte, len(pkts))
+	sealBatch(k, pkts, outs)
+	wire := make([][]byte, len(outs))
+	for i, bp := range outs {
+		wire[i] = *bp
+	}
+	// A failed UDP send is lost packets, not the end of the session.
+	ss.sock.Load().write(wire, ss.addr())
+	for _, bp := range outs {
+		bufs.Put(bp)
+	}
+	ss.lastSend.Store(time.Now().UnixNano())
+	return nil
+}
+
+// ReadPackets reads at least one packet and whatever else is waiting.
+func (ss *serverSession) ReadPackets(b [][]byte, sizes []int) (int, error) {
+	n, ok := readQueued(ss.in, ss.done, b, sizes)
+	if !ok {
+		return 0, tunnel.ErrClosed
+	}
+	return n, nil
 }
 
 func (ss *serverSession) ReadPacket(b []byte) (int, error) {

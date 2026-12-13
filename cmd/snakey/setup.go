@@ -368,13 +368,13 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 	w.say("")
 	w.say("1. On the server, allow this device:")
 	w.say("     snakey device add -name %s", name)
-	w.say("   and when it asks for the pin, paste:")
-	w.say("     %s", pin)
+	w.say("   and when it asks for the device code, paste this one line:")
+	w.say("     %s", deviceCode{Version: 1, Name: name, Pin: pin, MambaKey: mambaPub})
+	w.say("   (it holds this device's pin %s", pin)
 	if mambaPub != "" {
-		w.say("   and when it asks for the Mamba key, paste:")
-		w.say("     %s", mambaPub)
+		w.say("   and its Mamba key %s", mambaPub)
 	}
-	w.say("   then restart the server.")
+	w.say("   and nothing secret), then restart the server.")
 	w.say("2. Here, connect (as root, it creates a network interface):")
 	w.say("     snakey client -config %s", filepath.Join(dir, "client.json"))
 	w.say("")
@@ -709,6 +709,7 @@ func runSetup(in io.Reader, out io.Writer, dir string) error {
 	w.say("3. Devices")
 	w.say("Each device gets its own key. Add more later with: snakey device add -dir %s", dir)
 	w.say("A device can also set itself up with: snakey setup client")
+	sayInvite(w, newInvite(&c, serverPin, ep))
 	var made []string
 	for {
 		name, err := w.askValid("Name of a device to add now (Enter to finish)", "", func(s string) error {
@@ -830,6 +831,32 @@ func nextAddress(c *serverConfig) (netip.Addr, error) {
 	return netip.Addr{}, errors.New("the tunnel network has no free address left")
 }
 
+// checkNewMambaKey refuses a device Mamba key another device already has.
+func checkNewMambaKey(c *serverConfig, key string) error {
+	if key == "" {
+		return nil
+	}
+	for _, d := range c.Devices {
+		if d.MambaKey == key {
+			return fmt.Errorf("device %q already has that Mamba key", d.Name)
+		}
+	}
+	return nil
+}
+
+// sayInvite prints the invite with what a device does with it, so the
+// server's owner has it before being asked for the device's code: a device
+// that makes its own key (a snake router, the snake app, snakey setup
+// client) needs the invite first and only then shows its code.
+func sayInvite(w *wizard, inv invite) {
+	w.say("")
+	w.say("A device that makes its own key needs this invite first:")
+	w.say("%s", inv)
+	w.say("Paste it on the device (snake router: VPN tunnels, snakey; snake app; or snakey setup client).")
+	w.say("It then shows a device code (snakey-device:…) to paste below.")
+	w.say("")
+}
+
 // enroll adds one device to the server config and writes its folder. The
 // device's key is either made here, or made on the device, in which case
 // only its pin comes in.
@@ -838,11 +865,21 @@ func enroll(w *wizard, dir string, c *serverConfig, ep endpoints, serverPin, nam
 	if err != nil {
 		return err
 	}
+	var code deviceCode
 	pin, err := w.askValid(
-		fmt.Sprintf("  Pin of %s, if the device ran snakey setup client (Enter to make its key here instead)", name),
+		fmt.Sprintf("  Device code or pin of %s, if it made its own key (Enter to make its key here instead)", name),
 		"", func(s string) error {
-			if s != "" && !auth.ValidPin(s) {
-				return errors.New("a pin looks like sha256:… and is printed by snakey setup client")
+			if isDeviceCode(s) {
+				var err error
+				if code, err = parseDeviceCode(s); err != nil {
+					return err
+				}
+				if err := checkNewMambaKey(c, code.MambaKey); err != nil {
+					return err
+				}
+				s = code.Pin
+			} else if s != "" && !auth.ValidPin(s) {
+				return errors.New("paste the device code (snakey-device:…) or the pin (sha256:…) the device shows")
 			}
 			for _, d := range c.Devices {
 				if s != "" && d.Pin == s {
@@ -855,29 +892,30 @@ func enroll(w *wizard, dir string, c *serverConfig, ep endpoints, serverPin, nam
 		return err
 	}
 	if pin != "" {
-		// The device made its own key and config with snakey setup
-		// client; the server only needs to list it.
+		// The device made its own key and config; the server only needs
+		// to list it.
 		var mk string
-		if c.MambaKey != "" {
-			if mk, err = w.askValid(fmt.Sprintf("  Mamba key of %s (printed by snakey setup client; Enter if it has none)", name), "", func(s string) error {
+		if isDeviceCode(pin) {
+			pin, mk = code.Pin, code.MambaKey
+		} else if c.MambaKey != "" {
+			if mk, err = w.askValid(fmt.Sprintf("  Mamba key of %s (shown next to its pin; Enter if it has none)", name), "", func(s string) error {
 				if s == "" {
 					return nil
 				}
 				if _, err := mamba.ParseKey(s); err != nil {
-					return errors.New("a Mamba key is 44 characters of base64, printed by snakey setup client")
+					return errors.New("a Mamba key is 44 characters of base64, shown next to the device's pin")
 				}
-				for _, d := range c.Devices {
-					if d.MambaKey == s {
-						return fmt.Errorf("device %q already has that key", d.Name)
-					}
-				}
-				return nil
+				return checkNewMambaKey(c, s)
 			}); err != nil {
 				return err
 			}
 		}
 		c.Devices = append(c.Devices, deviceConfig{Name: name, Pin: pin, MambaKey: mk, Addresses: []netip.Addr{addr}})
 		w.say("  %s: allowed, address %s", name, addr)
+		if c.MambaKey != "" && mk == "" {
+			w.say("  %s has no Mamba key here, so Mamba refuses it: a device that tries Mamba first", name)
+			w.say("  waits for it to time out. Add its Mamba key, or set the device to Viper or Boa.")
+		}
 		return nil
 	}
 	devDir := filepath.Join(dir, "devices", name)
@@ -985,6 +1023,7 @@ func runDevice(in io.Reader, out io.Writer, verb, dir, name string) error {
 		} else if err := checkDeviceName(&c, name); err != nil {
 			return err
 		}
+		sayInvite(w, newInvite(&c, serverPin, ep))
 		if err := enroll(w, dir, &c, ep, serverPin, name); err != nil {
 			return err
 		}

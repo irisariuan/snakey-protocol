@@ -19,6 +19,7 @@ func answers(lines ...string) *strings.Reader {
 
 var (
 	inviteRE = regexp.MustCompile(`(?m)^snakey-invite:\S+$`)
+	codeRE   = regexp.MustCompile(`snakey-device:\S+`)
 	pinRE    = regexp.MustCompile(`sha256:[A-Za-z0-9+/]{43}`)
 )
 
@@ -169,6 +170,35 @@ func TestSetupServerThenClient(t *testing.T) {
 	pmPub, _ := mamba.PublicKey(pmk)
 	if !strings.Contains(cout.String(), pmPub.String()) {
 		t.Fatal("the wizard did not print the Mamba key")
+	}
+	code, err := parseDeviceCode(codeRE.FindString(cout.String()))
+	if err != nil || code.Name != "phone" || code.Pin != ppin || code.MambaKey != pmPub.String() {
+		t.Fatalf("the wizard's device code: %+v, %v\n%s", code, err, cout.String())
+	}
+
+	// device add shows the invite before it asks for the device's code,
+	// and one paste of the code brings the pin and the Mamba key.
+	var cdout bytes.Buffer
+	if err := runDevice(answers("snakey-device:broken", code.String()), &cdout, "add", sdir, "phone2"); err != nil {
+		t.Fatalf("%v\n%s", err, cdout.String())
+	}
+	if i, a := strings.Index(cdout.String(), inv), strings.Index(cdout.String(), "Device code or pin"); i < 0 || a < i {
+		t.Fatalf("device add did not show the invite before asking:\n%s", cdout.String())
+	}
+	sc = loadServer(t, sdir)
+	if last := sc.Devices[len(sc.Devices)-1]; last.Name != "phone2" || last.Pin != ppin || last.MambaKey != pmPub.String() {
+		t.Fatalf("after add by code: %+v", sc.Devices)
+	}
+	if err := runDevice(answers(), &cdout, "remove", sdir, "phone2"); err != nil {
+		t.Fatal(err)
+	}
+	// A pin without a Mamba key on a Mamba server is allowed, with a warning.
+	var wout bytes.Buffer
+	if err := runDevice(answers(code.Pin, ""), &wout, "add", sdir, "nomamba"); err != nil || !strings.Contains(wout.String(), "Mamba refuses it") {
+		t.Fatalf("no Mamba warning: %v\n%s", err, wout.String())
+	}
+	if err := runDevice(answers(), &wout, "remove", sdir, "nomamba"); err != nil {
+		t.Fatal(err)
 	}
 
 	// The server allows it by pin, lists it, then removes it.

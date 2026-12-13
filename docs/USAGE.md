@@ -24,8 +24,9 @@ this page.
    → prints an invite ───────────────▶  snakey setup client
                                            (name, paste the invite)
                                            → device key, client.json
- snakey device add -name phone  ◀──────── prints the device's pin
-   (paste the pin)
+ snakey device add -name phone  ◀──────── prints a device code
+   (shows the invite again,               (snakey-device:…: pin + Mamba key)
+    then paste the device code)
  snakey server -config …                 snakey client -config …
 ```
 
@@ -50,13 +51,17 @@ snakey setup client
 ```
 
 It asks for a name and the invite, makes the device's key on the device, writes
-a `snakey-client` folder and prints the device's **pin**. Without an invite it
-asks for the server's details one by one.
+a `snakey-client` folder and prints a **device code**: one line,
+`snakey-device:…`, holding the device's pin and its Mamba public key. Nothing in
+it is secret. Without an invite it asks for the server's details one by one.
+
+A snake router or the snake app works the same way: paste the invite there
+first, and it then shows its device code.
 
 Back on the server, allow the device and restart the server:
 
 ```
-snakey device add -name phone      # paste the pin when asked
+snakey device add -name phone      # shows the invite, then paste the device code
 ```
 
 Other device commands (all take `-dir`, default `snakey-server`):
@@ -65,10 +70,15 @@ Other device commands (all take `-dir`, default `snakey-server`):
 snakey device list
 snakey device remove -name phone
 snakey device invite               # print the invite again
-snakey device add -name tv         # press Enter at the pin question to make
+snakey device add -name tv         # press Enter at the code question to make
                                    # the key on the server instead: it writes
                                    # devices/tv/ to copy to the device
 ```
+
+`device add` also takes a bare pin; on a server that offers Mamba it then asks
+for the device's Mamba key separately. A device without one is refused by
+Mamba, so a device that tries Mamba first waits for it to time out
+(`mamba: context deadline exceeded`) before it falls back.
 
 The server reads its config when it starts, so restart it after adding or
 removing a device.

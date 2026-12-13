@@ -52,8 +52,8 @@ scripts/e2e.sh     end-to-end test over real interfaces (Linux, root)
 
 ```
 snakey setup server      # on the server: asks a few questions, prints an invite
-snakey setup client      # on each device: paste the invite, get a pin
-snakey device add -name phone    # on the server: paste the pin
+snakey setup client      # on each device: paste the invite, get a device code
+snakey device add -name phone    # on the server: paste the device code
 ```
 
 Details in [docs/USAGE.md](docs/USAGE.md).

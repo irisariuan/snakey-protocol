@@ -30,3 +30,18 @@ jobs:
         run: |
           go build -o /tmp/snakey ./cmd/snakey
           sudo sh scripts/e2e.sh /tmp/snakey
+
+  # Windows and macOS have no batched UDP; Mamba falls back to one datagram
+  # per call there (x/net implements no recvmsg/sendmsg on Windows).
+  other-os:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test
+        run: go test ./snakey/mamba/ ./snakey/tunnel/ ./snakey/transport/ ./snakey/cdn/ ./snakey/auth/ ./snakey/shape/

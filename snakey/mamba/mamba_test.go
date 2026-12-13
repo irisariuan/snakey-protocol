@@ -30,6 +30,7 @@ type world struct {
 	cliPub       Key
 	policy       shape.Policy
 	sessionsSeen chan tunnel.Session
+	listen       func(addr string) (*Server, error)
 }
 
 func newWorld(t *testing.T, policy shape.Policy) *world {
@@ -58,14 +59,17 @@ func newWorld(t *testing.T, policy shape.Policy) *world {
 			return router.Serve(s)
 		},
 	}
-	srv, err := Listen("127.0.0.1:0", Config{Key: srvKey, Device: func(pub Key) (auth.Device, bool) {
-		return auth.Device{Name: "phone"}, pub == cliPub
-	}}, ep)
+	w.listen = func(addr string) (*Server, error) {
+		return Listen(addr, Config{Key: srvKey, Device: func(pub Key) (auth.Device, bool) {
+			return auth.Device{Name: "phone"}, pub == cliPub
+		}}, ep)
+	}
+	srv, err := w.listen("127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	w.srv = srv
-	t.Cleanup(func() { srv.Close(); dev.Close() })
+	t.Cleanup(func() { w.srv.Close(); dev.Close() })
 	return w
 }
 
@@ -433,5 +437,54 @@ func TestControlAndLookupAreUsed(t *testing.T) {
 	s.Close()
 	if controlled.Load() == 0 || looked.Load() == 0 {
 		t.Fatalf("Control called %d times, Lookup %d times", controlled.Load(), looked.Load())
+	}
+}
+
+func TestRecoversFromServerRestart(t *testing.T) {
+	// A restarted server has no session; the client notices that its
+	// packets go unanswered and runs a new handshake on the same socket,
+	// well before DeadAfter.
+	w := newWorld(t, shape.Off)
+	unansweredAfter = 500 * time.Millisecond
+	s := w.dial(t, nil).(*clientSession)
+	unansweredAfter = UnansweredAfter
+	defer s.Close()
+	cliDev := testkit.NewDevice(4096)
+	go tunnel.Pump(context.Background(), cliDev, s)
+	defer cliDev.Close()
+	cliDev.In <- testkit.UDP4(clientAddr, lanHost, 100, 1)
+	recv(t, w.srvDev.Out)
+
+	addr := w.srv.Addr().String()
+	w.srv.Close()
+	srv, err := w.listen(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.srv = srv
+	start := time.Now()
+	for tag := uint32(2); ; tag++ {
+		cliDev.In <- testkit.UDP4(clientAddr, lanHost, 100, tag)
+		select {
+		case p := <-w.srvDev.Out:
+			if testkit.Tag(p) < 2 {
+				t.Fatalf("got tag %d", testkit.Tag(p))
+			}
+			if d := time.Since(start); d > 4*time.Second {
+				t.Fatalf("recovered after %v", d)
+			} else {
+				t.Logf("recovered after %v", d)
+			}
+			// Answers reach the client under the new keys.
+			w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, 100, 77)
+			if got := recv(t, cliDev.Out); testkit.Tag(got) != 77 {
+				t.Fatalf("down: tag %d", testkit.Tag(got))
+			}
+			return
+		case <-time.After(200 * time.Millisecond):
+		}
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("no recovery")
+		}
 	}
 }

@@ -70,6 +70,27 @@ func (sl *rxSlot) keep() bool {
 	return true
 }
 
+// queueLen is how many decrypted packets wait for a session's reader. One
+// read with GRO can bring 4 x 64 datagrams, so this leaves room for a few.
+const queueLen = 1024
+
+// queueWait is queue for a reader that should rather wait than drop: a
+// client's socket has nobody else to serve, and while it waits the
+// kernel's socket buffer holds what arrives.
+func queueWait(in chan *[]byte, done chan struct{}, bp *[]byte, pt []byte) {
+	l := ipLen(pt)
+	if l == 0 {
+		bufs.Put(bp)
+		return
+	}
+	*bp = pt[:l]
+	select {
+	case in <- bp:
+	case <-done:
+		bufs.Put(bp)
+	}
+}
+
 // queue hands a decrypted packet to a session's reader, cutting off any
 // padding. It never blocks: a full queue drops the packet.
 func queue(in chan *[]byte, bp *[]byte, pt []byte) {

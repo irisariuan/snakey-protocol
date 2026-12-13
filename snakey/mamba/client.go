@@ -34,6 +34,17 @@ const (
 	// DeadAfter is how long a client waits without hearing from the
 	// server before it gives the session up.
 	DeadAfter = 35 * time.Second
+	// UnansweredAfter is how long a client keeps sending without hearing
+	// anything back before it runs a new handshake on the same socket.
+	// A server answers any packet within AnswerWithin, so a longer
+	// silence means the server lost the session (it restarted, or a NAT
+	// mapping changed); the new handshake recovers in one round trip
+	// instead of waiting for DeadAfter.
+	UnansweredAfter = 3 * time.Second
+	// AnswerWithin is how soon a server answers a client's packet with an
+	// empty one when it has sent nothing else meanwhile, so a client
+	// that only sends (an upload) still hears from the server.
+	AnswerWithin = time.Second
 	// IdleAfter is how long a server keeps a session nobody speaks on.
 	IdleAfter = 60 * time.Second
 	// retryAfter is how long a client waits for message 2 before it
@@ -47,8 +58,9 @@ const (
 // Tests shorten these. Each session and server copies them when it
 // starts, so a change never races with one that is running.
 var (
-	rekeyAfter = RekeyAfter
-	freshFor   = FreshFor
+	rekeyAfter      = RekeyAfter
+	unansweredAfter = UnansweredAfter
+	freshFor        = FreshFor
 )
 
 // Target says how to reach a Mamba server.
@@ -98,18 +110,19 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 			continue
 		}
 		s := &clientSession{
-			conn:   conn,
-			sock:   newSock(conn, true, !t.NoOffload),
-			server: t.ServerKey,
-			me:     me,
-			myMac:  newMacKey(Key(me.Public)),
-			srvMac: newMacKey(t.ServerKey),
-			shape:  d.Shape,
-			peer:   t.Addr,
-			rekey:  rekeyAfter,
-			under:  a,
-			in:     make(chan *[]byte, 256),
-			done:   make(chan struct{}),
+			conn:       conn,
+			sock:       newSock(conn, true, !t.NoOffload),
+			server:     t.ServerKey,
+			me:         me,
+			myMac:      newMacKey(Key(me.Public)),
+			srvMac:     newMacKey(t.ServerKey),
+			shape:      d.Shape,
+			peer:       t.Addr,
+			rekey:      rekeyAfter,
+			unanswered: unansweredAfter,
+			under:      a,
+			in:         make(chan *[]byte, queueLen),
+			done:       make(chan struct{}),
 		}
 		var early []byte
 		if d.Early != nil {
@@ -149,6 +162,10 @@ type clientSession struct {
 	sent      atomic.Uint64 // data packets sent, for shaping
 	lastSend  atomic.Int64
 	lastRecv  atomic.Int64
+	// waitSince is when the client first sent after it last heard from
+	// the server, 0 while nothing is unanswered.
+	waitSince  atomic.Int64
+	unanswered time.Duration
 
 	mu       sync.Mutex
 	pending  *noise.HandshakeState
@@ -257,7 +274,7 @@ func (s *clientSession) handshake(ctx context.Context, early []byte) error {
 				s.conn.SetReadDeadline(time.Time{})
 				s.cur.Store(k)
 				now := time.Now().UnixNano()
-				s.lastRecv.Store(now)
+				s.heard(now)
 				return nil
 			}
 		}
@@ -315,14 +332,14 @@ func (s *clientSession) receiveBatch(pkts [][]byte) {
 		if sl.ok {
 			if sl.keep() {
 				got = true
-				queue(s.in, sl.bp, sl.pt)
+				queueWait(s.in, s.done, sl.bp, sl.pt)
 			}
 			continue
 		}
 		s.slow(p)
 	}
 	if got {
-		s.lastRecv.Store(time.Now().UnixNano())
+		s.heard(time.Now().UnixNano())
 	}
 }
 
@@ -346,7 +363,7 @@ func (s *clientSession) slow(pkt []byte) {
 			s.prev.Store(old)
 		}
 		s.cur.Store(k)
-		s.lastRecv.Store(time.Now().UnixNano())
+		s.heard(time.Now().UnixNano())
 		s.send(nil) // confirms the new keys to the server
 	}
 }
@@ -363,7 +380,7 @@ func (s *clientSession) receive(pkt []byte) bool {
 			continue
 		}
 		k.window.accept(n)
-		s.lastRecv.Store(time.Now().UnixNano())
+		s.heard(time.Now().UnixNano())
 		if l := ipLen(pt); l > 0 {
 			*bp = pt[:l]
 			select {
@@ -376,6 +393,22 @@ func (s *clientSession) receive(pkt []byte) bool {
 		return true
 	}
 	return false
+}
+
+// heard notes a packet from the server.
+func (s *clientSession) heard(now int64) {
+	s.lastRecv.Store(now)
+	if s.waitSince.Load() != 0 {
+		s.waitSince.Store(0)
+	}
+}
+
+// sentAt notes a packet sent to the server.
+func (s *clientSession) sentAt(now int64) {
+	s.lastSend.Store(now)
+	if s.waitSince.Load() == 0 {
+		s.waitSince.CompareAndSwap(0, now)
+	}
 }
 
 func (s *clientSession) timers() {
@@ -397,8 +430,10 @@ func (s *clientSession) timers() {
 		}
 		cur := s.cur.Load()
 		s.mu.Lock()
-		due := now.Sub(time.Unix(0, cur.born)) >= s.rekey &&
-			(s.pending == nil || now.Sub(s.pendAt) >= 5*time.Second)
+		ws := s.waitSince.Load()
+		lost := ws != 0 && now.Sub(time.Unix(0, ws)) >= s.unanswered
+		due := (lost || now.Sub(time.Unix(0, cur.born)) >= s.rekey) &&
+			(s.pending == nil || now.Sub(s.pendAt) >= s.unanswered)
 		s.mu.Unlock()
 		if due {
 			hs, msg, _, err := s.newInit(nil)
@@ -426,7 +461,7 @@ func (s *clientSession) send(pt []byte) error {
 	*bp = k.seal((*bp)[:0], n, pt)
 	err := s.sock.write([][]byte{*bp}, netip.AddrPort{})
 	bufs.Put(bp)
-	s.lastSend.Store(time.Now().UnixNano())
+	s.sentAt(time.Now().UnixNano())
 	return err
 }
 
@@ -454,7 +489,7 @@ func (s *clientSession) WritePackets(pkts [][]byte) error {
 	for _, bp := range outs {
 		bufs.Put(bp)
 	}
-	s.lastSend.Store(time.Now().UnixNano())
+	s.sentAt(time.Now().UnixNano())
 	return err
 }
 

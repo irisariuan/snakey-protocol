@@ -205,6 +205,10 @@ func (r *Router) send(qs *queued) {
 // queued up goes out in one call.
 func (r *Router) sendBatches(qs *queued, s BatchSession) {
 	batch := make([][]byte, 0, BatchSize)
+	// WritePackets may replace entries of the slice it gets (padding
+	// makes a new, longer packet), so it gets a copy, and the buffers
+	// that go back to the pool are always the pool's own.
+	work := make([][]byte, 0, BatchSize)
 	for {
 		select {
 		case <-qs.done:
@@ -221,9 +225,10 @@ func (r *Router) sendBatches(qs *queued, s BatchSession) {
 				break more
 			}
 		}
+		work = append(work[:0], batch...)
 		// On an error the session's own read loop notices the
 		// failure and detaches it.
-		s.WritePackets(batch)
+		s.WritePackets(work)
 		for _, p := range batch {
 			r.bufs.Put(p[:cap(p)])
 		}

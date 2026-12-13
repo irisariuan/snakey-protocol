@@ -187,8 +187,8 @@ func (s *Server) readLoop(sock *udpSock) {
 						queue(ss.in, sl.bp, sl.pt)
 					} else {
 						bufs.Put(sl.bp)
-						ss.keepalive()
 					}
+					ss.keepalive()
 				}
 				continue
 			}
@@ -301,7 +301,7 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort) {
 	fresh := ss == nil
 	if fresh {
 		ss = &serverSession{srv: s, key: pub, dev: dev, params: p,
-			in: make(chan *[]byte, 256), done: make(chan struct{})}
+			in: make(chan *[]byte, queueLen), done: make(chan struct{})}
 		ss.lastRecv.Store(time.Now().UnixNano())
 		s.byKey[pub] = ss
 	} else if s.byAddr[ss.addr()] == ss {
@@ -418,8 +418,8 @@ func (ss *serverSession) receive(pkt []byte) bool {
 			queue(ss.in, bp, pt)
 		} else {
 			bufs.Put(bp)
-			ss.keepalive()
 		}
+		ss.keepalive()
 		return true
 	}
 	return false
@@ -437,10 +437,11 @@ func (ss *serverSession) accepted(k *keys, now int64) {
 	ss.lastRecv.Store(now)
 }
 
-// keepalive answers an empty packet if the server has been quiet, so the
-// client knows the tunnel is alive.
+// keepalive answers a client's packet with an empty one if the server has
+// sent nothing for AnswerWithin, so the client knows the session is alive
+// (see UnansweredAfter).
 func (ss *serverSession) keepalive() {
-	if time.Since(time.Unix(0, ss.lastSend.Load())) >= KeepaliveAfter/2 {
+	if time.Since(time.Unix(0, ss.lastSend.Load())) >= AnswerWithin {
 		ss.send(nil)
 	}
 }

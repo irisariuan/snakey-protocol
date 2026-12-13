@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
@@ -241,6 +242,15 @@ type Dialer struct {
 	// message (Mamba) sends it there, so it arrives one round trip
 	// sooner.
 	Early func() []byte
+	// Control, if set, is called for every socket a client transport
+	// opens (UDP for Mamba and Viper, TCP for Boa), before it connects,
+	// like net.Dialer.Control. A client that can only keep its own
+	// sockets out of its tunnel one socket at a time (a phone VPN
+	// service) marks or binds the socket here.
+	Control func(network, address string, c syscall.RawConn) error
+	// Lookup, if set, replaces the system resolver for server host
+	// names, for a client whose system resolver is the tunnel itself.
+	Lookup func(ctx context.Context, host string) ([]netip.Addr, error)
 
 	resolved sync.Map // host name -> []netip.Addr of the last lookup
 }
@@ -255,7 +265,13 @@ func (d *Dialer) Resolve(ctx context.Context, host string) ([]netip.Addr, error)
 	}
 	lctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	addrs, err := net.DefaultResolver.LookupNetIP(lctx, "ip", host)
+	var addrs []netip.Addr
+	var err error
+	if d.Lookup != nil {
+		addrs, err = d.Lookup(lctx, host)
+	} else {
+		addrs, err = net.DefaultResolver.LookupNetIP(lctx, "ip", host)
+	}
 	if err != nil || len(addrs) == 0 {
 		if old, ok := d.resolved.Load(host); ok {
 			return old.([]netip.Addr), nil
@@ -289,6 +305,27 @@ func (d *Dialer) Prime(host string, addrs []netip.Addr) {
 	if len(addrs) > 0 {
 		d.resolved.LoadOrStore(host, addrs)
 	}
+}
+
+// ListenUDP opens an unconnected UDP socket for a client transport,
+// with Control applied.
+func (d *Dialer) ListenUDP(ctx context.Context) (*net.UDPConn, error) {
+	lc := net.ListenConfig{Control: d.Control}
+	c, err := lc.ListenPacket(ctx, "udp", ":0")
+	if err != nil {
+		return nil, err
+	}
+	return c.(*net.UDPConn), nil
+}
+
+// DialUDP opens a UDP socket connected to raddr, with Control applied.
+func (d *Dialer) DialUDP(ctx context.Context, raddr netip.AddrPort) (*net.UDPConn, error) {
+	nd := net.Dialer{Control: d.Control}
+	c, err := nd.DialContext(ctx, "udp", raddr.String())
+	if err != nil {
+		return nil, err
+	}
+	return c.(*net.UDPConn), nil
 }
 
 // Guard calls Protect for one address, if a Protect is set.

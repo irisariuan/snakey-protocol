@@ -58,7 +58,7 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 		mu       sync.Mutex
 		underlay netip.Addr
 	)
-	dialer := &net.Dialer{Timeout: handshakeTimeout, KeepAlive: 30 * time.Second}
+	dialer := &net.Dialer{Timeout: handshakeTimeout, KeepAlive: 30 * time.Second, Control: d.Control}
 	httpTr := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {

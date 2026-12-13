@@ -45,3 +45,25 @@ jobs:
           go-version-file: go.mod
       - name: Test
         run: go test ./snakey/mamba/ ./snakey/tunnel/ ./snakey/transport/ ./snakey/cdn/ ./snakey/auth/ ./snakey/shape/
+      # The snakey program builds for Linux and macOS only (snakey/tun).
+      - name: Test the program
+        if: runner.os == 'macOS'
+        run: go test ./cmd/snakey/
+
+  # Installs a server as a real systemd (Linux) or launchd (macOS) service,
+  # restarts it, kills it, and uninstalls it. The hosted runners run
+  # systemd and launchd, and allow sudo without a password.
+  service:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install, restart, kill and uninstall a service
+        run: |
+          go build -o "$RUNNER_TEMP/snakey" ./cmd/snakey
+          sudo sh scripts/service-test.sh "$RUNNER_TEMP/snakey"

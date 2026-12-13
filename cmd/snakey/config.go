@@ -9,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/mamba"
 	"github.com/irisariuan/snakey-protocol/snakey/shape"
 	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
 )
@@ -64,6 +66,9 @@ func (c shapeConfig) policy() shape.Policy {
 type deviceConfig struct {
 	Name string `json:"name"`
 	Pin  string `json:"pin"`
+	// MambaKey is the device's Mamba public key. Empty keeps the device
+	// off Mamba.
+	MambaKey string `json:"mamba_key,omitempty"`
 	// Addresses are the device's tunnel addresses, one per IP version.
 	Addresses []netip.Addr `json:"addresses"`
 }
@@ -78,6 +83,11 @@ type serverConfig struct {
 	// Congestion is the congestion control for downloads on the fast
 	// path: "none" (default, like WireGuard) or "bbr".
 	Congestion string `json:"congestion,omitempty"`
+	// MambaListen is the UDP address of Mamba, e.g. ":7443". Empty
+	// turns Mamba off.
+	MambaListen string `json:"mamba_listen,omitempty"`
+	// MambaKey is the server's Mamba private key (snakey mambakey).
+	MambaKey string `json:"mamba_key,omitempty"`
 	// WSListen is the TCP address of the WebSocket transport, e.g.
 	// "127.0.0.1:8443" behind a Cloudflare Tunnel. Empty turns it off.
 	WSListen string `json:"ws_listen,omitempty"`
@@ -111,6 +121,14 @@ type quicClientConfig struct {
 	Congestion string `json:"congestion,omitempty"`
 }
 
+type mambaClientConfig struct {
+	Addr string `json:"addr"`
+	// ServerKey is the server's Mamba public key.
+	ServerKey string `json:"server_key"`
+	// Key is this device's Mamba private key.
+	Key string `json:"key"`
+}
+
 type wsClientConfig struct {
 	URL string `json:"url"`
 	// PinOuter checks the outer TLS against server_pin instead of the
@@ -123,14 +141,17 @@ type clientConfig struct {
 	Identity identityConfig `json:"identity"`
 	// ServerPin is the pin of the server's key.
 	ServerPin string `json:"server_pin"`
-	// Transports is the order to try: "quic", "ws". Empty means every
-	// configured transport, fast path first.
-	Transports []string          `json:"transports,omitempty"`
-	QUIC       *quicClientConfig `json:"quic,omitempty"`
-	WS         *wsClientConfig   `json:"ws,omitempty"`
-	TUN        string            `json:"tun,omitempty"`
-	MTU        int               `json:"mtu,omitempty"`
-	Shape      shapeConfig       `json:"shape,omitzero"`
+	// Transports is the order to try. Each protocol has a config name
+	// and a snake name, and either works: "mamba", "quic" or "viper",
+	// "ws" or "boa". Empty means every configured one, in the order
+	// Mamba, Viper, Boa.
+	Transports []string           `json:"transports,omitempty"`
+	QUIC       *quicClientConfig  `json:"quic,omitempty"`
+	WS         *wsClientConfig    `json:"ws,omitempty"`
+	Mamba      *mambaClientConfig `json:"mamba,omitempty"`
+	TUN        string             `json:"tun,omitempty"`
+	MTU        int                `json:"mtu,omitempty"`
+	Shape      shapeConfig        `json:"shape,omitzero"`
 	// NoRoutes leaves the routing table alone: the interface gets its
 	// address and nothing else.
 	NoRoutes bool `json:"no_routes,omitempty"`
@@ -221,11 +242,45 @@ func (c *serverConfig) build() (allow *auth.AllowList, lookup func(auth.Device) 
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
+	if _, err := c.mambaDevices(); err != nil {
+		return nil, nil, nil, nil, err
+	}
 	lookup = func(d auth.Device) (tunnel.Params, bool) {
 		p, ok := byPin[d.Pin]
 		return p, ok
 	}
 	return allow, lookup, gateways, routes, nil
+}
+
+// mambaDevices maps each device's Mamba public key to the device, in the
+// form the allow list knows it.
+func (c *serverConfig) mambaDevices() (map[mamba.Key]auth.Device, error) {
+	m := map[mamba.Key]auth.Device{}
+	for _, d := range c.Devices {
+		if d.MambaKey == "" {
+			continue
+		}
+		k, err := mamba.ParseKey(d.MambaKey)
+		if err != nil {
+			return nil, fmt.Errorf("device %q: mamba_key: %w", d.Name, err)
+		}
+		if other, dup := m[k]; dup {
+			return nil, fmt.Errorf("devices %q and %q have the same mamba_key", other.Name, d.Name)
+		}
+		m[k] = auth.Device{Name: d.Name, Pin: d.Pin}
+	}
+	return m, nil
+}
+
+// transportName turns a protocol's snake name into its config name.
+func transportName(s string) string {
+	switch strings.ToLower(s) {
+	case "viper":
+		return "quic"
+	case "boa":
+		return "ws"
+	}
+	return strings.ToLower(s)
 }
 
 // withHosts adds a host route for each address the routes do not cover

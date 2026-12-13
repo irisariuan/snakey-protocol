@@ -1,5 +1,11 @@
 # Using snakey
 
+snakey has three protocols, named after snakes: **Mamba** (plain UDP, the
+smallest overhead, data in the first packet), **Viper** (HTTP/3 over UDP,
+config name `quic`) and **Boa** (WebSocket over TLS, can go through a CDN,
+config name `ws`). A server can offer any of them; a device tries them in the
+order it is given.
+
 This sets up one server and one device. Run the server and client as root: they
 create a network interface.
 
@@ -29,8 +35,8 @@ On the server:
 snakey setup server
 ```
 
-It asks which transports to offer (fast UDP, WebSocket behind Cloudflare or a
-CDN, WebSocket straight to the server), the name devices dial, the tunnel's
+It asks which protocols to offer (Viper, Mamba, Boa behind Cloudflare or a
+CDN, Boa straight to the server), the name devices dial, the tunnel's
 network, and what devices may reach. It writes a `snakey-server` folder, lists
 what is left to do by hand (firewall, forwarding, pointing the tunnel at the
 local port), and prints an **invite**: one line that tells a device where the
@@ -76,18 +82,24 @@ On the server:
 ```
 snakey keygen -name server
 snakey knockkey
+snakey mambakey
 ```
 
 On each device (the private key never leaves it):
 
 ```
 snakey keygen -name phone
+snakey mambakey
 ```
 
 `keygen` writes `NAME.crt` and `NAME.key` and prints a **pin**, a hash of the
 public key. The server needs each device's pin; each device needs the server's
 pin and, for the fast path, the knock key. Pins are not secret. The `.key`
 files and the knock key are.
+
+`mambakey` prints a private and a public key for Mamba only. The private key
+goes into its own side's config; the public key goes to the other side (the
+server lists each device's public key, each device holds the server's).
 
 ## 2. Server
 
@@ -100,6 +112,9 @@ files and the knock key are.
   "knock_key": "…output of snakey knockkey…",
   "quic_listen": ":443",
 
+  "mamba_key": "…private line of snakey mambakey…",
+  "mamba_listen": ":7443",
+
   "ws_listen": "127.0.0.1:8443",
   "ws_path": "/…a long random string…",
 
@@ -108,7 +123,7 @@ files and the knock key are.
   "dns": ["192.168.1.1"],
 
   "devices": [
-    {"name": "phone", "pin": "sha256:…", "addresses": ["10.99.0.2"]}
+    {"name": "phone", "pin": "sha256:…", "mamba_key": "…the phone's Mamba public key…", "addresses": ["10.99.0.2"]}
   ]
 }
 ```
@@ -117,8 +132,9 @@ files and the knock key are.
 snakey server -config server.json
 ```
 
-- `quic_listen` turns the fast path on (UDP). Leave it out to never expose a UDP
-  port.
+- `quic_listen` turns Viper on (UDP). `mamba_listen` and `mamba_key` turn
+  Mamba on (UDP, another port). Leave both out to never expose a UDP port. A
+  device without `mamba_key` cannot use Mamba.
 - `ws_listen` and `ws_path` turn the WebSocket path on (TCP). Leave them out if
   you do not use it.
 - `addresses` is the server's own address in the tunnel network.
@@ -162,7 +178,13 @@ for the outer TLS, and the device sets `"pin_outer": true`.
   "identity": {"cert": "phone.crt", "key": "phone.key"},
   "server_pin": "sha256:…the server's pin…",
 
-  "transports": ["quic", "ws"],
+  "transports": ["mamba", "quic", "ws"],
+
+  "mamba": {
+    "addr": "home.example.com:7443",
+    "server_key": "…the server's Mamba public key…",
+    "key": "…private line of this device's snakey mambakey…"
+  },
 
   "quic": {
     "addr": "home.example.com:443",
@@ -178,9 +200,11 @@ for the outer TLS, and the device sets `"pin_outer": true`.
 snakey client -config client.json
 ```
 
-- `transports` is the order to try. `["quic", "ws"]` prefers speed and falls
-  back after 5 seconds. `["ws"]` never contacts the server's own address.
-  `["quic"]` never uses the CDN.
+- `transports` is the order to try; each protocol may be written by its
+  config name or its snake name (`"viper"` = `"quic"`, `"boa"` = `"ws"`).
+  `["mamba", "quic", "ws"]` (the default when left out) prefers the lightest
+  and falls back after 5 seconds each. `["ws"]` never contacts the server's
+  own address. Leave out a protocol to never use it.
 - The device gets its address and routes from the server. Add
   `"no_routes": true` to get the interface without any routes.
 - **DNS.** While the client runs, the system uses the server's `dns`

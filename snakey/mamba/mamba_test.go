@@ -1,0 +1,345 @@
+package mamba
+
+import (
+	"context"
+	"encoding/binary"
+	"net"
+	"net/netip"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/irisariuan/snakey-protocol/internal/testkit"
+	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/shape"
+	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
+)
+
+var (
+	gateway    = netip.MustParseAddr("10.99.0.1")
+	clientAddr = netip.MustParseAddr("10.99.0.2")
+	lanHost    = netip.MustParseAddr("192.168.50.7")
+)
+
+type world struct {
+	srv          *Server
+	srvDev       *testkit.Device
+	srvPub       Key
+	cliKey       Key
+	cliPub       Key
+	policy       shape.Policy
+	sessionsSeen chan tunnel.Session
+}
+
+func newWorld(t *testing.T, policy shape.Policy) *world {
+	t.Helper()
+	srvKey, srvPub, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliKey, cliPub, _ := GenerateKey()
+	dev := testkit.NewDevice(4096)
+	router := tunnel.NewRouter(dev, nil)
+	go router.Run()
+	w := &world{srvDev: dev, srvPub: srvPub, cliKey: cliKey, cliPub: cliPub, policy: policy, sessionsSeen: make(chan tunnel.Session, 8)}
+	ep := &tunnel.Endpoint{
+		Lookup: func(auth.Device) (tunnel.Params, bool) {
+			return tunnel.Params{
+				Addresses: []netip.Prefix{netip.PrefixFrom(clientAddr, 32)},
+				Routes:    []netip.Prefix{netip.MustParsePrefix("10.99.0.0/24"), netip.MustParsePrefix("192.168.50.0/24")},
+				DNS:       []netip.Addr{gateway},
+			}, true
+		},
+		Gateways: []netip.Addr{gateway},
+		Shape:    policy,
+		Serve: func(s tunnel.Session) error {
+			w.sessionsSeen <- s
+			return router.Serve(s)
+		},
+	}
+	srv, err := Listen("127.0.0.1:0", Config{Key: srvKey, Device: func(pub Key) (auth.Device, bool) {
+		return auth.Device{Name: "phone"}, pub == cliPub
+	}}, ep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.srv = srv
+	t.Cleanup(func() { srv.Close(); dev.Close() })
+	return w
+}
+
+func (w *world) target() Target {
+	return Target{Addr: w.srv.Addr().String(), ServerKey: w.srvPub, Key: w.cliKey}
+}
+
+func (w *world) dial(t *testing.T, early []byte) tunnel.Session {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	d := &tunnel.Dialer{Shape: w.policy}
+	if early != nil {
+		d.Early = func() []byte { return early }
+	}
+	s, err := Dial(ctx, w.target(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s
+}
+
+func recv(t *testing.T, ch <-chan []byte) []byte {
+	t.Helper()
+	select {
+	case p := <-ch:
+		return p
+	case <-time.After(5 * time.Second):
+		t.Fatal("no packet arrived")
+		return nil
+	}
+}
+
+func TestCarriesPacketsBothWays(t *testing.T) {
+	for _, policy := range []shape.Policy{shape.Off, shape.Default} {
+		w := newWorld(t, policy)
+		s := w.dial(t, nil)
+		p := s.Params()
+		if len(p.Addresses) != 1 || p.Addresses[0].Addr() != clientAddr || len(p.Routes) != 2 || len(p.DNS) != 1 || p.MTU != tunnel.DefaultMTU {
+			t.Fatalf("params = %+v", p)
+		}
+		if s.Transport() != "mamba" {
+			t.Fatalf("transport = %q", s.Transport())
+		}
+		cliDev := testkit.NewDevice(4096)
+		go tunnel.Pump(context.Background(), cliDev, s)
+		defer cliDev.Close()
+		for i := range 100 {
+			cliDev.In <- testkit.UDP4(clientAddr, lanHost, tunnel.DefaultMTU, uint32(i+1))
+			got := recv(t, w.srvDev.Out)
+			if len(got) != tunnel.DefaultMTU || testkit.Tag(got) != uint32(i+1) {
+				t.Fatalf("up packet %d: %d bytes, tag %d", i, len(got), testkit.Tag(got))
+			}
+			w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, 60+i, uint32(i+1000))
+			got = recv(t, cliDev.Out)
+			if len(got) != 60+i || testkit.Tag(got) != uint32(i+1000) {
+				t.Fatalf("down packet %d: %d bytes, tag %d", i, len(got), testkit.Tag(got))
+			}
+		}
+	}
+}
+
+func TestFirstPacketRidesInTheHandshake(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	early := testkit.UDP4(clientAddr, lanHost, 200, 77)
+	w.dial(t, early)
+	got := recv(t, w.srvDev.Out)
+	if testkit.Tag(got) != 77 || len(got) != 200 {
+		t.Fatalf("early packet: %d bytes, tag %d", len(got), testkit.Tag(got))
+	}
+}
+
+// udpSpy is a client-side socket that records what it sends, to test what
+// a server does with a copy.
+func sendRaw(t *testing.T, to net.Addr, msgs ...[]byte) *net.UDPConn {
+	t.Helper()
+	c, err := net.DialUDP("udp", nil, to.(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	for _, m := range msgs {
+		c.Write(m)
+	}
+	return c
+}
+
+func expectSilence(t *testing.T, c *net.UDPConn) {
+	t.Helper()
+	c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	buf := make([]byte, 2048)
+	if n, err := c.Read(buf); err == nil {
+		t.Fatalf("server answered with %d bytes", n)
+	}
+}
+
+func TestServerIsSilentToStrangers(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	// Garbage, of the size of a message 1 and of a data packet.
+	c := sendRaw(t, w.srv.Addr(), make([]byte, msg1Min+40), make([]byte, 60))
+	expectSilence(t, c)
+	// A real message 1 from a key the server does not know.
+	strangerKey, _, _ := GenerateKey()
+	s := &clientSession{server: w.srvPub, srvMac: newMacKey(w.srvPub)}
+	s.me, _ = dhKey(strangerKey)
+	_, msg, _, err := s.newInit(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Write(msg)
+	expectSilence(t, c)
+	// A message 1 meant for another server (wrong server key).
+	_, otherPub, _ := GenerateKey()
+	s = &clientSession{server: otherPub, srvMac: newMacKey(otherPub)}
+	s.me, _ = dhKey(w.cliKey)
+	_, msg, _, _ = s.newInit(nil)
+	c.Write(msg)
+	expectSilence(t, c)
+	if w.srv.Dropped() < 4 {
+		t.Fatalf("dropped = %d, want at least 4", w.srv.Dropped())
+	}
+	select {
+	case <-w.sessionsSeen:
+		t.Fatal("a session started")
+	default:
+	}
+}
+
+func TestReplayedHandshakeIsRefused(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	s := &clientSession{server: w.srvPub, srvMac: newMacKey(w.srvPub)}
+	s.me, _ = dhKey(w.cliKey)
+	s.myMac = newMacKey(w.cliPub)
+	early := testkit.UDP4(clientAddr, lanHost, 100, 5)
+	_, msg, _, _ := s.newInit(early)
+	c := sendRaw(t, w.srv.Addr(), msg)
+	buf := make([]byte, 2048)
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Read(buf); err != nil {
+		t.Fatalf("no message 2: %v", err)
+	}
+	recv(t, w.srvDev.Out)
+	// The same message again, from another address: an attacker who
+	// recorded it.
+	c2 := sendRaw(t, w.srv.Addr(), msg)
+	expectSilence(t, c2)
+	select {
+	case p := <-w.srvDev.Out:
+		t.Fatalf("replayed early packet delivered, tag %d", testkit.Tag(p))
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestOldTimestampKeepsEarlyPacketOut(t *testing.T) {
+	// The server forgets timestamps when it restarts. A message 1 from
+	// more than FreshFor ago still brings the session up, but its IP
+	// packet is not passed on.
+	freshFor = time.Nanosecond
+	w := newWorld(t, shape.Off)
+	freshFor = FreshFor
+	w.dial(t, testkit.UDP4(clientAddr, lanHost, 100, 9))
+	select {
+	case p := <-w.srvDev.Out:
+		t.Fatalf("stale early packet delivered, tag %d", testkit.Tag(p))
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestRekeyAndRoaming(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	rekeyAfter = 1500 * time.Millisecond
+	s := w.dial(t, nil).(*clientSession)
+	rekeyAfter = RekeyAfter
+	cliDev := testkit.NewDevice(4096)
+	go tunnel.Pump(context.Background(), cliDev, s)
+	defer cliDev.Close()
+	first := s.cur.Load()
+	deadline := time.Now().Add(6 * time.Second)
+	for s.cur.Load() == first && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if s.cur.Load() == first {
+		t.Fatal("no rekey")
+	}
+	for i := range 5 {
+		cliDev.In <- testkit.UDP4(clientAddr, lanHost, 100, uint32(i+1))
+		if got := recv(t, w.srvDev.Out); testkit.Tag(got) != uint32(i+1) {
+			t.Fatalf("after rekey: tag %d", testkit.Tag(got))
+		}
+		w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, 100, uint32(i+50))
+		if got := recv(t, cliDev.Out); testkit.Tag(got) != uint32(i+50) {
+			t.Fatalf("after rekey down: tag %d", testkit.Tag(got))
+		}
+	}
+
+	// The client moves to a new address: same keys, a packet from a new
+	// socket. The server must accept it and answer there.
+	nc, err := net.DialUDP("udp", nil, w.srv.Addr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	k := s.cur.Load()
+	nc.Write(k.seal(nil, atomic.AddUint64(&k.sendCtr, 1)-1, testkit.UDP4(clientAddr, lanHost, 100, 300)))
+	if got := recv(t, w.srvDev.Out); testkit.Tag(got) != 300 {
+		t.Fatalf("after roaming: tag %d", testkit.Tag(got))
+	}
+	w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, 100, 301)
+	buf := make([]byte, 2048)
+	nc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	n, err := nc.Read(buf)
+	if err != nil {
+		t.Fatalf("nothing at the new address: %v", err)
+	}
+	pt, err := k.recv.Decrypt(nil, decodeCounter(0, false, binary.BigEndian.Uint32(buf)), buf[:HeaderSize], buf[HeaderSize:n])
+	if err != nil || testkit.Tag(pt) != 301 {
+		t.Fatalf("after roaming down: err %v", err)
+	}
+}
+
+func TestSpoofedSourceIsDropped(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	s := w.dial(t, nil)
+	s.WritePacket(testkit.UDP4(netip.MustParseAddr("10.99.0.9"), lanHost, 100, 1))
+	s.WritePacket(testkit.UDP4(clientAddr, lanHost, 100, 2))
+	if got := recv(t, w.srvDev.Out); testkit.Tag(got) != 2 {
+		t.Fatalf("tag %d came through", testkit.Tag(got))
+	}
+}
+
+func TestDecodeCounter(t *testing.T) {
+	cases := []struct {
+		largest uint64
+		any     bool
+		low     uint32
+		want    uint64
+	}{
+		{0, false, 0, 0},
+		{0, true, 1, 1},
+		{0xffff_fff0, true, 5, 0x1_0000_0005},
+		{0x1_0000_0005, true, 0xffff_fff0, 0xffff_fff0},
+		{0x5_0000_0000, true, 0x10, 0x5_0000_0010},
+	}
+	for _, c := range cases {
+		if got := decodeCounter(c.largest, c.any, c.low); got != c.want {
+			t.Errorf("decode(%#x, %#x) = %#x, want %#x", c.largest, c.low, got, c.want)
+		}
+	}
+}
+
+func TestWindow(t *testing.T) {
+	var w window
+	for _, n := range []uint64{0, 1, 5, 3, 3000} {
+		if !w.fresh(n) {
+			t.Fatalf("%d not fresh", n)
+		}
+		w.accept(n)
+	}
+	for _, n := range []uint64{0, 1, 5, 3000, 3000 - windowSize} {
+		if w.fresh(n) {
+			t.Fatalf("%d fresh again", n)
+		}
+	}
+	if !w.fresh(2999) || !w.fresh(3000-windowSize+1) {
+		t.Fatal("recent counters refused")
+	}
+}
+
+func TestOverhead(t *testing.T) {
+	// A data packet is exactly 20 bytes longer than what it carries.
+	w := newWorld(t, shape.Off)
+	k := w.dial(t, nil).(*clientSession).cur.Load()
+	pkt := k.seal(nil, 7, make([]byte, 1000))
+	if len(pkt) != 1000+Overhead || Overhead != 20 {
+		t.Fatalf("data packet %d bytes for 1000", len(pkt))
+	}
+}

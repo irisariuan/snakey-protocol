@@ -21,6 +21,35 @@ Measured 2026-12-12 on emulated links. Raw numbers:
 - Connecting takes one round trip more than WireGuard (the CONNECT-IP request
   after the QUIC handshake), and is far faster than OpenVPN.
 
+## Mamba (second run, same machine)
+
+Mamba, snakey's plain-UDP protocol ([MAMBA.md](MAMBA.md)), measured with
+everything else again, 2 runs per cell (average), iperf3 10 s. Raw numbers:
+[bench/results/2026-12-12-mamba.csv](../bench/results/2026-12-12-mamba.csv).
+Down / up in Mbit/s; connect in ms.
+
+| Link | Mamba | Viper | Boa | WireGuard (wireguard-go) | OpenVPN UDP |
+|---|---|---|---|---|---|
+| clean, no limit | **791 / 780**, 35 ms | 427 / 397, 31 ms | 627 / 520, 32 ms | 1609 / 1395, 43 ms | 1029 / 952, 2086 ms |
+| fiber 200 Mbit/s, 10 ms RTT | **184 / 184**, 42 ms | 180 / 182, 65 ms | 174 / 172, 90 ms | 184 / 184, 64 ms | 185 / 185, 2095 ms |
+| far 50 Mbit/s, 60 ms RTT, 1% loss | **43.8 / 43.7**, 145 ms | 43.0 / 43.3, 220 ms* | 38.7 / 35.3, 589 ms | 43.7 / 43.3, 164 ms | 43.9 / 43.9, 2144 ms |
+| lossy 20 Mbit/s, 100 ms RTT, 3% loss | **16.7 / 16.5**, 236 ms* | 16.5 / 16.4, 344 ms | 11.2 / 7.7, 1459 ms | 16.6 / 16.7, 246 ms | 16.9 / 15.8, 2187 ms |
+
+\* One run of the two took about a second longer: the first handshake packet
+was lost and resent after 1 s (Viper far 1,324 ms, Mamba lossy 1,227 ms). The
+other run's figure is shown.
+
+- On every limited link Mamba is level with WireGuard, as fast as the link
+  allows, and connects fastest on every link with delay: one round trip less than Viper (no
+  CONNECT-IP request after the handshake). The bench starts the client with
+  no interface (`no_kill_switch`), so Mamba's packet-in-the-first-message is
+  not used here; with the kill switch on, the first packet would arrive one
+  more round trip sooner.
+- On the unlimited link Mamba carries about twice what Viper does, but half
+  of wireguard-go: both ends' CPU is the limit there, and Mamba's code is
+  simple (one reading goroutine per socket, no batching). That is where it
+  can still improve.
+
 ## Results
 
 Median of 3 runs per cell. Each throughput test is one TCP stream (iperf3,

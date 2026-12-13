@@ -93,3 +93,26 @@ func (v *deviceView) Write(b []byte) (int, error) { return v.h.dev.Write(b) }
 
 // Close does nothing: the interface belongs to the runner.
 func (v *deviceView) Close() error { return nil }
+
+// newest takes every packet queued so far and returns a copy of the last
+// one, or nil. The older ones are dropped, as view would drop them: the
+// newest is the one most likely still wanted (a connection attempt or a
+// name lookup the user is waiting on).
+func (h *heldDevice) newest() []byte {
+	var last []byte
+	for {
+		select {
+		case p, ok := <-h.pkts:
+			if !ok {
+				return last
+			}
+			if len(p) > 0 && (p[0]>>4 == 4 || p[0]>>4 == 6) {
+				last = append(last[:0], p...)
+			}
+			h.pool.Put(p)
+			continue
+		default:
+		}
+		return last
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/mamba"
 )
 
 // answers joins wizard answers, one per line.
@@ -58,6 +59,9 @@ func TestSetupServerThenClient(t *testing.T) {
 		"",                 // transports: both
 		"",                 // UDP port 443
 		"home.example.com", // name for the fast path
+		"",                 // offer Mamba: yes
+		"443",              // refused: Viper's port
+		"",                 // Mamba port 7443
 		"",                 // WebSocket front: Cloudflare Tunnel or CDN
 		"",                 // local port 8443
 		"tunnel.example.com",
@@ -91,12 +95,29 @@ func TestSetupServerThenClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	serverPin, _ := auth.IdentityPin(sid)
+	if sc.MambaListen != ":7443" {
+		t.Fatalf("mamba_listen = %q", sc.MambaListen)
+	}
+	smk, err := mamba.ParseKey(sc.MambaKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	smPub, _ := mamba.PublicKey(smk)
 
 	// The device made on the server: its files must agree with the server.
 	lc, lpin := loadClient(t, filepath.Join(sdir, "devices", "laptop", "client.json"))
 	if lpin != sc.Devices[0].Pin || lc.ServerPin != serverPin || lc.QUIC.KnockKey != sc.KnockKey ||
 		lc.QUIC.Addr != "home.example.com:443" || lc.WS.URL != "wss://tunnel.example.com"+sc.WSPath || lc.WS.PinOuter {
 		t.Fatalf("laptop config does not match the server: %+v", lc)
+	}
+	lmk, err := mamba.ParseKey(lc.Mamba.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lmPub, _ := mamba.PublicKey(lmk)
+	if lc.Mamba.Addr != "home.example.com:7443" || lc.Mamba.ServerKey != smPub.String() || sc.Devices[0].MambaKey != lmPub.String() ||
+		strings.Join(lc.Transports, ",") != "mamba,quic,ws" {
+		t.Fatalf("laptop Mamba config does not match the server: %+v %+v", lc.Mamba, lc.Transports)
 	}
 	// Secrets must not be readable by others.
 	for _, f := range []string{"server.key", serverFile, "devices/laptop/laptop.key", "devices/laptop/client.json"} {
@@ -126,7 +147,7 @@ func TestSetupServerThenClient(t *testing.T) {
 		"phone",
 		"snakey-invite:broken", // refused
 		inv,
-		"2", // WebSocket only
+		"2", // Boa (WebSocket) only
 		"",  // routes from the server
 		"",  // kill switch on
 	), &cout, cdir)
@@ -141,14 +162,22 @@ func TestSetupServerThenClient(t *testing.T) {
 	if got := pinRE.FindString(cout.String()); got != ppin {
 		t.Fatalf("the wizard printed pin %q, the key's pin is %s", got, ppin)
 	}
+	pmk, err := mamba.ParseKey(pc.Mamba.Key)
+	if err != nil || pc.Mamba.ServerKey != smPub.String() {
+		t.Fatalf("phone Mamba config: %+v", pc.Mamba)
+	}
+	pmPub, _ := mamba.PublicKey(pmk)
+	if !strings.Contains(cout.String(), pmPub.String()) {
+		t.Fatal("the wizard did not print the Mamba key")
+	}
 
 	// The server allows it by pin, lists it, then removes it.
 	var dout bytes.Buffer
-	if err := runDevice(answers("not-a-pin", sc.Devices[0].Pin, ppin), &dout, "add", sdir, "phone"); err != nil {
+	if err := runDevice(answers("not-a-pin", sc.Devices[0].Pin, ppin, "bad", lmPub.String(), pmPub.String()), &dout, "add", sdir, "phone"); err != nil {
 		t.Fatalf("%v\n%s", err, dout.String())
 	}
 	sc = loadServer(t, sdir)
-	if len(sc.Devices) != 2 || sc.Devices[1].Pin != ppin || sc.Devices[1].Addresses[0].String() != "10.99.0.3" {
+	if len(sc.Devices) != 2 || sc.Devices[1].Pin != ppin || sc.Devices[1].MambaKey != pmPub.String() || sc.Devices[1].Addresses[0].String() != "10.99.0.3" {
 		t.Fatalf("after add: %+v", sc.Devices)
 	}
 	if _, err := os.Stat(filepath.Join(sdir, "devices", "phone")); err == nil {
@@ -196,11 +225,11 @@ func TestSetupVariants(t *testing.T) {
 	// Fast path only, no devices yet, then a device by hand without an invite.
 	dir = filepath.Join(t.TempDir(), "b")
 	out.Reset()
-	if err := runSetup(answers("2", "4433", "home.example.com", "", "3", "", ""), &out, dir); err != nil {
+	if err := runSetup(answers("2", "4433", "home.example.com", "n", "", "3", "", ""), &out, dir); err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
 	sc = loadServer(t, dir)
-	if sc.WSListen != "" || sc.QUICListen != ":4433" || len(sc.Devices) != 0 || len(sc.Routes) != 0 {
+	if sc.WSListen != "" || sc.QUICListen != ":4433" || sc.MambaListen != "" || len(sc.Devices) != 0 || len(sc.Routes) != 0 {
 		t.Fatalf("%+v", sc)
 	}
 	sid, _ := sc.Identity.load(dir)

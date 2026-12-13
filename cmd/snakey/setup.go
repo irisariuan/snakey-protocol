@@ -13,10 +13,13 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/mamba"
+	"github.com/irisariuan/snakey-protocol/snakey/transport"
 )
 
 // wizard asks questions on out and reads answers from in.
@@ -146,6 +149,8 @@ func randomPath() (string, error) {
 type endpoints struct {
 	// QUICAddr is the host:port devices dial for the fast path.
 	QUICAddr string `json:"quic_addr,omitempty"`
+	// MambaAddr is the host:port devices dial for Mamba.
+	MambaAddr string `json:"mamba_addr,omitempty"`
 	// WSURL is the WebSocket URL devices dial.
 	WSURL string `json:"ws_url,omitempty"`
 	// PinOuter is set when the WebSocket's outer TLS uses the server's
@@ -205,10 +210,25 @@ func setup(args []string) error {
 const invitePrefix = "snakey-invite:"
 
 type invite struct {
-	Version   int       `json:"v"`
-	ServerPin string    `json:"server_pin"`
-	KnockKey  string    `json:"knock_key,omitempty"`
+	Version   int    `json:"v"`
+	ServerPin string `json:"server_pin"`
+	KnockKey  string `json:"knock_key,omitempty"`
+	// MambaKey is the server's Mamba public key.
+	MambaKey  string    `json:"mamba_key,omitempty"`
 	Endpoints endpoints `json:"endpoints"`
+}
+
+// newInvite builds the invite of a server config.
+func newInvite(c *serverConfig, serverPin string, ep endpoints) invite {
+	i := invite{Version: 1, ServerPin: serverPin, KnockKey: c.KnockKey, Endpoints: ep}
+	if ep.MambaAddr != "" {
+		if k, err := mamba.ParseKey(c.MambaKey); err == nil {
+			if pub, err := mamba.PublicKey(k); err == nil {
+				i.MambaKey = pub.String()
+			}
+		}
+	}
+	return i
 }
 
 func (i invite) String() string {
@@ -232,8 +252,13 @@ func parseInvite(s string) (invite, error) {
 	if !auth.ValidPin(i.ServerPin) {
 		return i, errors.New("the invite has no valid server pin")
 	}
-	if i.Endpoints.QUICAddr == "" && i.Endpoints.WSURL == "" {
+	if i.Endpoints.QUICAddr == "" && i.Endpoints.WSURL == "" && i.Endpoints.MambaAddr == "" {
 		return i, errors.New("the invite names no way to reach the server")
+	}
+	if i.Endpoints.MambaAddr != "" {
+		if _, err := mamba.ParseKey(i.MambaKey); err != nil {
+			return i, errors.New("the invite has no valid Mamba key")
+		}
 	}
 	if i.Endpoints.QUICAddr != "" {
 		if _, err := auth.ParseKnockKey(i.KnockKey); err != nil {
@@ -291,26 +316,17 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 	if ep.WSURL != "" {
 		cc.WS = &wsClientConfig{URL: ep.WSURL, PinOuter: ep.PinOuter}
 	}
-	switch {
-	case cc.QUIC != nil && cc.WS != nil:
-		def := 0
-		if len(ep.Order) == 1 && ep.Order[0] == "ws" {
-			def = 1
-		}
-		w.say("")
-		i, err := w.choose("This server offers two ways in. Which should this device use?", []string{
-			"Fast UDP first, WebSocket if UDP does not work",
-			"WebSocket only (slower; this device never contacts the server's own address)",
-			"Fast UDP only",
-		}, def)
+	var mambaPub string
+	if ep.MambaAddr != "" {
+		priv, pub, err := mamba.GenerateKey()
 		if err != nil {
 			return err
 		}
-		cc.Transports = [][]string{{"quic", "ws"}, {"ws"}, {"quic"}}[i]
-	case cc.QUIC != nil:
-		cc.Transports = []string{"quic"}
-	default:
-		cc.Transports = []string{"ws"}
+		cc.Mamba = &mambaClientConfig{Addr: ep.MambaAddr, ServerKey: inv.MambaKey, Key: priv.String()}
+		mambaPub = pub.String()
+	}
+	if cc.Transports, err = chooseTransports(w, cc, ep.Order); err != nil {
+		return err
 	}
 	w.say("")
 	routes, err := w.yesNo("Let the server decide which traffic goes through the tunnel?", true)
@@ -354,12 +370,63 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 	w.say("     snakey device add -name %s", name)
 	w.say("   and when it asks for the pin, paste:")
 	w.say("     %s", pin)
+	if mambaPub != "" {
+		w.say("   and when it asks for the Mamba key, paste:")
+		w.say("     %s", mambaPub)
+	}
 	w.say("   then restart the server.")
 	w.say("2. Here, connect (as root, it creates a network interface):")
 	w.say("     snakey client -config %s", filepath.Join(dir, "client.json"))
 	w.say("")
 	w.say("Until step 1 is done the server refuses this device.")
 	return nil
+}
+
+// chooseTransports asks which of the offered protocols a device uses. The
+// first choice tries them all, fastest first; the others pick one.
+func chooseTransports(w *wizard, cc clientConfig, order []string) ([]string, error) {
+	var all []string
+	for _, n := range []string{"mamba", "quic", "ws"} {
+		if n == "mamba" && cc.Mamba != nil || n == "quic" && cc.QUIC != nil || n == "ws" && cc.WS != nil {
+			all = append(all, n)
+		}
+	}
+	if len(all) == 1 {
+		return all, nil
+	}
+	label := map[string]string{
+		"mamba": "Mamba only (plain UDP, smallest overhead)",
+		"quic":  "Viper only (HTTP/3 over UDP)",
+		"ws":    "Boa only (WebSocket; slower; behind a CDN this device never contacts the server's own address)",
+	}
+	var names []string
+	for _, n := range all {
+		names = append(names, transport.ProtocolName(n))
+	}
+	opts := []string{"All of them, in this order: " + strings.Join(names, ", then ")}
+	choices := [][]string{all}
+	// Boa first among the single choices: it is the one picked to stay
+	// hidden.
+	for _, n := range []string{"ws", "mamba", "quic"} {
+		if slices.Contains(all, n) {
+			opts = append(opts, label[n])
+			choices = append(choices, []string{n})
+		}
+	}
+	def := 0
+	if len(order) == 1 {
+		for i, c := range choices {
+			if i > 0 && c[0] == order[0] {
+				def = i
+			}
+		}
+	}
+	w.say("")
+	i, err := w.choose(fmt.Sprintf("This server offers %d ways in. Which should this device use?", len(all)), opts, def)
+	if err != nil {
+		return nil, err
+	}
+	return choices[i], nil
 }
 
 // askServerDetails is the long way round for a device without an invite.
@@ -466,6 +533,36 @@ func runSetup(in io.Reader, out io.Writer, dir string) error {
 		}
 		c.KnockKey = knock.String()
 	}
+	useMamba := false
+	if mode != 2 {
+		w.say("Mamba is a second UDP protocol: the smallest overhead per packet (20 bytes),")
+		w.say("and a device's first packet already carries data. It has its own keys and port.")
+		if useMamba, err = w.yesNo("Offer Mamba too?", true); err != nil {
+			return err
+		}
+	}
+	if useMamba {
+		port, err := w.askValid("UDP port for Mamba", "7443", func(s string) error {
+			if err := checkPort(s); err != nil {
+				return err
+			}
+			if c.QUICListen == ":"+s {
+				return errors.New("Viper already uses that UDP port")
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		host, _, _ := net.SplitHostPort(ep.QUICAddr)
+		c.MambaListen = ":" + port
+		ep.MambaAddr = net.JoinHostPort(host, port)
+		priv, _, err := mamba.GenerateKey()
+		if err != nil {
+			return err
+		}
+		c.MambaKey = priv.String()
+	}
 	if useWS {
 		front, err := w.choose("What is in front of the WebSocket?", []string{
 			"A Cloudflare Tunnel or another CDN (hides this server's address)",
@@ -524,6 +621,9 @@ func runSetup(in io.Reader, out io.Writer, dir string) error {
 		ep.Order = []string{"quic"}
 	default:
 		ep.Order = []string{"ws"}
+	}
+	if useMamba && ep.Order[0] != "ws" {
+		ep.Order = append([]string{"mamba"}, ep.Order...)
 	}
 
 	// 2. Addresses.
@@ -657,6 +757,10 @@ func runSetup(in io.Reader, out io.Writer, dir string) error {
 		w.say("  %d. Let UDP port %s in through the firewall, and forward it if the server is behind a router.", n, c.QUICListen[1:])
 		n++
 	}
+	if useMamba {
+		w.say("  %d. Let UDP port %s (Mamba) in through the firewall, and forward it if the server is behind a router.", n, c.MambaListen[1:])
+		n++
+	}
 	if useWS && !c.WSTLS {
 		w.say("  %d. Point the tunnel or CDN host name at http://%s", n, c.WSListen)
 		w.say("     (WebSockets must be allowed; nothing has to be opened on the firewall for a Cloudflare Tunnel).")
@@ -685,7 +789,7 @@ func runSetup(in io.Reader, out io.Writer, dir string) error {
 	w.say("")
 	w.say("Invite (keep it private: it lets a device find and knock on this server,")
 	w.say("but a device still needs its key allowed with snakey device add):")
-	w.say("%s", invite{Version: 1, ServerPin: serverPin, KnockKey: c.KnockKey, Endpoints: ep})
+	w.say("%s", newInvite(&c, serverPin, ep))
 	return nil
 }
 
@@ -753,7 +857,26 @@ func enroll(w *wizard, dir string, c *serverConfig, ep endpoints, serverPin, nam
 	if pin != "" {
 		// The device made its own key and config with snakey setup
 		// client; the server only needs to list it.
-		c.Devices = append(c.Devices, deviceConfig{Name: name, Pin: pin, Addresses: []netip.Addr{addr}})
+		var mk string
+		if c.MambaKey != "" {
+			if mk, err = w.askValid(fmt.Sprintf("  Mamba key of %s (printed by snakey setup client; Enter if it has none)", name), "", func(s string) error {
+				if s == "" {
+					return nil
+				}
+				if _, err := mamba.ParseKey(s); err != nil {
+					return errors.New("a Mamba key is 44 characters of base64, printed by snakey setup client")
+				}
+				for _, d := range c.Devices {
+					if d.MambaKey == s {
+						return fmt.Errorf("device %q already has that key", d.Name)
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		c.Devices = append(c.Devices, deviceConfig{Name: name, Pin: pin, MambaKey: mk, Addresses: []netip.Addr{addr}})
 		w.say("  %s: allowed, address %s", name, addr)
 		return nil
 	}
@@ -782,10 +905,19 @@ func enroll(w *wizard, dir string, c *serverConfig, ep endpoints, serverPin, nam
 	if ep.WSURL != "" {
 		cc.WS = &wsClientConfig{URL: ep.WSURL, PinOuter: ep.PinOuter}
 	}
+	var mambaPub string
+	if ep.MambaAddr != "" && c.MambaKey != "" {
+		priv, pub, err := mamba.GenerateKey()
+		if err != nil {
+			return err
+		}
+		cc.Mamba = &mambaClientConfig{Addr: ep.MambaAddr, ServerKey: newInvite(c, serverPin, ep).MambaKey, Key: priv.String()}
+		mambaPub = pub.String()
+	}
 	if err := writeJSON(filepath.Join(devDir, "client.json"), cc, 0o600); err != nil {
 		return err
 	}
-	c.Devices = append(c.Devices, deviceConfig{Name: name, Pin: pin, Addresses: []netip.Addr{addr}})
+	c.Devices = append(c.Devices, deviceConfig{Name: name, Pin: pin, MambaKey: mambaPub, Addresses: []netip.Addr{addr}})
 	w.say("  %s: address %s, key and config written to %s", name, addr, devDir)
 	return nil
 }
@@ -831,7 +963,7 @@ func runDevice(in io.Reader, out io.Writer, verb, dir, name string) error {
 		if err != nil {
 			return err
 		}
-		w.say("%s", invite{Version: 1, ServerPin: serverPin, KnockKey: c.KnockKey, Endpoints: ep})
+		w.say("%s", newInvite(&c, serverPin, ep))
 		return nil
 	case "add":
 		var ep endpoints

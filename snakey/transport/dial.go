@@ -8,21 +8,47 @@ import (
 	"time"
 
 	"github.com/irisariuan/snakey-protocol/snakey/cdn"
+	"github.com/irisariuan/snakey-protocol/snakey/mamba"
 	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
 )
 
 // Target is one way to reach a server. Exactly one field is set.
+//
+// The protocols are named after snakes: Fast is Viper (HTTP/3 with
+// CONNECT-IP over QUIC), WS is Boa (WebSocket over TLS, through a CDN if
+// needed), Mamba is Mamba (Noise over plain UDP).
 type Target struct {
-	Fast *FastTarget
-	WS   *cdn.Target
+	Fast  *FastTarget
+	WS    *cdn.Target
+	Mamba *mamba.Target
 }
 
-// Name returns "quic" or "ws".
+// Name returns the protocol's config name: "quic", "ws" or "mamba".
 func (t Target) Name() string {
-	if t.Fast != nil {
+	switch {
+	case t.Fast != nil:
 		return "quic"
+	case t.Mamba != nil:
+		return "mamba"
 	}
 	return "ws"
+}
+
+// Protocol returns the protocol's snake name: Viper, Boa or Mamba.
+func (t Target) Protocol() string { return ProtocolName(t.Name()) }
+
+// ProtocolName maps a transport's config name ("quic", "ws", "mamba")
+// to its snake name. Unknown names come back as they are.
+func ProtocolName(transport string) string {
+	switch transport {
+	case "quic":
+		return "Viper"
+	case "ws":
+		return "Boa"
+	case "mamba":
+		return "Mamba"
+	}
+	return transport
 }
 
 // DefaultAttemptTimeout bounds one attempt in Dial. The fast path fails
@@ -56,6 +82,8 @@ func Dial(ctx context.Context, targets []Target, d *tunnel.Dialer, attempt time.
 			s, err = DialFast(actx, *t.Fast, d)
 		case t.WS != nil:
 			s, err = cdn.Dial(actx, *t.WS, d)
+		case t.Mamba != nil:
+			s, err = mamba.Dial(actx, *t.Mamba, d)
 		default:
 			err = errors.New("empty target")
 		}
@@ -63,8 +91,8 @@ func Dial(ctx context.Context, targets []Target, d *tunnel.Dialer, attempt time.
 		if err == nil {
 			return s, nil
 		}
-		log.Info("transport failed", "transport", t.Name(), "err", err)
-		errs = append(errs, fmt.Errorf("%s: %w", t.Name(), err))
+		log.Info("transport failed", "transport", t.Name(), "protocol", t.Protocol(), "err", err)
+		errs = append(errs, fmt.Errorf("%s (%s): %w", t.Protocol(), t.Name(), err))
 		if ctx.Err() != nil {
 			break
 		}

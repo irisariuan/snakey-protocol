@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -341,5 +342,34 @@ func TestOverhead(t *testing.T) {
 	pkt := k.seal(nil, 7, make([]byte, 1000))
 	if len(pkt) != 1000+Overhead || Overhead != 20 {
 		t.Fatalf("data packet %d bytes for 1000", len(pkt))
+	}
+}
+
+func TestControlAndLookupAreUsed(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	var controlled, looked atomic.Int32
+	d := &tunnel.Dialer{Shape: w.policy,
+		Control: func(network, _ string, _ syscall.RawConn) error {
+			if network[:3] == "udp" {
+				controlled.Add(1)
+			}
+			return nil
+		},
+		Lookup: func(context.Context, string) ([]netip.Addr, error) {
+			looked.Add(1)
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		}}
+	tg := w.target()
+	_, port, _ := net.SplitHostPort(tg.Addr)
+	tg.Addr = net.JoinHostPort("snakey.test", port)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s, err := Dial(ctx, tg, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if controlled.Load() == 0 || looked.Load() == 0 {
+		t.Fatalf("Control called %d times, Lookup %d times", controlled.Load(), looked.Load())
 	}
 }

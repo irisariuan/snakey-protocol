@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -50,7 +52,22 @@ func TestDialFallsBackAndReplacesSession(t *testing.T) {
 	dead, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	defer dead.Close()
 
-	d := &tunnel.Dialer{Identity: clientID, ServerPin: serverPin, Shape: shape.Default}
+	var mu sync.Mutex
+	controlled := map[string]int{}
+	d := &tunnel.Dialer{Identity: clientID, ServerPin: serverPin, Shape: shape.Default,
+		Control: func(network, _ string, _ syscall.RawConn) error {
+			mu.Lock()
+			controlled[network[:3]]++
+			mu.Unlock()
+			return nil
+		}}
+	defer func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if controlled["udp"] == 0 || controlled["tcp"] == 0 {
+			t.Errorf("Control saw %v, want both the fast path's UDP and the WebSocket's TCP sockets", controlled)
+		}
+	}()
 	ws := Target{WS: &cdn.Target{URL: "ws" + strings.TrimPrefix(hs.URL, "http") + "/p"}}
 	blocked := Target{Fast: &FastTarget{Addr: dead.LocalAddr().String(), Knock: knock}}
 	open := Target{Fast: &FastTarget{Addr: fast.Addr().String(), Knock: knock}}

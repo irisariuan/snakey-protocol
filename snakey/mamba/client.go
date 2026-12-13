@@ -88,7 +88,7 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 			continue
 		}
 		raddr := netip.AddrPortFrom(a, uint16(pn))
-		conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(raddr))
+		conn, err := d.DialUDP(ctx, raddr)
 		if err != nil {
 			lastErr = err
 			continue

@@ -134,6 +134,10 @@ type Book struct {
 	byID    map[string]*Grant
 	byPin   map[string]*Grant
 	byMamba map[mamba.Key]*Grant
+	// dropped are passes removed inside Issue, Renew or List (expired or
+	// replaced) whose sessions must still be closed: Sweep hands them
+	// out.
+	dropped []Grant
 }
 
 // NewBook returns an empty book.
@@ -170,6 +174,7 @@ func (b *Book) SetNetworks(n []netip.Prefix) {
 //
 // If the same issuer already holds a pass for the same keys, that pass is
 // replaced: an app asking again after losing its token gets a fresh one.
+// The replaced pass's session must be closed: Sweep returns it.
 func (b *Book) Issue(issuer auth.Device, params tunnel.Params, req Request) (Grant, error) {
 	if !auth.ValidPin(req.Pin) {
 		return Grant{}, ErrBadPin
@@ -198,12 +203,14 @@ func (b *Book) Issue(issuer auth.Device, params tunnel.Params, req Request) (Gra
 			return Grant{}, ErrKeyInUse
 		}
 		b.removeLocked(old)
+		b.dropped = append(b.dropped, old.copy())
 	}
 	if old, ok := b.byMamba[mk]; ok && mk != (mamba.Key{}) {
 		if old.Issuer != issuer.Name {
 			return Grant{}, ErrKeyInUse
 		}
 		b.removeLocked(old)
+		b.dropped = append(b.dropped, old.copy())
 	}
 	n := 0
 	for _, g := range b.byID {
@@ -227,7 +234,15 @@ func (b *Book) Issue(issuer auth.Device, params tunnel.Params, req Request) (Gra
 		name = "guest"
 	}
 	if len(name) > 64 {
-		name = name[:64]
+		// Cut on a character boundary.
+		cut := 0
+		for i := range name {
+			if i > 64 {
+				break
+			}
+			cut = i
+		}
+		name = name[:cut]
 	}
 	g := &Grant{
 		ID:         id,
@@ -377,9 +392,10 @@ func (b *Book) MambaDevice(k mamba.Key) (auth.Device, bool) {
 	return g.Device(), true
 }
 
-// Params returns the session parameters of a guest device and marks its
-// pass used. Call it from the endpoint's Lookup for devices the fixed list
-// does not know.
+// Params returns the session parameters of a guest device. Call it from
+// the endpoint's Lookup for devices the fixed list does not know. The pass
+// is used once its session starts (Serve), so a setup that fails before
+// that does not use it up.
 //
 // A pass serves one session. Once used, Params answers again only while
 // that session is live (Mamba asks again when the guest re-handshakes or
@@ -393,7 +409,6 @@ func (b *Book) Params(dev auth.Device) (tunnel.Params, bool) {
 	if !ok || !g.valid(now) || dev != g.Device() || (g.Used && !g.Live) {
 		return tunnel.Params{}, false
 	}
-	g.Used = true
 	p := g.params
 	p.Addresses = slices.Clone(p.Addresses)
 	return p, true
@@ -425,8 +440,8 @@ func (b *Book) Serve(serve func(tunnel.Session) error, ended func(Grant)) func(t
 	}
 }
 
-// begin marks the pass that owns addrs live and returns its id ("" when
-// the addresses belong to no pass).
+// begin marks the pass that owns addrs used and live and returns its id
+// ("" when the addresses belong to no pass).
 func (b *Book) begin(addrs []netip.Prefix) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -434,7 +449,7 @@ func (b *Book) begin(addrs []netip.Prefix) string {
 		for _, a := range g.Addresses {
 			for _, x := range addrs {
 				if a.Addr() == x.Addr().Unmap() {
-					g.Live = true
+					g.Used, g.Live = true, true
 					return g.ID
 				}
 			}
@@ -443,24 +458,28 @@ func (b *Book) begin(addrs []netip.Prefix) string {
 	return ""
 }
 
-// Sweep removes passes that ended and returns them, so the caller can
-// close their sessions. Run calls it periodically.
+// Sweep removes passes that ended and returns them, with those Issue,
+// Renew or List removed since the last Sweep, so the caller can close
+// their sessions. Run calls it periodically; the pass service's Handler
+// after each request.
 func (b *Book) Sweep() []Grant {
 	now := b.cfg.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.sweepLocked(now)
+	b.sweepLocked(now)
+	out := b.dropped
+	b.dropped = nil
+	return out
 }
 
-func (b *Book) sweepLocked(now time.Time) []Grant {
-	var out []Grant
+// sweepLocked removes the passes that ended into b.dropped.
+func (b *Book) sweepLocked(now time.Time) {
 	for _, g := range b.byID {
 		if !g.valid(now) {
 			b.removeLocked(g)
-			out = append(out, g.copy())
+			b.dropped = append(b.dropped, g.copy())
 		}
 	}
-	return out
 }
 
 func (b *Book) removeLocked(g *Grant) {

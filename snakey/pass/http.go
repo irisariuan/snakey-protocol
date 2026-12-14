@@ -95,14 +95,10 @@ func Handler(b *Book, who Caller, ended func(Grant)) http.Handler {
 		if !readJSON(w, r, &req) {
 			return
 		}
-		// A pass that this one replaces must lose its session too.
-		var replaced []Grant
-		for _, g := range b.List(dev.Name) {
-			if g.Pin == req.Pin || (req.MambaKey != "" && g.MambaKey == req.MambaKey) {
-				replaced = append(replaced, g)
-			}
-		}
 		g, err := b.Issue(dev, params, req)
+		// A pass this one replaced, or one that expired meanwhile, must
+		// lose its session too.
+		endSwept(b, ended)
 		if err != nil {
 			code := http.StatusBadRequest
 			if errors.Is(err, ErrFull) || errors.Is(err, ErrTooMany) {
@@ -113,11 +109,6 @@ func Handler(b *Book, who Caller, ended func(Grant)) http.Handler {
 			}
 			writeErr(w, code, err.Error())
 			return
-		}
-		if ended != nil {
-			for _, o := range replaced {
-				ended(o)
-			}
 		}
 		writeJSON(w, Issued{ID: g.ID, Addresses: g.Addresses, UseBy: g.UseBy, LeaseSeconds: int(b.Lease() / time.Second)})
 	})
@@ -131,6 +122,7 @@ func Handler(b *Book, who Caller, ended func(Grant)) http.Handler {
 			return
 		}
 		ren := b.Renew(dev.Name, body.IDs)
+		endSwept(b, ended)
 		if ren == nil {
 			ren = []string{}
 		}
@@ -151,6 +143,15 @@ func Handler(b *Book, who Caller, ended func(Grant)) http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	return mux
+}
+
+// endSwept closes the sessions of passes that ended.
+func endSwept(b *Book, ended func(Grant)) {
+	for _, g := range b.Sweep() {
+		if ended != nil {
+			ended(g)
+		}
+	}
 }
 
 // Server is a running pass service.

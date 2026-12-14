@@ -391,6 +391,15 @@ TLS record overhead twice and, as [Xue et al.][xue2024] describe, a TLS
 handshake inside a tunnel is a recognisable pattern; start-of-connection
 padding ([§7](#7-traffic-shape-hardening)) is applied to it.
 
+### 6.6 Session setup
+
+- **0-RTT is off** at first. Every connect waits one round trip before data
+  flows, which removes 0-RTT replay risk; a tunnel lives for hours, so one saved
+  RTT matters little. QUIC connection migration keeps a session alive across
+  network changes without a new handshake.
+
+---
+
 ### 6.7 Passes — short-lived access issued by another device
 
 A device that the server already allows can ask the server for a **pass**: a
@@ -419,7 +428,8 @@ key. Package `snakey/pass`.
    issue. A pass serves **one session**: it ends the moment that session
    ends (the guest disconnects, or a second session replaces it), so a
    reconnect needs a new pass. (A Mamba re-handshake or address change
-   inside the running session is not a new session.) While the session
+   inside the running session is not a new session, and an attempt that
+   fails before its session starts does not use the pass.) While the session
    runs, the pass lives only while the issuer **renews** it at least every
    **2 minutes**. When renewal stops, or the issuer cancels it, the server ends
    the guest's session (`tunnel.Router.Kick`) and refuses it from then on.
@@ -432,15 +442,6 @@ Honest limits: the knock key travels in the token (it is shared by every
 device anyway, §6.4); passes live in the server's memory, so a server restart
 ends them all; the caller check trusts the source address, so the pass
 service must never be reachable from outside the tunnel.
-
-### 6.6 Session setup
-
-- **0-RTT is off** at first. Every connect waits one round trip before data
-  flows, which removes 0-RTT replay risk; a tunnel lives for hours, so one saved
-  RTT matters little. QUIC connection migration keeps a session alive across
-  network changes without a new handshake.
-
----
 
 ## 7. Traffic-shape hardening
 

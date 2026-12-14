@@ -125,19 +125,27 @@ func passIssue(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(tokenFor(&c, is).String())
+	t := tokenFor(&c, is, *mk != "")
+	if !*hold {
+		// Nothing renews the pass: it ends with its first lease, before
+		// the time to connect would.
+		if lease := time.Now().Add(time.Duration(is.LeaseSeconds) * time.Second).Unix(); is.LeaseSeconds > 0 && lease < t.UseBy {
+			t.UseBy = lease
+		}
+	}
+	fmt.Println(t.String())
 	if !*hold {
 		return nil
 	}
-	t := time.NewTicker(20 * time.Second)
-	defer t.Stop()
+	tick := time.NewTicker(20 * time.Second)
+	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			return cl.Cancel(cctx, is.ID)
-		case <-t.C:
+		case <-tick.C:
 			ren, err := cl.Renew(ctx, []string{is.ID})
 			if err != nil {
 				slog.Warn("renew failed", "err", err)
@@ -151,20 +159,23 @@ func passIssue(args []string) error {
 }
 
 // tokenFor builds a guest's token from the issuing device's own way of
-// reaching the server.
-func tokenFor(c *clientConfig, is pass.Issued) pass.Token {
+// reaching the server. Mamba is in it only when the pass was booked with
+// a Mamba key (mamba): the server knows no other key of the guest's.
+func tokenFor(c *clientConfig, is pass.Issued, mamba bool) pass.Token {
 	t := pass.Token{Version: 1, ID: is.ID, ServerPin: c.ServerPin, UseBy: is.UseBy.Unix()}
 	if c.QUIC != nil {
 		t.QUICAddr, t.QUICServerName, t.KnockKey = c.QUIC.Addr, c.QUIC.ServerName, c.QUIC.KnockKey
 	}
-	if c.Mamba != nil {
+	if c.Mamba != nil && mamba {
 		t.MambaAddr, t.MambaKey = c.Mamba.Addr, c.Mamba.ServerKey
 	}
 	if c.WS != nil {
 		t.WSURL, t.PinOuter = c.WS.URL, c.WS.PinOuter
 	}
 	for _, n := range c.Transports {
-		t.Order = append(t.Order, transportName(n))
+		if n := transportName(n); n != "mamba" || t.MambaAddr != "" {
+			t.Order = append(t.Order, n)
+		}
 	}
 	return t
 }

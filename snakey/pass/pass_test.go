@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
 	"github.com/irisariuan/snakey-protocol/snakey/mamba"
@@ -111,6 +112,7 @@ func TestIssueUseRenewExpire(t *testing.T) {
 	if !ok || p.Addresses[0] != g.Addresses[0] || p.Routes[0] != routerParams.Routes[0] || p.DNS[0] != routerParams.DNS[0] {
 		t.Fatalf("params %+v", p)
 	}
+	b.begin(p.Addresses) // its session started (Serve)
 	for i := 0; i < 10; i++ {
 		c.add(time.Minute)
 		b.Renew("router", []string{g.ID})
@@ -338,20 +340,56 @@ func TestOneSessionPerPass(t *testing.T) {
 	if _, ok := b.Params(dev); ok {
 		t.Fatal("second session allowed")
 	}
-	// Used but never served (a handshake that failed after the lookup):
-	// no second session either.
-	g2, _ := b.Issue(router, routerParams, Request{Pin: guest})
+	// A lookup whose setup failed before the session started (Viper
+	// proxy setup, Boa params frame) does not use the pass up.
+	b.Issue(router, routerParams, Request{Pin: guest})
 	dev, _ = b.Device(guest)
 	b.Params(dev)
-	if _, ok := b.Params(dev); ok {
-		t.Fatal("used pass allowed a second session")
+	if _, ok := b.Params(dev); !ok {
+		t.Fatal("a failed setup used the pass up")
 	}
-	_ = g2
 	// A fixed device's session passes through.
 	called := false
 	b.Serve(func(tunnel.Session) error { called = true; return nil }, nil)(fakeSession{p: routerParams})
 	if !called {
 		t.Fatal("fixed device not served")
+	}
+}
+
+// Passes removed inside Issue (replaced) or Renew/List (expired) are
+// still handed to Sweep, so their sessions get closed.
+func TestSweepReportsDropped(t *testing.T) {
+	c := &clock{t: time.Unix(1_800_000_000, 0)}
+	b := newBook(c)
+	guest, other := pin(t), pin(t)
+	g1, _ := b.Issue(router, routerParams, Request{Pin: guest})
+	g2, err := b.Issue(router, routerParams, Request{Pin: guest}) // replaces g1
+	if err != nil || g2.ID == g1.ID {
+		t.Fatal(err)
+	}
+	if got := b.Sweep(); len(got) != 1 || got[0].ID != g1.ID {
+		t.Fatalf("replaced: %v", got)
+	}
+	g3, _ := b.Issue(router, routerParams, Request{Pin: other})
+	c.add(3 * time.Minute) // g2 and g3 not renewed: expired
+	b.Renew("router", []string{g3.ID})
+	b.List("")
+	got := b.Sweep()
+	if len(got) != 2 {
+		t.Fatalf("expired: %v", got)
+	}
+	if len(b.Sweep()) != 0 {
+		t.Fatal("handed out twice")
+	}
+}
+
+func TestLongName(t *testing.T) {
+	c := &clock{t: time.Unix(1_800_000_000, 0)}
+	b := newBook(c)
+	name := strings.Repeat("a", 63) + "éé"
+	g, err := b.Issue(router, routerParams, Request{Pin: pin(t), Name: name})
+	if err != nil || !utf8.ValidString(g.Name) || len(g.Name) > 64 {
+		t.Fatalf("%q %v", g.Name, err)
 	}
 }
 

@@ -1,0 +1,292 @@
+package pass
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/mamba"
+	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
+)
+
+type clock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *clock) now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+func (c *clock) add(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+func pin(t *testing.T) string {
+	t.Helper()
+	_, _, p, err := auth.GenerateIdentity("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func mambaPub(t *testing.T) string {
+	t.Helper()
+	_, pub, err := mamba.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pub.String()
+}
+
+var router = auth.Device{Name: "router", Pin: "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
+var routerParams = tunnel.Params{
+	Addresses: []netip.Prefix{netip.MustParsePrefix("10.99.0.2/32")},
+	Routes:    []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")},
+	DNS:       []netip.Addr{netip.MustParseAddr("10.99.0.1")},
+}
+
+func newBook(c *clock) *Book {
+	return NewBook(Config{
+		Networks: []netip.Prefix{netip.MustParsePrefix("10.99.0.1/29")},
+		Taken:    func(a netip.Addr) bool { return a == netip.MustParseAddr("10.99.0.2") },
+		Now:      c.now,
+	})
+}
+
+func TestIssueUseRenewExpire(t *testing.T) {
+	c := &clock{t: time.Unix(1_800_000_000, 0)}
+	b := newBook(c)
+	guest := pin(t)
+	mk := mambaPub(t)
+	g, err := b.Issue(router, routerParams, Request{Name: "phone", Pin: guest, MambaKey: mk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := g.Addresses[0].String(); got != "10.99.0.3/32" {
+		t.Fatalf("address %s, want 10.99.0.3/32 (skips server and taken)", got)
+	}
+	dev, ok := b.Device(guest)
+	if !ok {
+		t.Fatal("guest not allowed")
+	}
+	k, _ := mamba.ParseKey(mk)
+	if d2, ok := b.MambaDevice(k); !ok || d2 != dev {
+		t.Fatal("Mamba lookup differs")
+	}
+	if _, ok := b.Device(router.Pin); ok {
+		t.Fatal("unrelated pin allowed")
+	}
+
+	// Renewed but unused: ends at UseBy.
+	for i := 0; i < 4; i++ {
+		c.add(time.Minute)
+		if got := b.Renew("router", []string{g.ID}); len(got) != 1 {
+			t.Fatalf("renew %d: %v", i, got)
+		}
+	}
+	c.add(time.Minute)
+	if _, ok := b.Device(guest); ok {
+		t.Fatal("unused pass outlived UseBy")
+	}
+	if ended := b.Sweep(); len(ended) != 1 || ended[0].ID != g.ID {
+		t.Fatalf("sweep %v", ended)
+	}
+
+	// New pass, used, then lives as long as it is renewed.
+	g, err = b.Issue(router, routerParams, Request{Name: "phone", Pin: guest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, _ = b.Device(guest)
+	p, ok := b.Params(dev)
+	if !ok || p.Addresses[0] != g.Addresses[0] || p.Routes[0] != routerParams.Routes[0] || p.DNS[0] != routerParams.DNS[0] {
+		t.Fatalf("params %+v", p)
+	}
+	for i := 0; i < 10; i++ {
+		c.add(time.Minute)
+		b.Renew("router", []string{g.ID})
+	}
+	if _, ok := b.Device(guest); !ok {
+		t.Fatal("used, renewed pass ended")
+	}
+	if got := b.Renew("someone else", []string{g.ID}); len(got) != 0 {
+		t.Fatal("another issuer renewed it")
+	}
+	c.add(2 * time.Minute)
+	if _, ok := b.Device(guest); ok {
+		t.Fatal("pass outlived its lease")
+	}
+	if _, ok := b.Params(dev); ok {
+		t.Fatal("params of ended pass")
+	}
+}
+
+func TestIssueRules(t *testing.T) {
+	c := &clock{t: time.Unix(1_800_000_000, 0)}
+	b := newBook(c)
+	if _, err := b.Issue(router, routerParams, Request{Pin: "nope"}); err != ErrBadPin {
+		t.Fatalf("bad pin: %v", err)
+	}
+	if _, err := b.Issue(router, routerParams, Request{Pin: pin(t), MambaKey: "nope"}); err != ErrBadMamba {
+		t.Fatalf("bad mamba: %v", err)
+	}
+	if _, err := b.Issue(router, routerParams, Request{Pin: router.Pin}); err != ErrKeyInUse {
+		t.Fatalf("own pin: %v", err)
+	}
+	guest := pin(t)
+	g1, err := b.Issue(router, routerParams, Request{Pin: guest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := auth.Device{Name: "other", Pin: pin(t)}
+	if _, err := b.Issue(other, routerParams, Request{Pin: guest}); err != ErrKeyInUse {
+		t.Fatalf("other issuer, same guest: %v", err)
+	}
+	g2, err := b.Issue(router, routerParams, Request{Pin: guest})
+	if err != nil || g2.ID == g1.ID {
+		t.Fatalf("reissue: %v", err)
+	}
+	if len(b.List("router")) != 1 {
+		t.Fatal("reissue kept the old pass")
+	}
+	// /29: .1 server, .2 taken, .3-.6 free, .7 broadcast. g2 holds one.
+	for i := 0; i < 3; i++ {
+		if _, err := b.Issue(router, routerParams, Request{Pin: pin(t)}); err != nil {
+			t.Fatal(i, err)
+		}
+	}
+	if _, err := b.Issue(router, routerParams, Request{Pin: pin(t)}); err != ErrFull {
+		t.Fatalf("full: %v", err)
+	}
+	if g, ok := b.Cancel("router", g2.ID); !ok || g.ID != g2.ID {
+		t.Fatal("cancel")
+	}
+	if _, ok := b.Device(guest); ok {
+		t.Fatal("cancelled pass still allowed")
+	}
+	if n := len(b.CancelIssuer("router")); n != 3 {
+		t.Fatalf("CancelIssuer ended %d", n)
+	}
+}
+
+func TestKeyTaken(t *testing.T) {
+	fixed := pin(t)
+	b := NewBook(Config{
+		Networks: []netip.Prefix{netip.MustParsePrefix("10.99.0.1/24")},
+		KeyTaken: func(p string, _ mamba.Key) bool { return p == fixed },
+	})
+	if _, err := b.Issue(router, routerParams, Request{Pin: fixed}); err != ErrKeyInUse {
+		t.Fatalf("fixed device's pin: %v", err)
+	}
+}
+
+func TestToken(t *testing.T) {
+	knock, _ := auth.NewKnockKey()
+	tok := Token{ID: "abc", ServerPin: pin(t), QUICAddr: "h:1", KnockKey: knock.String(), MambaAddr: "h:2", MambaKey: mambaPub(t), UseBy: 10}
+	s := tok.String()
+	if !strings.HasPrefix(s, TokenPrefix) {
+		t.Fatal(s)
+	}
+	got, err := ParseToken(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != "abc" || got.MambaAddr != "h:2" || got.Version != 1 {
+		t.Fatalf("%+v", got)
+	}
+	if !got.Expired(time.Unix(10, 0)) || got.Expired(time.Unix(9, 0)) {
+		t.Fatal("Expired")
+	}
+	for _, bad := range []string{"x", TokenPrefix + "!!", Token{ID: "a", ServerPin: "x", MambaAddr: "h:2"}.String(), Token{ID: "a", ServerPin: tok.ServerPin, QUICAddr: "h:1"}.String()} {
+		if _, err := ParseToken(bad); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+}
+
+// TestHTTP runs the service with a fake caller table keyed by the
+// loopback source address.
+func TestHTTP(t *testing.T) {
+	c := &clock{t: time.Now()}
+	b := newBook(c)
+	may := true
+	var ended []string
+	var mu sync.Mutex
+	who := func(a netip.Addr) (auth.Device, tunnel.Params, bool, bool) {
+		if !a.IsLoopback() {
+			return auth.Device{}, tunnel.Params{}, false, false
+		}
+		return router, routerParams, may, true
+	}
+	srv := httptest.NewServer(Handler(b, who, func(g Grant) { mu.Lock(); ended = append(ended, g.ID); mu.Unlock() }))
+	defer srv.Close()
+	ap := netip.MustParseAddrPort(srv.Listener.Addr().String())
+	cl := &Client{Gateway: ap.Addr(), Port: int(ap.Port())}
+	ctx := context.Background()
+
+	guest := pin(t)
+	is, err := cl.Issue(ctx, Request{Name: "phone", Pin: guest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if is.LeaseSeconds != 120 || len(is.Addresses) != 1 {
+		t.Fatalf("%+v", is)
+	}
+	ren, err := cl.Renew(ctx, []string{is.ID, "gone"})
+	if err != nil || len(ren) != 1 || ren[0] != is.ID {
+		t.Fatalf("renew %v %v", ren, err)
+	}
+	// Asking again for the same guest replaces the pass and ends the old
+	// session.
+	is2, err := cl.Issue(ctx, Request{Name: "phone", Pin: guest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Cancel(ctx, is2.ID); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if len(ended) != 2 || ended[0] != is.ID || ended[1] != is2.ID {
+		t.Fatalf("ended %v", ended)
+	}
+	mu.Unlock()
+
+	may = false
+	if _, err := cl.Issue(ctx, Request{Pin: pin(t)}); err == nil || !strings.Contains(err.Error(), "may not issue") {
+		t.Fatalf("not an issuer: %v", err)
+	}
+	// Bad body.
+	resp, err := http.Post(srv.URL+PathIssue, "application/json", strings.NewReader("{"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+}
+
+func TestListenOnAddress(t *testing.T) {
+	s, err := Listen([]netip.Addr{netip.MustParseAddr("127.0.0.1")}, freePort(t), http.NotFoundHandler())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+}
+
+func freePort(t *testing.T) int {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port
+}

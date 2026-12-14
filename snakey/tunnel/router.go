@@ -245,6 +245,23 @@ func mtuOf(s Session) int {
 	return DefaultMTU
 }
 
+// Kick closes the session that owns any of addrs, if there is one. A
+// server uses it when a device loses its right to connect, so the device
+// does not keep a session it could no longer start.
+func (r *Router) Kick(addrs []netip.Prefix) {
+	var cut []Session
+	r.mu.RLock()
+	for _, p := range addrs {
+		if qs, ok := r.sessions[p.Addr().Unmap()]; ok {
+			cut = append(cut, qs.s)
+		}
+	}
+	r.mu.RUnlock()
+	for _, s := range cut {
+		s.Close()
+	}
+}
+
 // Sessions returns how many client addresses are attached.
 func (r *Router) Sessions() int {
 	r.mu.RLock()

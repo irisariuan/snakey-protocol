@@ -1,0 +1,453 @@
+// Package pass lets an allowed device hand out short-lived access to a
+// snakey server for another device, without sharing its own keys.
+//
+// The flow:
+//
+//  1. The new device (a guest) makes its own key pair and gives only its
+//     pin and, for Mamba, its Mamba public key to an issuing device it
+//     already trusts.
+//  2. The issuing device, connected to the server, asks the server for a
+//     pass over its own tunnel (Client.Issue). The server checks that the
+//     issuing device may issue (a per-device switch, off by default),
+//     books a temporary device with its own tunnel address, and answers.
+//  3. The issuing device gives the guest a Token: the pass id plus what
+//     the guest needs to reach the server. The token is useless without
+//     the guest's private key, because the server only accepts the keys
+//     named in the request.
+//  4. The guest connects with its own keys. The pass must be used within
+//     UseWindow, and it lives only while the issuing device renews it
+//     (Client.Renew) at least every Lease. When renewal stops, or the
+//     issuing device cancels it, the pass ends and the server closes the
+//     guest's session.
+//
+// Package pass knows nothing about why the issuing device renews: that is
+// the issuing program's business (for example, a heartbeat from the guest).
+package pass
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/mamba"
+	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
+)
+
+// Defaults of Config.
+const (
+	DefaultUseWindow    = 5 * time.Minute
+	DefaultLease        = 2 * time.Minute
+	DefaultMaxPerIssuer = 32
+)
+
+// Errors returned by Book.Issue.
+var (
+	ErrFull      = errors.New("pass: no free tunnel address")
+	ErrTooMany   = errors.New("pass: this device has too many passes")
+	ErrKeyInUse  = errors.New("pass: this key already belongs to a device")
+	ErrBadPin    = errors.New("pass: malformed pin")
+	ErrBadMamba  = errors.New("pass: malformed Mamba key")
+	ErrNotIssuer = errors.New("pass: this device may not issue passes")
+)
+
+// Request is what an issuing device sends for a guest.
+type Request struct {
+	// Name labels the guest, e.g. its device name. Only for display.
+	Name string `json:"name"`
+	// Pin is the pin of the guest's own key pair.
+	Pin string `json:"pin"`
+	// MambaKey is the guest's Mamba public key. Empty keeps the guest
+	// off Mamba.
+	MambaKey string `json:"mamba_key,omitempty"`
+}
+
+// Grant is one booked pass.
+type Grant struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Issuer string `json:"issuer"`
+	Pin    string `json:"pin"`
+	// MambaKey is the guest's Mamba public key, empty if none.
+	MambaKey  string         `json:"mamba_key,omitempty"`
+	Addresses []netip.Prefix `json:"addresses"`
+	Issued    time.Time      `json:"issued"`
+	// UseBy is when an unused pass ends.
+	UseBy time.Time `json:"use_by"`
+	// LeaseUntil is when the pass ends unless renewed.
+	LeaseUntil time.Time `json:"lease_until"`
+	// Used is set once the guest has connected.
+	Used bool `json:"used"`
+
+	params tunnel.Params
+	mamba  mamba.Key
+}
+
+// valid reports whether the grant may still be used at now.
+func (g *Grant) valid(now time.Time) bool {
+	return now.Before(g.LeaseUntil) && (g.Used || now.Before(g.UseBy))
+}
+
+// Device returns the guest as an allowed device. The name is unique per
+// grant, so a server can tell two guests apart in its logs.
+func (g *Grant) Device() auth.Device {
+	return auth.Device{Name: "pass " + g.ID[:8] + " (" + g.Name + " via " + g.Issuer + ")", Pin: g.Pin}
+}
+
+// Config sets up a Book.
+type Config struct {
+	// Networks are the server's tunnel networks with the server's own
+	// address, e.g. 10.99.0.1/24: guests get free addresses from them,
+	// one per network.
+	Networks []netip.Prefix
+	// Taken reports addresses that belong to someone else (the server's
+	// fixed devices). The server's own addresses are skipped anyway.
+	Taken func(netip.Addr) bool
+	// KeyTaken reports pins and Mamba keys that already belong to a
+	// fixed device. A pass never shadows one.
+	KeyTaken func(pin string, mambaKey mamba.Key) bool
+	// UseWindow, Lease and MaxPerIssuer override the defaults when not
+	// zero.
+	UseWindow    time.Duration
+	Lease        time.Duration
+	MaxPerIssuer int
+	// Now replaces time.Now in tests.
+	Now func() time.Time
+}
+
+// Book holds a server's passes. It is safe for concurrent use.
+type Book struct {
+	cfg Config
+
+	mu      sync.Mutex
+	byID    map[string]*Grant
+	byPin   map[string]*Grant
+	byMamba map[mamba.Key]*Grant
+}
+
+// NewBook returns an empty book.
+func NewBook(cfg Config) *Book {
+	if cfg.UseWindow <= 0 {
+		cfg.UseWindow = DefaultUseWindow
+	}
+	if cfg.Lease <= 0 {
+		cfg.Lease = DefaultLease
+	}
+	if cfg.MaxPerIssuer <= 0 {
+		cfg.MaxPerIssuer = DefaultMaxPerIssuer
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	return &Book{cfg: cfg, byID: map[string]*Grant{}, byPin: map[string]*Grant{}, byMamba: map[mamba.Key]*Grant{}}
+}
+
+// Lease returns how long a pass lives without renewal.
+func (b *Book) Lease() time.Duration { return b.cfg.Lease }
+
+// SetNetworks replaces the networks guests get addresses from. Existing
+// passes keep their addresses.
+func (b *Book) SetNetworks(n []netip.Prefix) {
+	b.mu.Lock()
+	b.cfg.Networks = slices.Clone(n)
+	b.mu.Unlock()
+}
+
+// Issue books a pass for req on behalf of issuer. params are the issuer's
+// own session parameters: the guest gets the same routes and DNS, with its
+// own addresses.
+//
+// If the same issuer already holds a pass for the same keys, that pass is
+// replaced: an app asking again after losing its token gets a fresh one.
+func (b *Book) Issue(issuer auth.Device, params tunnel.Params, req Request) (Grant, error) {
+	if !auth.ValidPin(req.Pin) {
+		return Grant{}, ErrBadPin
+	}
+	var mk mamba.Key
+	if req.MambaKey != "" {
+		k, err := mamba.ParseKey(req.MambaKey)
+		if err != nil {
+			return Grant{}, ErrBadMamba
+		}
+		mk = k
+	}
+	if req.Pin == issuer.Pin {
+		return Grant{}, ErrKeyInUse
+	}
+	if b.cfg.KeyTaken != nil && b.cfg.KeyTaken(req.Pin, mk) {
+		return Grant{}, ErrKeyInUse
+	}
+	now := b.cfg.Now()
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.sweepLocked(now)
+	if old, ok := b.byPin[req.Pin]; ok {
+		if old.Issuer != issuer.Name {
+			return Grant{}, ErrKeyInUse
+		}
+		b.removeLocked(old)
+	}
+	if old, ok := b.byMamba[mk]; ok && mk != (mamba.Key{}) {
+		if old.Issuer != issuer.Name {
+			return Grant{}, ErrKeyInUse
+		}
+		b.removeLocked(old)
+	}
+	n := 0
+	for _, g := range b.byID {
+		if g.Issuer == issuer.Name {
+			n++
+		}
+	}
+	if n >= b.cfg.MaxPerIssuer {
+		return Grant{}, ErrTooMany
+	}
+	addrs, err := b.freeLocked()
+	if err != nil {
+		return Grant{}, err
+	}
+	id, err := newID()
+	if err != nil {
+		return Grant{}, err
+	}
+	name := req.Name
+	if name == "" {
+		name = "guest"
+	}
+	if len(name) > 64 {
+		name = name[:64]
+	}
+	g := &Grant{
+		ID:         id,
+		Name:       name,
+		Issuer:     issuer.Name,
+		Pin:        req.Pin,
+		MambaKey:   req.MambaKey,
+		Addresses:  addrs,
+		Issued:     now,
+		UseBy:      now.Add(b.cfg.UseWindow),
+		LeaseUntil: now.Add(b.cfg.Lease),
+		params:     tunnel.Params{Addresses: addrs, Routes: slices.Clone(params.Routes), DNS: slices.Clone(params.DNS)},
+		mamba:      mk,
+	}
+	b.byID[id] = g
+	b.byPin[g.Pin] = g
+	if mk != (mamba.Key{}) {
+		b.byMamba[mk] = g
+	}
+	return g.copy(), nil
+}
+
+// freeLocked picks one free address per network.
+func (b *Book) freeLocked() ([]netip.Prefix, error) {
+	if len(b.cfg.Networks) == 0 {
+		return nil, ErrFull
+	}
+	inUse := map[netip.Addr]bool{}
+	for _, g := range b.byID {
+		for _, a := range g.Addresses {
+			inUse[a.Addr()] = true
+		}
+	}
+	var out []netip.Prefix
+	for _, n := range b.cfg.Networks {
+		own := n.Addr()
+		net := n.Masked()
+		found := false
+		// Skip the network address; stop before the IPv4 broadcast
+		// address. Large IPv6 networks are walked only so far.
+		a := net.Addr().Next()
+		for i := 0; i < 1<<16 && net.Contains(a); i, a = i+1, a.Next() {
+			if a.Is4() && !net.Contains(a.Next()) {
+				break // broadcast
+			}
+			if a == own || inUse[a] || (b.cfg.Taken != nil && b.cfg.Taken(a)) {
+				continue
+			}
+			out = append(out, netip.PrefixFrom(a, a.BitLen()))
+			found = true
+			break
+		}
+		if !found {
+			return nil, ErrFull
+		}
+	}
+	return out, nil
+}
+
+// Renew extends the lease of the issuer's passes named in ids. It returns
+// the ids it renewed; the others are gone (ended, cancelled or never
+// issued by this issuer).
+func (b *Book) Renew(issuer string, ids []string) (renewed []string) {
+	now := b.cfg.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.sweepLocked(now)
+	for _, id := range ids {
+		if g, ok := b.byID[id]; ok && g.Issuer == issuer {
+			g.LeaseUntil = now.Add(b.cfg.Lease)
+			renewed = append(renewed, id)
+		}
+	}
+	return renewed
+}
+
+// Cancel ends one of the issuer's passes. It returns the grant, so the
+// caller can close the guest's session.
+func (b *Book) Cancel(issuer, id string) (Grant, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	g, ok := b.byID[id]
+	if !ok || g.Issuer != issuer {
+		return Grant{}, false
+	}
+	b.removeLocked(g)
+	return g.copy(), true
+}
+
+// CancelIssuer ends every pass of an issuer, for example when the issuer
+// is removed from the server or loses its right to issue.
+func (b *Book) CancelIssuer(issuer string) []Grant {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []Grant
+	for _, g := range b.byID {
+		if g.Issuer == issuer {
+			b.removeLocked(g)
+			out = append(out, g.copy())
+		}
+	}
+	return out
+}
+
+// List returns the issuer's passes; with issuer "" every pass.
+func (b *Book) List(issuer string) []Grant {
+	now := b.cfg.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.sweepLocked(now)
+	var out []Grant
+	for _, g := range b.byID {
+		if issuer == "" || g.Issuer == issuer {
+			out = append(out, g.copy())
+		}
+	}
+	slices.SortFunc(out, func(a, b Grant) int { return a.Issued.Compare(b.Issued) })
+	return out
+}
+
+// Device returns the guest device with this pin, if its pass is valid.
+// Give it to auth.AllowList.SetExtra.
+func (b *Book) Device(pin string) (auth.Device, bool) {
+	now := b.cfg.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	g, ok := b.byPin[pin]
+	if !ok || !g.valid(now) {
+		return auth.Device{}, false
+	}
+	return g.Device(), true
+}
+
+// MambaDevice returns the guest device with this Mamba public key, if its
+// pass is valid.
+func (b *Book) MambaDevice(k mamba.Key) (auth.Device, bool) {
+	if k == (mamba.Key{}) {
+		return auth.Device{}, false
+	}
+	now := b.cfg.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	g, ok := b.byMamba[k]
+	if !ok || !g.valid(now) {
+		return auth.Device{}, false
+	}
+	return g.Device(), true
+}
+
+// Params returns the session parameters of a guest device and marks its
+// pass used. Call it from the endpoint's Lookup for devices the fixed list
+// does not know.
+func (b *Book) Params(dev auth.Device) (tunnel.Params, bool) {
+	now := b.cfg.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	g, ok := b.byPin[dev.Pin]
+	if !ok || !g.valid(now) || dev != g.Device() {
+		return tunnel.Params{}, false
+	}
+	g.Used = true
+	p := g.params
+	p.Addresses = slices.Clone(p.Addresses)
+	return p, true
+}
+
+// Sweep removes passes that ended and returns them, so the caller can
+// close their sessions. Run calls it periodically.
+func (b *Book) Sweep() []Grant {
+	now := b.cfg.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sweepLocked(now)
+}
+
+func (b *Book) sweepLocked(now time.Time) []Grant {
+	var out []Grant
+	for _, g := range b.byID {
+		if !g.valid(now) {
+			b.removeLocked(g)
+			out = append(out, g.copy())
+		}
+	}
+	return out
+}
+
+func (b *Book) removeLocked(g *Grant) {
+	delete(b.byID, g.ID)
+	if b.byPin[g.Pin] == g {
+		delete(b.byPin, g.Pin)
+	}
+	if g.mamba != (mamba.Key{}) && b.byMamba[g.mamba] == g {
+		delete(b.byMamba, g.mamba)
+	}
+}
+
+// Run sweeps every few seconds until stop is closed, calling ended with
+// each pass that ended. Use ended to close the guest's session, e.g. with
+// tunnel.Router.Kick(g.Addresses).
+func (b *Book) Run(stop <-chan struct{}, ended func(Grant)) {
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			for _, g := range b.Sweep() {
+				if ended != nil {
+					ended(g)
+				}
+			}
+		}
+	}
+}
+
+func (g *Grant) copy() Grant {
+	c := *g
+	c.Addresses = slices.Clone(g.Addresses)
+	return c
+}
+
+func newID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("pass: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}

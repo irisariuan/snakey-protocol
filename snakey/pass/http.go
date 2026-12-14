@@ -1,0 +1,278 @@
+package pass
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"time"
+
+	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
+)
+
+// DefaultPort is the TCP port of the pass service on the server's tunnel
+// address. The service is reachable only through the tunnel.
+const DefaultPort = 7444
+
+// Paths of the pass service.
+const (
+	PathIssue  = "/snakey/v1/passes"
+	PathRenew  = "/snakey/v1/passes/renew"
+	PathCancel = "/snakey/v1/passes/cancel"
+)
+
+// Issued is the server's answer to an issue request.
+type Issued struct {
+	ID        string         `json:"id"`
+	Addresses []netip.Prefix `json:"addresses"`
+	UseBy     time.Time      `json:"use_by"`
+	// LeaseSeconds is how long the pass lives without renewal.
+	LeaseSeconds int `json:"lease_seconds"`
+}
+
+type renewBody struct {
+	IDs []string `json:"ids"`
+}
+
+type renewAnswer struct {
+	Renewed      []string `json:"renewed"`
+	LeaseSeconds int      `json:"lease_seconds"`
+}
+
+type cancelBody struct {
+	ID string `json:"id"`
+}
+
+type errorAnswer struct {
+	Error string `json:"error"`
+}
+
+// Caller identifies who sent a request to the pass service by the
+// request's source address, which inside the tunnel is the sending
+// device's tunnel address (tunnel.Router drops packets whose source does
+// not belong to the session).
+type Caller func(src netip.Addr) (dev auth.Device, params tunnel.Params, mayIssue bool, ok bool)
+
+// Handler serves the pass service. ended is called with each pass that a
+// request cancels or replaces, so the server can close its session; it may
+// be nil.
+//
+// Serve it only on the server's tunnel addresses (see Listen): the caller
+// check trusts the source address, which is only true for packets that came
+// through the tunnel.
+func Handler(b *Book, who Caller, ended func(Grant)) http.Handler {
+	mux := http.NewServeMux()
+	issuer := func(w http.ResponseWriter, r *http.Request) (auth.Device, tunnel.Params, bool) {
+		ap, err := netip.ParseAddrPort(r.RemoteAddr)
+		if err != nil {
+			writeErr(w, http.StatusForbidden, "unknown caller")
+			return auth.Device{}, tunnel.Params{}, false
+		}
+		dev, params, may, ok := who(ap.Addr().Unmap())
+		if !ok {
+			writeErr(w, http.StatusForbidden, "unknown caller")
+			return auth.Device{}, tunnel.Params{}, false
+		}
+		if !may {
+			writeErr(w, http.StatusForbidden, ErrNotIssuer.Error())
+			return auth.Device{}, tunnel.Params{}, false
+		}
+		return dev, params, true
+	}
+	mux.HandleFunc("POST "+PathIssue, func(w http.ResponseWriter, r *http.Request) {
+		dev, params, ok := issuer(w, r)
+		if !ok {
+			return
+		}
+		var req Request
+		if !readJSON(w, r, &req) {
+			return
+		}
+		// A pass that this one replaces must lose its session too.
+		var replaced []Grant
+		for _, g := range b.List(dev.Name) {
+			if g.Pin == req.Pin || (req.MambaKey != "" && g.MambaKey == req.MambaKey) {
+				replaced = append(replaced, g)
+			}
+		}
+		g, err := b.Issue(dev, params, req)
+		if err != nil {
+			code := http.StatusBadRequest
+			if errors.Is(err, ErrFull) || errors.Is(err, ErrTooMany) {
+				code = http.StatusServiceUnavailable
+			}
+			if errors.Is(err, ErrKeyInUse) {
+				code = http.StatusConflict
+			}
+			writeErr(w, code, err.Error())
+			return
+		}
+		if ended != nil {
+			for _, o := range replaced {
+				ended(o)
+			}
+		}
+		writeJSON(w, Issued{ID: g.ID, Addresses: g.Addresses, UseBy: g.UseBy, LeaseSeconds: int(b.Lease() / time.Second)})
+	})
+	mux.HandleFunc("POST "+PathRenew, func(w http.ResponseWriter, r *http.Request) {
+		dev, _, ok := issuer(w, r)
+		if !ok {
+			return
+		}
+		var body renewBody
+		if !readJSON(w, r, &body) {
+			return
+		}
+		ren := b.Renew(dev.Name, body.IDs)
+		if ren == nil {
+			ren = []string{}
+		}
+		writeJSON(w, renewAnswer{Renewed: ren, LeaseSeconds: int(b.Lease() / time.Second)})
+	})
+	mux.HandleFunc("POST "+PathCancel, func(w http.ResponseWriter, r *http.Request) {
+		dev, _, ok := issuer(w, r)
+		if !ok {
+			return
+		}
+		var body cancelBody
+		if !readJSON(w, r, &body) {
+			return
+		}
+		if g, ok := b.Cancel(dev.Name, body.ID); ok && ended != nil {
+			ended(g)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	return mux
+}
+
+// Server is a running pass service.
+type Server struct {
+	hs  *http.Server
+	lns []net.Listener
+}
+
+// Listen serves h on port at each of the server's tunnel addresses. The
+// tunnel interface must already carry those addresses.
+func Listen(gateways []netip.Addr, port int, h http.Handler) (*Server, error) {
+	if port == 0 {
+		port = DefaultPort
+	}
+	s := &Server{hs: &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second}}
+	for _, g := range gateways {
+		ln, err := net.Listen("tcp", netip.AddrPortFrom(g, uint16(port)).String())
+		if err != nil {
+			s.Close()
+			return nil, fmt.Errorf("pass: %w", err)
+		}
+		s.lns = append(s.lns, ln)
+		go s.hs.Serve(ln)
+	}
+	return s, nil
+}
+
+// Close stops the service.
+func (s *Server) Close() error {
+	for _, ln := range s.lns {
+		ln.Close()
+	}
+	return s.hs.Close()
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	dec := json.NewDecoder(io.LimitReader(r.Body, 64<<10))
+	if err := dec.Decode(v); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad request body")
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(errorAnswer{Error: msg})
+}
+
+// Client talks to a server's pass service through an established tunnel.
+type Client struct {
+	// Gateway is the server's tunnel address (a session's gateway).
+	Gateway netip.Addr
+	// Port is the service port; 0 means DefaultPort.
+	Port int
+	// HTTP is the client to use. Its transport must reach Gateway
+	// through the tunnel. nil uses a plain client with a 10 s timeout.
+	HTTP *http.Client
+}
+
+func (c *Client) url(path string) string {
+	port := c.Port
+	if port == 0 {
+		port = DefaultPort
+	}
+	return "http://" + net.JoinHostPort(c.Gateway.String(), strconv.Itoa(port)) + path
+}
+
+func (c *Client) do(ctx context.Context, path string, in, out any) error {
+	body, err := json.Marshal(in)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url(path), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	hc := c.HTTP
+	if hc == nil {
+		hc = &http.Client{Timeout: 10 * time.Second}
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("pass: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		var e errorAnswer
+		json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&e)
+		if e.Error == "" {
+			e.Error = resp.Status
+		}
+		return fmt.Errorf("pass: server refused: %s", e.Error)
+	}
+	if out == nil {
+		return nil
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(out)
+}
+
+// Issue asks the server for a pass for a guest.
+func (c *Client) Issue(ctx context.Context, req Request) (Issued, error) {
+	var out Issued
+	err := c.do(ctx, PathIssue, req, &out)
+	return out, err
+}
+
+// Renew extends the given passes and returns the ids still alive.
+func (c *Client) Renew(ctx context.Context, ids []string) ([]string, error) {
+	var out renewAnswer
+	err := c.do(ctx, PathRenew, renewBody{IDs: ids}, &out)
+	return out.Renewed, err
+}
+
+// Cancel ends a pass now.
+func (c *Client) Cancel(ctx context.Context, id string) error {
+	return c.do(ctx, PathCancel, cancelBody{ID: id}, nil)
+}

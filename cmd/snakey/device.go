@@ -27,6 +27,8 @@ const deviceUsage = `usage: snakey device [command] [-dir DIR]
   remove NAME [-yes]      refuse a device from now on
   rename NAME NEW         change a device's name
   address NAME IP         change a device's tunnel address
+  passes NAME on|off      let a device hand out passes (short-lived access
+                          for other devices; off by default)
   invite                  print the invite devices paste into snakey setup client
 
 -dir is the server's folder. Without it: ./snakey-server, or the folder of the
@@ -205,6 +207,11 @@ func (d *deviceCmd) run(verb string, pos []string) error {
 			return err
 		}
 		return d.change(func(c *serverConfig) error { return d.rename(c, pos[0], pos[1]) })
+	case "passes":
+		if err := need(2, "NAME on|off"); err != nil {
+			return err
+		}
+		return d.change(func(c *serverConfig) error { return d.setPasses(c, pos[0], pos[1]) })
 	case "address":
 		if err := need(2, "NAME IP"); err != nil {
 			return err
@@ -338,6 +345,9 @@ func (d *deviceCmd) show(name string) error {
 	}
 	d.w.say("Protocols:  %s", protocols(c, *dv))
 	d.w.say("Pin:        %s", dv.Pin)
+	if dv.MayIssue {
+		d.w.say("Passes:     may hand out passes")
+	}
 	if dv.MambaKey != "" {
 		d.w.say("Mamba key:  %s", dv.MambaKey)
 	} else if c.MambaListen != "" {
@@ -495,6 +505,24 @@ func (d *deviceCmd) setAddress(c *serverConfig, name, ip string) error {
 	old := dv.Addresses[0]
 	dv.Addresses = []netip.Addr{a}
 	d.w.say("%s: address %s (was %s). The device gets it when it connects next.", name, a, old)
+	return nil
+}
+
+func (d *deviceCmd) setPasses(c *serverConfig, name, v string) error {
+	dv, err := findDevice(c, name)
+	if err != nil {
+		return err
+	}
+	switch v {
+	case "on":
+		dv.MayIssue = true
+		d.w.say("%s may now hand out passes: short-lived access for other devices, renewed by %s.", name, name)
+	case "off":
+		dv.MayIssue = false
+		d.w.say("%s may no longer hand out passes; its passes end when the server restarts.", name)
+	default:
+		return errors.New("usage: snakey device passes NAME on|off")
+	}
 	return nil
 }
 

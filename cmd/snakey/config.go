@@ -71,6 +71,9 @@ type deviceConfig struct {
 	MambaKey string `json:"mamba_key,omitempty"`
 	// Addresses are the device's tunnel addresses, one per IP version.
 	Addresses []netip.Addr `json:"addresses"`
+	// MayIssue lets the device ask this server for passes: short-lived
+	// access for another device (package pass). Off by default.
+	MayIssue bool `json:"may_issue,omitempty"`
 }
 
 type serverConfig struct {
@@ -112,6 +115,10 @@ type serverConfig struct {
 	DNS    []netip.Addr   `json:"dns,omitempty"`
 	MTU    int            `json:"mtu,omitempty"`
 	Shape  shapeConfig    `json:"shape,omitzero"`
+	// PassPort is the TCP port of the pass service on the server's
+	// tunnel addresses (0 = 7444). The service runs only when a device
+	// has may_issue.
+	PassPort int `json:"pass_port,omitempty"`
 
 	Devices []deviceConfig `json:"devices"`
 }

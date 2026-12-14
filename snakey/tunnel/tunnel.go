@@ -41,6 +41,11 @@ type Params struct {
 	DNS []netip.Addr
 	// MTU is the largest IP packet the tunnel carries.
 	MTU int
+	// Gateways are the server's own tunnel addresses, as far as the
+	// transport tells the client (Mamba and Boa do; Viper does not).
+	// Services the server offers inside the tunnel, such as passes,
+	// listen there.
+	Gateways []netip.Addr `json:",omitempty"`
 }
 
 // Session is one established tunnel, on either transport.
@@ -221,6 +226,7 @@ func (e *Endpoint) Identify(cs tls.ConnectionState) (auth.Device, Params, error)
 	if p.MTU <= 0 {
 		p.MTU = DefaultMTU
 	}
+	p.Gateways = slices.Clone(e.Gateways)
 	return dev, p, nil
 }
 

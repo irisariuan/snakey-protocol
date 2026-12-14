@@ -404,7 +404,10 @@ key. Package `snakey/pass`.
    server knows the caller by the request's source address, which inside the
    tunnel is the caller's own tunnel address: the router drops packets whose
    source does not belong to the session (§ `tunnel.Router`). The service is
-   bound to the tunnel addresses only.
+   bound to the tunnel addresses only. Mamba and Boa now tell clients the
+   server's tunnel addresses (`gateways` in the session parameters; older
+   clients ignore it); over Viper, `pass.Gateways` guesses from the announced
+   DNS and routes.
 3. A server answers only devices it lets issue (`"may_issue": true` in the
    device entry; **off by default**). It books a temporary device for exactly
    the keys named, with its own free tunnel address and the issuer's routes

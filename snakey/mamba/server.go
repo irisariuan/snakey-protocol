@@ -303,6 +303,7 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	if p.MTU <= 0 {
 		p.MTU = tunnel.DefaultMTU
 	}
+	p.Gateways = slices.Clone(s.ep.Gateways)
 	reply, err := json.Marshal(p)
 	if err != nil {
 		return

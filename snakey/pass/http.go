@@ -206,6 +206,42 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 	json.NewEncoder(w).Encode(errorAnswer{Error: msg})
 }
 
+// Gateways returns where a client's server likely runs its pass service,
+// best first: the server's own tunnel addresses when the transport told
+// them (Mamba, Boa), then guesses for Viper and older servers: announced
+// DNS servers inside a routed network (servers set up by snakey announce
+// themselves), then the first address of each routed network that holds
+// the client's own address.
+func Gateways(p tunnel.Params) []netip.Addr {
+	var out []netip.Addr
+	seen := map[netip.Addr]bool{}
+	add := func(a netip.Addr) {
+		if a.IsValid() && !seen[a] {
+			seen[a] = true
+			out = append(out, a)
+		}
+	}
+	for _, g := range p.Gateways {
+		add(g)
+	}
+	for _, d := range p.DNS {
+		for _, r := range p.Routes {
+			if r.Bits() > 0 && r.Contains(d) {
+				add(d)
+				break
+			}
+		}
+	}
+	for _, own := range p.Addresses {
+		for _, r := range p.Routes {
+			if r.Bits() > 0 && r.Bits() < own.Addr().BitLen() && r.Contains(own.Addr()) {
+				add(r.Masked().Addr().Next())
+			}
+		}
+	}
+	return out
+}
+
 // Client talks to a server's pass service through an established tunnel.
 type Client struct {
 	// Gateway is the server's tunnel address (a session's gateway).

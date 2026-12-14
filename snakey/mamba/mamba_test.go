@@ -111,7 +111,8 @@ func TestCarriesPacketsBothWays(t *testing.T) {
 		w := newWorld(t, policy)
 		s := w.dial(t, nil)
 		p := s.Params()
-		if len(p.Addresses) != 1 || p.Addresses[0].Addr() != clientAddr || len(p.Routes) != 2 || len(p.DNS) != 1 || p.MTU != tunnel.DefaultMTU {
+		if len(p.Addresses) != 1 || p.Addresses[0].Addr() != clientAddr || len(p.Routes) != 2 || len(p.DNS) != 1 || p.MTU != tunnel.DefaultMTU ||
+			len(p.Gateways) != 1 || p.Gateways[0] != gateway {
 			t.Fatalf("params = %+v", p)
 		}
 		if s.Transport() != "mamba" {

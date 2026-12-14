@@ -35,6 +35,7 @@ type wireParams struct {
 	Routes    []netip.Prefix `json:"routes"`
 	DNS       []netip.Addr   `json:"dns,omitempty"`
 	MTU       int            `json:"mtu"`
+	Gateways  []netip.Addr   `json:"gateways,omitempty"`
 }
 
 // session is a tunnel.Session over the inner TLS stream.
@@ -162,7 +163,7 @@ func (s *session) Close() error {
 
 // sendParams writes the session parameters as the first frame.
 func sendParams(tc *tls.Conn, p tunnel.Params) error {
-	body, err := json.Marshal(wireParams{Version: 1, Addresses: p.Addresses, Routes: p.Routes, DNS: p.DNS, MTU: p.MTU})
+	body, err := json.Marshal(wireParams{Version: 1, Addresses: p.Addresses, Routes: p.Routes, DNS: p.DNS, MTU: p.MTU, Gateways: p.Gateways})
 	if err != nil {
 		return err
 	}
@@ -196,7 +197,7 @@ func recvParams(tc *tls.Conn) (tunnel.Params, error) {
 	if w.MTU < 576 || w.MTU > tunnel.MaxMTU {
 		return tunnel.Params{}, fmt.Errorf("cdn: unusable MTU %d", w.MTU)
 	}
-	return tunnel.Params{Addresses: w.Addresses, Routes: w.Routes, DNS: w.DNS, MTU: w.MTU}, nil
+	return tunnel.Params{Addresses: w.Addresses, Routes: w.Routes, DNS: w.DNS, MTU: w.MTU, Gateways: w.Gateways}, nil
 }
 
 // handshake runs the inner TLS handshake with a time limit.

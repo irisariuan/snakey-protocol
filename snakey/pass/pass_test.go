@@ -2,6 +2,7 @@ package pass
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -351,5 +352,21 @@ func TestOneSessionPerPass(t *testing.T) {
 	b.Serve(func(tunnel.Session) error { called = true; return nil }, nil)(fakeSession{p: routerParams})
 	if !called {
 		t.Fatal("fixed device not served")
+	}
+}
+
+func TestGateways(t *testing.T) {
+	p := tunnel.Params{
+		Addresses: []netip.Prefix{netip.MustParsePrefix("10.98.0.7/32")},
+		Routes:    []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("10.98.0.0/24")},
+		DNS:       []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("10.98.0.53")},
+	}
+	got := fmt.Sprint(Gateways(p))
+	if got != "[10.98.0.53 10.98.0.1]" {
+		t.Fatalf("guesses %s", got)
+	}
+	p.Gateways = []netip.Addr{netip.MustParseAddr("10.98.0.254")}
+	if got := fmt.Sprint(Gateways(p)); got != "[10.98.0.254 10.98.0.53 10.98.0.1]" {
+		t.Fatalf("with gateway %s", got)
 	}
 }

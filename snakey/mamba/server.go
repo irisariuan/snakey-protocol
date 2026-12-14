@@ -194,7 +194,12 @@ func (s *Server) readLoop(sock *udpSock) {
 					if ipLen(sl.pt) > 0 {
 						queue(ss.in, sl.bp, sl.pt)
 					} else {
+						bye := isBye(sl.pt)
 						bufs.Put(sl.bp)
+						if bye {
+							ss.Close()
+							continue
+						}
 					}
 					ss.keepalive()
 				}
@@ -298,6 +303,7 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	if p.MTU <= 0 {
 		p.MTU = tunnel.DefaultMTU
 	}
+	p.Gateways = slices.Clone(s.ep.Gateways)
 	reply, err := json.Marshal(p)
 	if err != nil {
 		return
@@ -462,7 +468,12 @@ func (ss *serverSession) receive(pkt []byte) bool {
 		if ipLen(pt) > 0 {
 			queue(ss.in, bp, pt)
 		} else {
+			bye := isBye(pt)
 			bufs.Put(bp)
+			if bye {
+				ss.Close()
+				return true
+			}
 		}
 		ss.keepalive()
 		return true

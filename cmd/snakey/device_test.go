@@ -205,3 +205,30 @@ func TestDeviceAddByCode(t *testing.T) {
 		t.Fatalf("no invite before the question:\n%s", out)
 	}
 }
+
+func TestDevicePasses(t *testing.T) {
+	dir := newTestServer(t)
+	d, out := newCmd(dir, "", deviceOptions{})
+	if err := d.run("passes", []string{"laptop", "on"}); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	sc := loadServer(t, dir)
+	if !sc.Devices[0].MayIssue || sc.issuers() != 1 {
+		t.Fatalf("passes on: %+v", sc.Devices[0])
+	}
+	d, out = newCmd(dir, "", deviceOptions{})
+	if err := d.run("show", []string{"laptop"}); err != nil || !strings.Contains(out.String(), "may hand out passes") {
+		t.Fatalf("show: %v\n%s", err, out)
+	}
+	d, _ = newCmd(dir, "", deviceOptions{})
+	if err := d.run("passes", []string{"laptop", "maybe"}); err == nil {
+		t.Fatal("accepted maybe")
+	}
+	d, _ = newCmd(dir, "", deviceOptions{})
+	if err := d.run("passes", []string{"laptop", "off"}); err != nil {
+		t.Fatal(err)
+	}
+	if loadServer(t, dir).Devices[0].MayIssue {
+		t.Fatal("passes off did not stick")
+	}
+}

@@ -224,6 +224,11 @@ HTTP; it trades disguise for size and speed.
   session index (sessions found by source address, roaming by trial
   decryption).
 - Separate X25519 key pair per device and per server (the person's choice).
+- Goodbye: a client that closes sends a data packet whose plaintext is the
+  single byte 0 (never an IP packet, never a keepalive), twice; the server
+  ends the session at once instead of after 60 s of silence. Older servers
+  drop it. A client that vanishes without closing is still noticed only
+  after 60 s.
 - Full wire format, timers, and a byte-by-byte comparison with Viper, Boa and
   WireGuard: [docs/MAMBA.md](docs/MAMBA.md).
 
@@ -394,6 +399,49 @@ padding ([§7](#7-traffic-shape-hardening)) is applied to it.
   network changes without a new handshake.
 
 ---
+
+### 6.7 Passes — short-lived access issued by another device
+
+A device that the server already allows can ask the server for a **pass**: a
+short-lived right for *another* device to connect, without handing over any
+key. Package `snakey/pass`.
+
+1. The new device (the guest) makes its own key pair (and Mamba key) and gives
+   only the public halves to an issuing device.
+2. The issuing device asks the server over its own tunnel: an HTTP request to
+   the server's tunnel address, TCP port 7444 by default (`pass_port`). The
+   server knows the caller by the request's source address, which inside the
+   tunnel is the caller's own tunnel address: the router drops packets whose
+   source does not belong to the session (§ `tunnel.Router`). The service is
+   bound to the tunnel addresses only. Mamba and Boa now tell clients the
+   server's tunnel addresses (`gateways` in the session parameters; older
+   clients ignore it); over Viper, `pass.Gateways` guesses from the announced
+   DNS and routes.
+3. A server answers only devices it lets issue (`"may_issue": true` in the
+   device entry; **off by default**). It books a temporary device for exactly
+   the keys named, with its own free tunnel address and the issuer's routes
+   and DNS. It never books a key that already belongs to a fixed device.
+4. The issuing device hands the guest a **token** (`snakey-pass:` + base64url
+   JSON: pass id, server pin, endpoints, knock key, Mamba server key). The
+   token holds no private key and is useless with any other key pair.
+5. The guest connects normally with its own keys, within **5 minutes** of
+   issue. A pass serves **one session**: it ends the moment that session
+   ends (the guest disconnects, or a second session replaces it), so a
+   reconnect needs a new pass. (A Mamba re-handshake or address change
+   inside the running session is not a new session, and an attempt that
+   fails before its session starts does not use the pass.) While the session
+   runs, the pass lives only while the issuer **renews** it at least every
+   **2 minutes**. When renewal stops, or the issuer cancels it, the server ends
+   the guest's session (`tunnel.Router.Kick`) and refuses it from then on.
+
+What the issuer bases renewal on is its own business (for example, a
+heartbeat from the guest). An issuer may hold at most 32 passes; asking again
+for the same keys replaces the old pass. Guests cannot issue.
+
+Honest limits: the knock key travels in the token (it is shared by every
+device anyway, §6.4); passes live in the server's memory, so a server restart
+ends them all; the caller check trusts the source address, so the pass
+service must never be reachable from outside the tunnel.
 
 ## 7. Traffic-shape hardening
 
@@ -663,6 +711,7 @@ Built in this repository (Go 1.26, `quic-go` v0.66.0, `connect-ip-go` v0.8.0,
 | No outer congestion control on the fast path (patched quic-go) | `third_party/quic-go`, `snakey/transport` | a test over a lossy, delayed relay that fails with stock quic-go (9 s to send) and passes with the patch (0.7 s); `bench/run.sh` |
 | Setup wizards (`setup server`, `setup client`), invite, `device add/remove/list/invite` | `cmd/snakey` | scripted-answer tests; `scripts/e2e.sh` runs a tunnel on each transport from wizard-written files only |
 | Mamba (Noise IK over UDP, data in the first packet), `snakey mambakey`; batched send/receive (sendmmsg/recvmmsg), encryption on several cores, UDP GSO/GRO (`mamba_no_offload` / `no_offload` to turn off), new handshake after 3 s unanswered | `snakey/mamba`, `snakey/tunnel/batch.go`, `cmd/snakey` | unit tests: both directions, first packet in the handshake, silence to garbage / unknown keys / wrong server key, replayed message 1, stale timestamp, rekey, roaming, spoofed source, counter rebuilding, replay window, batches keep order with offload on and off, recovery from a server restart, padded batches do not shrink the router's buffers; `scripts/e2e.sh` (ping, full MTU, iperf3, wizard files, random probes get no answer); `bench/run.sh` (`mamba`) |
+| Passes: short-lived access issued by an allowed device (`may_issue`, `pass_port`, `snakey pass issue|client`) | `snakey/pass`, `cmd/snakey` | unit tests (address pool, use window, lease, renew, cancel, keys of fixed devices, HTTP service); `scripts/pass-e2e.sh`: three namespaces, refused without `may_issue`, guest connects on each transport with a token, the token is dead once the guest disconnects, cancel cuts it off, another key with the same token is refused |
 
 Not built: the HTTP/2 reach path (§4.3), racing and re-probing (§4.5), stream
 mode (§5), 0-RTT on Viper (off by design, §6.6; Mamba has its own zero-RTT

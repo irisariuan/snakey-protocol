@@ -149,7 +149,7 @@ func TestWSCarriesPacketsBothWays(t *testing.T) {
 		s := w.dial(t, policy)
 		p := s.Params()
 		if len(p.Addresses) != 1 || p.Addresses[0].Addr() != clientAddr || p.MTU != tunnel.DefaultMTU ||
-			len(p.Routes) != 1 || len(p.DNS) != 1 {
+			len(p.Routes) != 1 || len(p.DNS) != 1 || len(p.Gateways) != 1 || p.Gateways[0] != gateway {
 			t.Fatalf("params = %+v", p)
 		}
 		cliDev := testkit.NewDevice(4096)

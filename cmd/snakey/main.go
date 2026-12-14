@@ -17,6 +17,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -42,6 +43,7 @@ import (
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
 	"github.com/irisariuan/snakey-protocol/snakey/cdn"
 	"github.com/irisariuan/snakey-protocol/snakey/mamba"
+	"github.com/irisariuan/snakey-protocol/snakey/pass"
 	"github.com/irisariuan/snakey-protocol/snakey/transport"
 	"github.com/irisariuan/snakey-protocol/snakey/tun"
 	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
@@ -75,6 +77,8 @@ func main() {
 		err = server(os.Args[2:])
 	case "client":
 		err = client(os.Args[2:])
+	case "pass":
+		err = passCmd(os.Args[2:])
 	case "service":
 		err = service(os.Args[2:])
 	case "upgrade":
@@ -100,6 +104,7 @@ func usage() {
   snakey mambakey
   snakey server -config FILE
   snakey client -config FILE
+  snakey pass issue|client ...   short-lived access for another device (snakey pass help)
   snakey service install server|client [-config FILE]   start at boot (systemd, launchd)
   snakey service uninstall|restart|status server|client
   snakey upgrade [-check] [-version TAG] [-force] [-no-restart]
@@ -205,20 +210,47 @@ func server(args []string) error {
 		return err
 	}
 	router := tunnel.NewRouter(dev, log)
+	book, err := c.passBook()
+	if err != nil {
+		return err
+	}
+	allow.SetExtra(book.Device)
+	ended := func(g pass.Grant) {
+		log.Info("pass ended", "id", g.ID, "guest", g.Name, "issuer", g.Issuer)
+		router.Kick(g.Addresses)
+	}
 	ep := &tunnel.Endpoint{
 		Identity: id,
 		Allow:    allow,
-		Lookup:   lookup,
+		Lookup: func(d auth.Device) (tunnel.Params, bool) {
+			if p, ok := lookup(d); ok {
+				return p, true
+			}
+			return book.Params(d)
+		},
 		Gateways: gateways,
 		MTU:      mtu,
 		Shape:    c.Shape.policy(),
-		Serve:    router.Serve,
-		Log:      log,
+		// A guest's pass ends with its session.
+		Serve: book.Serve(router.Serve, ended),
+		Log:   log,
 	}
 	log.Info("snakey server", "pin", pin, "tun", dev.Name(), "mtu", mtu, "routes", routes, "devices", len(c.Devices))
 
 	errc := make(chan error, 3)
 	go func() { errc <- router.Run() }()
+
+	stopBook := make(chan struct{})
+	defer close(stopBook)
+	go book.Run(stopBook, ended)
+	if c.issuers() > 0 {
+		ps, err := pass.Listen(gateways, c.PassPort, pass.Handler(book, c.passCaller(lookup), ended))
+		if err != nil {
+			return err
+		}
+		defer ps.Close()
+		log.Info("pass service listening", "port", cmp.Or(c.PassPort, pass.DefaultPort), "issuers", c.issuers())
+	}
 
 	if c.QUICListen != "" {
 		knock, err := auth.ParseKnockKey(c.KnockKey)
@@ -246,8 +278,10 @@ func server(args []string) error {
 			return err
 		}
 		ms, err := mamba.Listen(c.MambaListen, mamba.Config{Key: key, NoOffload: c.MambaNoOffload, Device: func(pub mamba.Key) (auth.Device, bool) {
-			d, ok := devs[pub]
-			return d, ok
+			if d, ok := devs[pub]; ok {
+				return d, true
+			}
+			return book.MambaDevice(pub)
 		}}, ep)
 		if err != nil {
 			return err

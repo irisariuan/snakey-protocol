@@ -533,6 +533,27 @@ func (s *clientSession) Transport() string     { return "mamba" }
 func (s *clientSession) Peer() string          { return s.peer }
 func (s *clientSession) Underlay() netip.Addr  { return s.under }
 func (s *clientSession) Close() error {
+	select {
+	case <-s.done:
+	default:
+		s.bye()
+	}
 	s.fail(tunnel.ErrClosed)
 	return nil
+}
+
+// bye tells the server the session is over, so it ends it at once instead
+// of after IdleAfter. Sent twice, since UDP may lose one; best effort.
+func (s *clientSession) bye() {
+	k := s.cur.Load()
+	if k == nil {
+		return
+	}
+	for range 2 {
+		n := atomic.AddUint64(&k.sendCtr, 1) - 1
+		bp := bufs.Get().(*[]byte)
+		*bp = k.seal((*bp)[:0], n, byePacket)
+		s.sock.write([][]byte{*bp}, netip.AddrPort{}, local{})
+		bufs.Put(bp)
+	}
 }

@@ -116,6 +116,7 @@ type Device struct {
 type AllowList struct {
 	mu    sync.RWMutex
 	byPin map[string]Device
+	extra func(pin string) (Device, bool)
 }
 
 // NewAllowList builds a list from devices. It refuses malformed and
@@ -146,11 +147,24 @@ func (l *AllowList) Replace(devices []Device) error {
 	return nil
 }
 
+// SetExtra adds a second source of allowed devices, asked when a pin is
+// not on the list itself. Temporary devices (package pass) come from
+// there. nil removes it.
+func (l *AllowList) SetExtra(f func(pin string) (Device, bool)) {
+	l.mu.Lock()
+	l.extra = f
+	l.mu.Unlock()
+}
+
 // Lookup returns the device with this pin.
 func (l *AllowList) Lookup(pin string) (Device, bool) {
 	l.mu.RLock()
-	defer l.mu.RUnlock()
 	d, ok := l.byPin[pin]
+	extra := l.extra
+	l.mu.RUnlock()
+	if !ok && extra != nil {
+		return extra(pin)
+	}
 	return d, ok
 }
 

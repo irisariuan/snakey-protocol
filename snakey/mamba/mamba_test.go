@@ -111,7 +111,8 @@ func TestCarriesPacketsBothWays(t *testing.T) {
 		w := newWorld(t, policy)
 		s := w.dial(t, nil)
 		p := s.Params()
-		if len(p.Addresses) != 1 || p.Addresses[0].Addr() != clientAddr || len(p.Routes) != 2 || len(p.DNS) != 1 || p.MTU != tunnel.DefaultMTU {
+		if len(p.Addresses) != 1 || p.Addresses[0].Addr() != clientAddr || len(p.Routes) != 2 || len(p.DNS) != 1 || p.MTU != tunnel.DefaultMTU ||
+			len(p.Gateways) != 1 || p.Gateways[0] != gateway {
 			t.Fatalf("params = %+v", p)
 		}
 		if s.Transport() != "mamba" {
@@ -635,6 +636,37 @@ func TestSourceControlMessage(t *testing.T) {
 			if got != want {
 				t.Fatalf("got %+v, want %+v", got, want)
 			}
+		}
+	}
+}
+
+// TestByeEndsServerSession: a client that closes tells the server, which
+// ends the session at once rather than after IdleAfter.
+func TestByeEndsServerSession(t *testing.T) {
+	for _, policy := range []shape.Policy{shape.Off, shape.Default} {
+		w := newWorld(t, policy)
+		s := w.dial(t, nil)
+		var ss tunnel.Session
+		select {
+		case ss = <-w.sessionsSeen:
+		case <-time.After(5 * time.Second):
+			t.Fatal("no server session")
+		}
+		ended := make(chan struct{})
+		go func() {
+			buf := make([]byte, 2000)
+			for {
+				if _, err := ss.ReadPacket(buf); err != nil {
+					close(ended)
+					return
+				}
+			}
+		}()
+		s.Close()
+		select {
+		case <-ended:
+		case <-time.After(3 * time.Second):
+			t.Fatal("server session still open 3 s after the client closed")
 		}
 	}
 }

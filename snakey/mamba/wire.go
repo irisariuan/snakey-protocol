@@ -268,6 +268,15 @@ func (w *window) accept(n uint64) {
 
 // ipLen returns the length an IP packet says it has, or 0 if b does not
 // start with an IP header. Padding after the packet is cut off with it.
+// byePacket is the plaintext of a goodbye: a client that closes its
+// session sends it so the server ends the session at once. A first byte of
+// 0 can never start an IP packet (version 0), and an empty plaintext is a
+// keepalive, so it cannot be mistaken for either. Servers that predate it
+// drop it like any other packet that is not IP.
+var byePacket = []byte{0}
+
+func isBye(pt []byte) bool { return len(pt) > 0 && pt[0] == 0 }
+
 func ipLen(b []byte) int {
 	if len(b) == 0 {
 		return 0

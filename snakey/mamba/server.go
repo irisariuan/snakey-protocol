@@ -194,7 +194,12 @@ func (s *Server) readLoop(sock *udpSock) {
 					if ipLen(sl.pt) > 0 {
 						queue(ss.in, sl.bp, sl.pt)
 					} else {
+						bye := isBye(sl.pt)
 						bufs.Put(sl.bp)
+						if bye {
+							ss.Close()
+							continue
+						}
 					}
 					ss.keepalive()
 				}
@@ -462,7 +467,12 @@ func (ss *serverSession) receive(pkt []byte) bool {
 		if ipLen(pt) > 0 {
 			queue(ss.in, bp, pt)
 		} else {
+			bye := isBye(pt)
 			bufs.Put(bp)
+			if bye {
+				ss.Close()
+				return true
+			}
 		}
 		ss.keepalive()
 		return true

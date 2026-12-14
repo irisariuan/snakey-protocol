@@ -88,6 +88,8 @@ counter (4) | ChaCha20-Poly1305( IP packet [+ padding] ) | tag (16)
   within about 1 to 4 s. The server still never answers what it cannot
   authenticate. A client gives up after 35 s without hearing from the server;
   a server drops a session after 60 s.
+- A client that closes sends a goodbye twice: a data packet whose plaintext
+  is the single byte 0 (21 bytes). The server ends the session at once.
 - The first 32 packets are padded to random lengths when shaping is on
   (padding sits inside the encryption, so it costs no header).
 

@@ -215,6 +215,10 @@ func server(args []string) error {
 		return err
 	}
 	allow.SetExtra(book.Device)
+	ended := func(g pass.Grant) {
+		log.Info("pass ended", "id", g.ID, "guest", g.Name, "issuer", g.Issuer)
+		router.Kick(g.Addresses)
+	}
 	ep := &tunnel.Endpoint{
 		Identity: id,
 		Allow:    allow,
@@ -227,25 +231,20 @@ func server(args []string) error {
 		Gateways: gateways,
 		MTU:      mtu,
 		Shape:    c.Shape.policy(),
-		Serve:    router.Serve,
-		Log:      log,
+		// A guest's pass ends with its session.
+		Serve: book.Serve(router.Serve, ended),
+		Log:   log,
 	}
 	log.Info("snakey server", "pin", pin, "tun", dev.Name(), "mtu", mtu, "routes", routes, "devices", len(c.Devices))
 
 	errc := make(chan error, 3)
 	go func() { errc <- router.Run() }()
 
-	ended := func(g pass.Grant) {
-		log.Info("pass ended", "id", g.ID, "guest", g.Name, "issuer", g.Issuer)
-		router.Kick(g.Addresses)
-	}
 	stopBook := make(chan struct{})
 	defer close(stopBook)
 	go book.Run(stopBook, ended)
 	if c.issuers() > 0 {
-		ps, err := pass.Listen(gateways, c.PassPort, pass.Handler(book, c.passCaller(lookup), func(g pass.Grant) {
-			ended(g)
-		}))
+		ps, err := pass.Listen(gateways, c.PassPort, pass.Handler(book, c.passCaller(lookup), ended))
 		if err != nil {
 			return err
 		}

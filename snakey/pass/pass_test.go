@@ -290,3 +290,66 @@ func freePort(t *testing.T) int {
 	defer ln.Close()
 	return ln.Addr().(*net.TCPAddr).Port
 }
+
+type fakeSession struct {
+	tunnel.Session
+	p tunnel.Params
+}
+
+func (f fakeSession) Params() tunnel.Params { return f.p }
+
+func TestOneSessionPerPass(t *testing.T) {
+	c := &clock{t: time.Unix(1_800_000_000, 0)}
+	b := newBook(c)
+	guest := pin(t)
+	g, err := b.Issue(router, routerParams, Request{Name: "phone", Pin: guest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, _ := b.Device(guest)
+	p, ok := b.Params(dev)
+	if !ok {
+		t.Fatal("first use refused")
+	}
+	var ended []string
+	inside := make(chan struct{})
+	release := make(chan struct{})
+	serve := b.Serve(func(s tunnel.Session) error {
+		// While live, a re-handshake (Mamba) may look the device up again.
+		if _, ok := b.Params(dev); !ok {
+			t.Error("lookup inside the live session refused")
+		}
+		close(inside)
+		<-release
+		return nil
+	}, func(g Grant) { ended = append(ended, g.ID) })
+	done := make(chan struct{})
+	go func() { serve(fakeSession{p: p}); close(done) }()
+	<-inside
+	close(release)
+	<-done
+	if len(ended) != 1 || ended[0] != g.ID {
+		t.Fatalf("ended %v", ended)
+	}
+	if _, ok := b.Device(guest); ok {
+		t.Fatal("pass outlived its session")
+	}
+	if _, ok := b.Params(dev); ok {
+		t.Fatal("second session allowed")
+	}
+	// Used but never served (a handshake that failed after the lookup):
+	// no second session either.
+	g2, _ := b.Issue(router, routerParams, Request{Pin: guest})
+	dev, _ = b.Device(guest)
+	b.Params(dev)
+	if _, ok := b.Params(dev); ok {
+		t.Fatal("used pass allowed a second session")
+	}
+	_ = g2
+	// A fixed device's session passes through.
+	called := false
+	b.Serve(func(tunnel.Session) error { called = true; return nil }, nil)(fakeSession{p: routerParams})
+	if !called {
+		t.Fatal("fixed device not served")
+	}
+}

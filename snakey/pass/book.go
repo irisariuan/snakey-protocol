@@ -15,7 +15,10 @@
 //     the guest's private key, because the server only accepts the keys
 //     named in the request.
 //  4. The guest connects with its own keys. The pass must be used within
-//     UseWindow, and it lives only while the issuing device renews it
+//     UseWindow and serves exactly one session: when that session ends
+//     (the guest disconnects, or a second session replaces it), the pass
+//     ends and a reconnect needs a new pass. While the session runs, the
+//     pass lives only as long as the issuing device renews it
 //     (Client.Renew) at least every Lease. When renewal stops, or the
 //     issuing device cancels it, the pass ends and the server closes the
 //     guest's session.
@@ -81,8 +84,11 @@ type Grant struct {
 	UseBy time.Time `json:"use_by"`
 	// LeaseUntil is when the pass ends unless renewed.
 	LeaseUntil time.Time `json:"lease_until"`
-	// Used is set once the guest has connected.
+	// Used is set once the guest has connected. A pass is good for one
+	// session: when that session ends, the pass ends.
 	Used bool `json:"used"`
+	// Live is set while the guest's session runs.
+	Live bool `json:"live"`
 
 	params tunnel.Params
 	mamba  mamba.Key
@@ -374,18 +380,67 @@ func (b *Book) MambaDevice(k mamba.Key) (auth.Device, bool) {
 // Params returns the session parameters of a guest device and marks its
 // pass used. Call it from the endpoint's Lookup for devices the fixed list
 // does not know.
+//
+// A pass serves one session. Once used, Params answers again only while
+// that session is live (Mamba asks again when the guest re-handshakes or
+// moves to a new address inside the same session); a new session after
+// the first one ended is refused, because the pass ended with it (Serve).
 func (b *Book) Params(dev auth.Device) (tunnel.Params, bool) {
 	now := b.cfg.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	g, ok := b.byPin[dev.Pin]
-	if !ok || !g.valid(now) || dev != g.Device() {
+	if !ok || !g.valid(now) || dev != g.Device() || (g.Used && !g.Live) {
 		return tunnel.Params{}, false
 	}
 	g.Used = true
 	p := g.params
 	p.Addresses = slices.Clone(p.Addresses)
 	return p, true
+}
+
+// Serve wraps an endpoint's Serve function. A guest's pass ends the moment
+// its session ends, however it ends: the guest disconnected, its session
+// was replaced by a second one, or the server closed it. ended is called
+// with the pass; close whatever else the guest holds there (a replacing
+// session: tunnel.Router.Kick(g.Addresses)). Sessions of fixed devices
+// pass through untouched.
+func (b *Book) Serve(serve func(tunnel.Session) error, ended func(Grant)) func(tunnel.Session) error {
+	return func(s tunnel.Session) error {
+		id := b.begin(s.Params().Addresses)
+		if id == "" {
+			return serve(s)
+		}
+		err := serve(s)
+		b.mu.Lock()
+		g, ok := b.byID[id]
+		if ok {
+			b.removeLocked(g)
+		}
+		b.mu.Unlock()
+		if ok && ended != nil {
+			ended(g.copy())
+		}
+		return err
+	}
+}
+
+// begin marks the pass that owns addrs live and returns its id ("" when
+// the addresses belong to no pass).
+func (b *Book) begin(addrs []netip.Prefix) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, g := range b.byID {
+		for _, a := range g.Addresses {
+			for _, x := range addrs {
+				if a.Addr() == x.Addr().Unmap() {
+					g.Live = true
+					return g.ID
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // Sweep removes passes that ended and returns them, so the caller can

@@ -145,6 +145,34 @@ for T in mamba quic ws; do
 	GADDR=$(ip -n $G -4 addr show dev snakey0 | sed -n 's/.*inet \([0-9.]*\).*/\1/p')
 	[ "$GADDR" != "10.98.0.2" ] && [ -n "$GADDR" ] || fail "$T: guest got address '$GADDR'"
 	echo "   guest connected as $GADDR, ping ok"
+	# One session per pass: once the guest disconnects, the same token
+	# must not connect again.
+	stop $GPID
+	wait_log server.log "pass ended" 50 || fail "$T: pass did not end with the guest's session"
+	: > guest.log
+	ip netns exec $G "$BIN" client -config guest.json 2>> guest.log &
+	GPID=$!
+	PIDS="$PIDS $GPID"
+	sleep 4
+	grep -q "tunnel up" guest.log && fail "$T: the token connected a second time"
+	stop $GPID
+	echo "   disconnected: the same token is refused"
+	grep -v "pass ended" server.log > server.log.tmp || true; cat server.log.tmp > server.log
+	# A new pass, then cancel while connected.
+	kill -INT $HPID; wait $HPID 2>/dev/null || true
+	: > token
+	ip netns exec $I "$BIN" pass issue -config router.json -server 10.98.0.1 -name phone -pin "$GPIN" -mamba-key "$(key guest public)" -hold > token 2> issue.log &
+	HPID=$!
+	PIDS="$PIDS $HPID"
+	wait_log token "snakey-pass:" 50 || fail "$T: no second token"
+	"$BIN" pass client -token "$(cat token)" -cert guest.crt -key guest.key -mamba-key "$(key guest private)" > guest.json
+	sed -i "s/\"server_pin\"/\"transports\": [\"$T\"], \"no_server_dns\": true, \"server_pin\"/" guest.json
+	: > guest.log
+	ip netns exec $G "$BIN" client -config guest.json 2>> guest.log &
+	GPID=$!
+	PIDS="$PIDS $GPID"
+	wait_log guest.log "tunnel up" 100 || fail "$T: guest did not connect with a new token"
+	ip netns exec $G ping -c 2 -W 2 -q 192.168.78.1 >/dev/null || fail "$T: ping with the new token"
 	# Stopping the issuer's hold cancels the pass: the server must end
 	# the guest's session and refuse it from then on.
 	kill -INT $HPID

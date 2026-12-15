@@ -397,3 +397,107 @@ func TestServerGrantsAtMostItsLanes(t *testing.T) {
 	}
 	waitFor(t, "2 lanes", func() bool { return cs.LanesUp() == 2 })
 }
+
+func TestPassthroughFrames(t *testing.T) {
+	var secret [secretSize]byte
+	secret[3] = 9
+	s := newSealer(&secret, 0, 0, toClient)
+	pkt := make([]byte, 600)
+	for i := range pkt {
+		pkt[i] = byte(i)
+	}
+	var wire []byte
+	wire = s.sealSplit(wire, pkt, 40)
+	wire = s.seal(wire, pkt[:100])
+	wire = s.sealSplit(wire, pkt, 52)
+	if len(wire) != 3*FrameOverhead+2+600+100+600 {
+		t.Fatalf("wire is %d bytes", len(wire))
+	}
+	if !bytes.Equal(wire[lenSize+1+40+tagSize:lenSize+1+40+tagSize+560], pkt[40:]) {
+		t.Fatal("passthrough payload was changed")
+	}
+	o := newOpener(&secret, 0, 0, toClient)
+	r := bytes.NewReader(wire)
+	for i, want := range [][]byte{pkt, pkt[:100], pkt} {
+		got, err := o.readFrame(r, make([]byte, 0, bufSize))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("frame %d: %v", i, err)
+		}
+	}
+	// The split byte and the headers are authenticated.
+	for _, pos := range []int{2, 3, 20} {
+		bad := bytes.Clone(wire)
+		bad[pos] ^= 1
+		if _, err := newOpener(&secret, 0, 0, toClient).readFrame(bytes.NewReader(bad), make([]byte, 0, bufSize)); err == nil {
+			t.Fatalf("flip at %d not caught", pos)
+		}
+	}
+}
+
+// tlsPacket is a TCP packet of one TLS connection whose payload starts
+// with a record header of type typ.
+func tlsPacket(src, dst netip.Addr, sport, dport uint16, seq uint32, typ byte, n int) []byte {
+	pay := make([]byte, 5+n)
+	pay[0], pay[1], pay[2] = typ, 3, 3
+	binary.BigEndian.PutUint16(pay[3:5], uint16(n))
+	for i := 5; i < len(pay); i++ {
+		pay[i] = byte(i * 7)
+	}
+	p := make([]byte, 40+len(pay))
+	p[0] = 0x45
+	binary.BigEndian.PutUint16(p[2:4], uint16(len(p)))
+	p[8], p[9] = 64, 6
+	s4, d4 := src.As4(), dst.As4()
+	copy(p[12:16], s4[:])
+	copy(p[16:20], d4[:])
+	binary.BigEndian.PutUint16(p[20:22], sport)
+	binary.BigEndian.PutUint16(p[22:24], dport)
+	binary.BigEndian.PutUint32(p[24:28], seq)
+	p[32] = 5 << 4
+	p[33] = 0x18
+	copy(p[40:], pay)
+	return p
+}
+
+func TestPassthroughEndToEnd(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	w.srv.Close()
+	srv, err := Listen("127.0.0.1:0", Config{Key: w.srvKey, Passthrough: true, Device: func(pub mamba.Key) (auth.Device, bool) {
+		return auth.Device{Name: "phone"}, pub == w.cliPub
+	}}, w.ep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.srv = srv
+	tgt := w.target()
+	tgt.Passthrough = true
+	sess, err := Dial(context.Background(), tgt, &tunnel.Dialer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := sess.(*clientSession)
+	defer s.Close()
+	ss := (<-w.sessions).(*serverSession)
+	cliDev := testkit.NewDevice(256)
+	go tunnel.Pump(context.Background(), cliDev, s)
+	defer cliDev.Close()
+	cliDev.In <- tlsPacket(clientAddr, lanHost, 50000, 443, 1, 0x16, 200)
+	recv(t, w.srvDev.Out)
+	w.srvDev.In <- tlsPacket(lanHost, clientAddr, 443, 50000, 1, 0x16, 100)
+	recv(t, cliDev.Out)
+	for i := range 20 {
+		up := tlsPacket(clientAddr, lanHost, 50000, 443, uint32(1000+i*2000), 0x17, 1000)
+		cliDev.In <- bytes.Clone(up)
+		if got := recv(t, w.srvDev.Out); !bytes.Equal(got, up) {
+			t.Fatalf("up %d changed", i)
+		}
+		down := tlsPacket(lanHost, clientAddr, 443, 50000, uint32(9000+i*2000), 0x17, 1000)
+		w.srvDev.In <- bytes.Clone(down)
+		if got := recv(t, cliDev.Out); !bytes.Equal(got, down) {
+			t.Fatalf("down %d changed", i)
+		}
+	}
+	if s.Passed() != 20 || ss.Passed() != 20 {
+		t.Fatalf("passed through: client %d, server %d; want 20 each", s.Passed(), ss.Passed())
+	}
+}

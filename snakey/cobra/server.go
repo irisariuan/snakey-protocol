@@ -18,6 +18,7 @@ import (
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
 	"github.com/irisariuan/snakey-protocol/snakey/mamba"
+	"github.com/irisariuan/snakey-protocol/snakey/passthru"
 	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
 )
 
@@ -32,6 +33,10 @@ type Config struct {
 	// Congestion names the kernel congestion control for what the server
 	// sends, such as "bbr" (Linux only). Empty keeps the default.
 	Congestion string
+	// Passthrough encrypts only the headers of packets whose payload is
+	// already encrypted (package passthru). Off by default. The server
+	// understands such frames from clients either way.
+	Passthrough bool
 }
 
 // maxPending bounds connections that have not finished a handshake or a
@@ -256,6 +261,9 @@ func (s *Server) handshake(c net.Conn, first []byte) bool {
 		secret: secret, next: make([]uint32, lanes)}
 	ss.params = p
 	ss.peer = dev.Name
+	if s.cfg.Passthrough {
+		ss.cls = passthru.New()
+	}
 	if ap, err := netAddrPort(c.RemoteAddr()); err == nil {
 		ss.under = ap
 	}

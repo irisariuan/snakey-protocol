@@ -15,6 +15,7 @@ import (
 	"github.com/flynn/noise"
 
 	"github.com/irisariuan/snakey-protocol/snakey/mamba"
+	"github.com/irisariuan/snakey-protocol/snakey/passthru"
 	"github.com/irisariuan/snakey-protocol/snakey/shape"
 	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
 )
@@ -34,6 +35,11 @@ type Target struct {
 	// as "bbr" (Linux only; a kernel without it keeps its default). Empty
 	// keeps the system default.
 	Congestion string
+	// Passthrough encrypts only the headers of packets whose payload is
+	// already encrypted (TLS after its handshake, QUIC short headers;
+	// package passthru). Off by default: those payload bytes then cross
+	// as they are. Every Cobra server understands such frames.
+	Passthrough bool
 }
 
 // Client timers.
@@ -184,6 +190,9 @@ func handshake(ctx context.Context, nd *net.Dialer, raddr netip.AddrPort, t Targ
 		secret: secret, congestion: t.Congestion,
 		gens: make([]uint32, granted), acked: make([]uint32, granted)}
 	s.params = p
+	if t.Passthrough {
+		s.cls = passthru.New()
+	}
 	s.laneDown = s.rejoinLater
 	l0 := newLane(0, 0, conn, newSealer(&secret, 0, 0, toServer), newOpener(&secret, 0, 0, toClient))
 	l0.up.Store(true)

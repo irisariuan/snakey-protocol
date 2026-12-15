@@ -2,7 +2,6 @@ package mamba
 
 import (
 	"context"
-	"encoding/binary"
 	"net"
 	"net/netip"
 	"runtime"
@@ -33,6 +32,7 @@ type world struct {
 	policy       shape.Policy
 	sessionsSeen chan tunnel.Session
 	listen       func(addr string) (*Server, error)
+	passthrough  bool // for servers listened to from now on
 }
 
 func newWorld(t *testing.T, policy shape.Policy) *world {
@@ -62,7 +62,7 @@ func newWorld(t *testing.T, policy shape.Policy) *world {
 		},
 	}
 	w.listen = func(addr string) (*Server, error) {
-		return Listen(addr, Config{Key: srvKey, Device: func(pub Key) (auth.Device, bool) {
+		return Listen(addr, Config{Key: srvKey, Passthrough: w.passthrough, Device: func(pub Key) (auth.Device, bool) {
 			return auth.Device{Name: "phone"}, pub == cliPub
 		}}, ep)
 	}
@@ -288,7 +288,7 @@ func TestRekeyAndRoaming(t *testing.T) {
 	if err != nil {
 		t.Fatalf("nothing at the new address: %v", err)
 	}
-	pt, err := k.recv.Decrypt(nil, decodeCounter(0, false, binary.BigEndian.Uint32(buf)), buf[:HeaderSize], buf[HeaderSize:n])
+	pt, err := k.recv.Decrypt(nil, decodeCounter(0, false, counterOf(buf)), buf[:HeaderSize], buf[HeaderSize:n])
 	if err != nil || testkit.Tag(pt) != 301 {
 		t.Fatalf("after roaming down: err %v", err)
 	}
@@ -313,8 +313,10 @@ func TestDecodeCounter(t *testing.T) {
 	}{
 		{0, false, 0, 0},
 		{0, true, 1, 1},
+		{0x7fff_fff0, true, 5, 0x8000_0005},
+		{0x8000_0005, true, 0x7fff_fff0, 0x7fff_fff0},
 		{0xffff_fff0, true, 5, 0x1_0000_0005},
-		{0x1_0000_0005, true, 0xffff_fff0, 0xffff_fff0},
+		{0x1_0000_0005, true, 0x7fff_fff0, 0xffff_fff0},
 		{0x5_0000_0000, true, 0x10, 0x5_0000_0010},
 	}
 	for _, c := range cases {

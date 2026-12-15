@@ -237,6 +237,9 @@ func server(args []string) error {
 		Log:   log,
 	}
 	log.Info("snakey server", "pin", pin, "tun", dev.Name(), "mtu", mtu, "routes", routes, "devices", len(c.Devices))
+	if c.Passthrough {
+		log.Warn("passthrough is on: already encrypted payloads cross Mamba and Cobra without a second encryption")
+	}
 
 	errc := make(chan error, 3)
 	go func() { errc <- router.Run() }()
@@ -278,7 +281,7 @@ func server(args []string) error {
 		if err != nil {
 			return err
 		}
-		ms, err := mamba.Listen(c.MambaListen, mamba.Config{Key: key, NoOffload: c.MambaNoOffload, Device: func(pub mamba.Key) (auth.Device, bool) {
+		ms, err := mamba.Listen(c.MambaListen, mamba.Config{Key: key, NoOffload: c.MambaNoOffload, Passthrough: c.Passthrough, Device: func(pub mamba.Key) (auth.Device, bool) {
 			if d, ok := devs[pub]; ok {
 				return d, true
 			}
@@ -301,7 +304,7 @@ func server(args []string) error {
 		if err != nil {
 			return err
 		}
-		cs, err := cobra.Listen(c.CobraListen, cobra.Config{Key: key, MaxLanes: c.CobraLanes, Congestion: c.CobraCongestion,
+		cs, err := cobra.Listen(c.CobraListen, cobra.Config{Key: key, MaxLanes: c.CobraLanes, Congestion: c.CobraCongestion, Passthrough: c.Passthrough,
 			Device: func(pub mamba.Key) (auth.Device, bool) {
 				if d, ok := devs[pub]; ok {
 					return d, true
@@ -399,6 +402,7 @@ func client(args []string) error {
 		var t mamba.Target
 		t.Addr = c.Mamba.Addr
 		t.NoOffload = c.Mamba.NoOffload
+		t.Passthrough = c.Passthrough
 		if t.ServerKey, err = mamba.ParseKey(c.Mamba.ServerKey); err != nil {
 			return fmt.Errorf("mamba: server_key: %w", err)
 		}

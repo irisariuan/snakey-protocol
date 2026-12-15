@@ -16,6 +16,7 @@ import (
 
 	"github.com/flynn/noise"
 
+	"github.com/irisariuan/snakey-protocol/snakey/passthru"
 	"github.com/irisariuan/snakey-protocol/snakey/shape"
 	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
 )
@@ -75,6 +76,11 @@ type Target struct {
 	// GRO on Linux). Batched sends and receives stay on. Offload is used
 	// only where the kernel supports it.
 	NoOffload bool
+	// Passthrough encrypts only the headers of packets whose payload is
+	// already encrypted (TLS after its handshake, QUIC short headers;
+	// package passthru), where the server understands it. Off by
+	// default: those payload bytes then cross as they are.
+	Passthrough bool
 }
 
 // Dial runs the handshake and returns the session. If d.Early is set, the
@@ -124,6 +130,9 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 			in:         make(chan *[]byte, queueLen),
 			done:       make(chan struct{}),
 		}
+		if t.Passthrough {
+			s.cls = passthru.New()
+		}
 		var early []byte
 		if d.Early != nil {
 			early = d.Early()
@@ -153,6 +162,7 @@ type clientSession struct {
 	me            noise.DHKey
 	myMac, srvMac macKey
 	shape         shape.Policy
+	cls           *passthru.Classifier // nil unless passthrough is on
 	peer          string
 	under         netip.Addr
 	params        tunnel.Params
@@ -287,6 +297,7 @@ func (s *clientSession) handshake(ctx context.Context, early []byte) error {
 func (s *clientSession) start() {
 	// The first data packet tells the server the client has the new
 	// keys; until then the server answers with the old ones.
+	s.noticeRx()
 	if s.pendHold != nil {
 		s.WritePacket(s.pendHold)
 		s.pendHold = nil
@@ -365,7 +376,26 @@ func (s *clientSession) slow(pkt []byte) {
 		s.cur.Store(k)
 		s.heard(time.Now().UnixNano())
 		s.send(nil) // confirms the new keys to the server
+		s.noticeRx()
 	}
+}
+
+// noticeRx tells a server that announced passthrough that this client
+// understands passthrough packets too. The server forgets it at every
+// handshake, so it is sent after each one.
+func (s *clientSession) noticeRx() {
+	if s.params.Passthrough {
+		s.control(rxNotice)
+	}
+}
+
+// split returns how many header bytes of pt to encrypt alone, or 0 to
+// encrypt it whole.
+func (s *clientSession) split(pt []byte) int {
+	if s.cls == nil || !s.params.Passthrough {
+		return 0
+	}
+	return s.cls.Split(pt)
 }
 
 func (s *clientSession) receive(pkt []byte) bool {
@@ -452,13 +482,16 @@ func (s *clientSession) timers() {
 func (s *clientSession) send(pt []byte) error {
 	k := s.cur.Load()
 	n := atomic.AddUint64(&k.sendCtr, 1) - 1
+	split := 0
 	if len(pt) > 0 {
 		if seq := s.sent.Add(1) - 1; s.shape.Active(seq) {
 			pt = append(slices.Clip(pt), make([]byte, s.shape.PadLen(len(pt), s.params.MTU))...)
+		} else {
+			split = s.split(pt)
 		}
 	}
 	bp := bufs.Get().(*[]byte)
-	*bp = k.seal((*bp)[:0], n, pt)
+	*bp = k.sealSplit((*bp)[:0], n, pt, split)
 	err := s.sock.write([][]byte{*bp}, netip.AddrPort{}, local{})
 	bufs.Put(bp)
 	s.sentAt(time.Now().UnixNano())
@@ -473,14 +506,20 @@ func (s *clientSession) WritePackets(pkts [][]byte) error {
 		return tunnel.ErrClosed
 	default:
 	}
+	var splits []int
+	if s.cls != nil && s.params.Passthrough {
+		splits = make([]int, len(pkts))
+	}
 	for i, pt := range pkts {
 		if seq := s.sent.Add(1) - 1; s.shape.Active(seq) {
 			pkts[i] = append(slices.Clip(pt), make([]byte, s.shape.PadLen(len(pt), s.params.MTU))...)
+		} else if splits != nil {
+			splits[i] = s.cls.Split(pt)
 		}
 	}
 	k := s.cur.Load()
 	outs := make([]*[]byte, len(pkts))
-	sealBatch(k, pkts, outs)
+	sealBatch(k, pkts, outs, splits)
 	wire := make([][]byte, len(outs))
 	for i, bp := range outs {
 		wire[i] = *bp
@@ -545,6 +584,11 @@ func (s *clientSession) Close() error {
 // bye tells the server the session is over, so it ends it at once instead
 // of after IdleAfter. Sent twice, since UDP may lose one; best effort.
 func (s *clientSession) bye() {
+	s.control(byePacket)
+}
+
+// control sends a control message twice (UDP may lose one), unpadded.
+func (s *clientSession) control(msg []byte) {
 	k := s.cur.Load()
 	if k == nil {
 		return
@@ -552,7 +596,7 @@ func (s *clientSession) bye() {
 	for range 2 {
 		n := atomic.AddUint64(&k.sendCtr, 1) - 1
 		bp := bufs.Get().(*[]byte)
-		*bp = k.seal((*bp)[:0], n, byePacket)
+		*bp = k.seal((*bp)[:0], n, msg)
 		s.sock.write([][]byte{*bp}, netip.AddrPort{}, local{})
 		bufs.Put(bp)
 	}

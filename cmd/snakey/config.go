@@ -108,6 +108,14 @@ type serverConfig struct {
 	// server sends on Cobra, such as "bbr" (Linux only; a kernel
 	// without it keeps its default).
 	CobraCongestion string `json:"cobra_congestion,omitempty"`
+	// Passthrough, on Mamba and Cobra, encrypts only the headers of
+	// packets whose payload is already encrypted end to end (TLS after
+	// its handshake, QUIC short headers) and sends their payload as it
+	// is. Off by default. It saves CPU, but those payload bytes look the
+	// same inside the tunnel as after it, so someone watching both ends
+	// can match them; the tunnel no longer checks them either (the
+	// application's TLS or QUIC does).
+	Passthrough bool `json:"passthrough,omitempty"`
 	// WSListen is the TCP address of the WebSocket transport, e.g.
 	// "127.0.0.1:8443" behind a Cloudflare Tunnel. Empty turns it off.
 	WSListen string `json:"ws_listen,omitempty"`
@@ -206,6 +214,14 @@ type clientConfig struct {
 	// announces, reached through the tunnel, so lookups do not go to the
 	// local network's resolver. Ignored with no_routes.
 	NoServerDNS bool `json:"no_server_dns,omitempty"`
+	// Passthrough, on Mamba and Cobra, encrypts only the headers of
+	// packets whose payload is already encrypted end to end (TLS after
+	// its handshake, QUIC short headers) and sends their payload as it
+	// is. Off by default. It saves CPU, but those payload bytes look the
+	// same inside the tunnel as after it, so someone watching both ends
+	// can match them; the tunnel no longer checks them either (the
+	// application's TLS or QUIC does).
+	Passthrough bool `json:"passthrough,omitempty"`
 }
 
 func loadConfig(path string, v any) (dir string, err error) {
@@ -350,7 +366,7 @@ var defaultOrder = []string{"mamba", "cobra", "quic", "ws"}
 // cobraTarget builds the Cobra target, taking the keys from the mamba
 // block where the cobra block has none.
 func (c *clientConfig) cobraTarget() (cobra.Target, error) {
-	t := cobra.Target{Addr: c.Cobra.Addr, Lanes: c.Cobra.Lanes, Congestion: c.Cobra.Congestion}
+	t := cobra.Target{Addr: c.Cobra.Addr, Lanes: c.Cobra.Lanes, Congestion: c.Cobra.Congestion, Passthrough: c.Passthrough}
 	srv, key := c.Cobra.ServerKey, c.Cobra.Key
 	if c.Mamba != nil {
 		srv = cmp.Or(srv, c.Mamba.ServerKey)

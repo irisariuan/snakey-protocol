@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/irisariuan/snakey-protocol/snakey/passthru"
 	"github.com/irisariuan/snakey-protocol/snakey/shape"
 	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
 )
@@ -63,15 +64,22 @@ type lane struct {
 	up       atomic.Bool
 	lastSend atomic.Int64
 	lastRecv atomic.Int64
-	out      chan *[]byte
+	out      chan frame
 	done     chan struct{}
 	once     sync.Once
+}
+
+// frame is a payload waiting for a lane's writer. split > 0 marks a
+// passthrough frame: only its first split bytes get encrypted.
+type frame struct {
+	bp    *[]byte
+	split int
 }
 
 func newLane(idx int, gen uint32, conn net.Conn, s *sealer, o *opener) *lane {
 	now := time.Now().UnixNano()
 	l := &lane{idx: idx, gen: gen, conn: conn, seal: s, open: o,
-		out: make(chan *[]byte, laneQueue), done: make(chan struct{})}
+		out: make(chan frame, laneQueue), done: make(chan struct{})}
 	l.lastSend.Store(now)
 	l.lastRecv.Store(now)
 	return l
@@ -86,9 +94,11 @@ func (l *lane) close() {
 
 // enqueue hands a plaintext payload to the lane's writer. It never
 // blocks: a full queue drops the payload.
-func (l *lane) enqueue(bp *[]byte) bool {
+func (l *lane) enqueue(bp *[]byte) bool { return l.enqueueSplit(bp, 0) }
+
+func (l *lane) enqueueSplit(bp *[]byte, split int) bool {
 	select {
-	case l.out <- bp:
+	case l.out <- frame{bp, split}:
 		return true
 	default:
 		bufs.Put(bp)
@@ -101,20 +111,20 @@ func (l *lane) enqueue(bp *[]byte) bool {
 func (l *lane) writeLoop() {
 	buf := make([]byte, 0, writeBatch*(1500+FrameOverhead))
 	for {
-		var bp *[]byte
+		var f frame
 		select {
-		case bp = <-l.out:
+		case f = <-l.out:
 		case <-l.done:
 			return
 		}
-		buf = l.seal.seal(buf[:0], *bp)
-		bufs.Put(bp)
+		buf = l.seal.sealSplit(buf[:0], *f.bp, f.split)
+		bufs.Put(f.bp)
 	more:
 		for n := 1; n < writeBatch; n++ {
 			select {
-			case bp = <-l.out:
-				buf = l.seal.seal(buf, *bp)
-				bufs.Put(bp)
+			case f = <-l.out:
+				buf = l.seal.sealSplit(buf, *f.bp, f.split)
+				bufs.Put(f.bp)
 			default:
 				break more
 			}
@@ -135,9 +145,11 @@ type core struct {
 	done   chan struct{}
 	once   sync.Once
 	shape  shape.Policy
+	cls    *passthru.Classifier // nil unless passthrough is on
 	mtu    int
 	sent   atomic.Uint64
 	drops  atomic.Uint64
+	passed atomic.Uint64 // packets sent with passthrough
 	params tunnel.Params
 	under  netip.Addr
 	peer   string
@@ -266,11 +278,17 @@ func (c *core) send(b []byte) error {
 	}
 	bp := bufs.Get().(*[]byte)
 	p := append((*bp)[:0], b...)
+	split := 0
 	if seq := c.sent.Add(1) - 1; c.shape.Active(seq) {
 		p = append(p, make([]byte, c.shape.PadLen(len(p), c.mtu))...)
+	} else if c.cls != nil {
+		split = c.cls.Split(p)
 	}
 	*bp = p
-	if !l.enqueue(bp) {
+	if split > 0 {
+		c.passed.Add(1)
+	}
+	if !l.enqueueSplit(bp, split) {
 		c.drops.Add(1)
 	}
 	return nil
@@ -380,6 +398,9 @@ func (c *core) Underlay() netip.Addr  { return c.under }
 // Dropped counts packets dropped because no lane was up or a lane's
 // queue was full.
 func (c *core) Dropped() uint64 { return c.drops.Load() }
+
+// Passed counts packets sent with passthrough (headers encrypted only).
+func (c *core) Passed() uint64 { return c.passed.Load() }
 
 // LanesUp counts the lanes that carry traffic now.
 func (c *core) LanesUp() int {

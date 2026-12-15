@@ -291,6 +291,35 @@ func nonce(n uint64) [chacha20poly1305.NonceSize]byte {
 	return b
 }
 
+// ptFlag marks a passthrough frame in the length field: frames are at
+// most maxFrame bytes, so the top bit is free.
+const ptFlag = 0x8000
+
+// sealSplit appends one frame carrying pt to out. With split > 0 only the
+// first split bytes (the packet's headers) are encrypted and the rest is
+// copied as it is (passthrough):
+//
+//	len | 0x8000 (2) | split (1) | ChaCha20-Poly1305(pt[:split]) | rest of pt
+//
+// The unmasked length and the split byte are the additional data.
+func (s *sealer) sealSplit(out, pt []byte, split int) []byte {
+	if split <= 0 || split > 255 || split >= len(pt) {
+		return s.seal(out, pt)
+	}
+	l := 1 + split + tagSize + len(pt) - split
+	var ad [lenSize + 1]byte
+	binary.BigEndian.PutUint16(ad[:], uint16(l)|ptFlag)
+	ad[lenSize] = byte(split)
+	nc := nonce(s.ctr)
+	s.ctr++
+	start := len(out)
+	out = append(out, ad[:]...)
+	out = s.aead.Seal(out, nc[:], pt[:split], ad[:])
+	out = append(out, pt[split:]...)
+	s.mask.XORKeyStream(out[start:start+lenSize], out[start:start+lenSize])
+	return out
+}
+
 // seal appends one frame carrying pt to out.
 func (s *sealer) seal(out, pt []byte) []byte {
 	l := len(pt) + tagSize
@@ -312,7 +341,8 @@ func (o *opener) readFrame(r io.Reader, out []byte) ([]byte, error) {
 		return nil, err
 	}
 	o.mask.XORKeyStream(hdr[:], hdr[:])
-	l := int(binary.BigEndian.Uint16(hdr[:]))
+	raw := binary.BigEndian.Uint16(hdr[:])
+	l := int(raw &^ ptFlag)
 	if l < tagSize || l > maxFrame {
 		return nil, errBadFrame
 	}
@@ -322,11 +352,29 @@ func (o *opener) readFrame(r io.Reader, out []byte) ([]byte, error) {
 	}
 	nc := nonce(o.ctr)
 	o.ctr++
-	pt, err := o.aead.Open(out, nc[:], body, hdr[:])
+	if raw&ptFlag == 0 {
+		pt, err := o.aead.Open(out, nc[:], body, hdr[:])
+		if err != nil {
+			return nil, errBadFrame
+		}
+		return pt, nil
+	}
+	// Passthrough: split | sealed headers | rest as it is. The rest is
+	// moved to the front of the buffer after the headers are opened in
+	// place, so nothing overlaps.
+	split := int(body[0])
+	end := 1 + split + tagSize
+	if split == 0 || l < end {
+		return nil, errBadFrame
+	}
+	ad := [lenSize + 1]byte{hdr[0], hdr[1], body[0]}
+	hdrPT, err := o.aead.Open(body[1:1], nc[:], body[1:end], ad[:])
 	if err != nil {
 		return nil, errBadFrame
 	}
-	return pt, nil
+	n := copy(out[len(out):cap(out)], hdrPT)
+	n += copy(out[len(out)+n:cap(out)], body[end:])
+	return out[:len(out)+n], nil
 }
 
 var errBadFrame = errors.New("cobra: bad frame")

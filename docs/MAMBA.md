@@ -169,3 +169,22 @@ Viper also sends ACKs: carrying 200 packets of 1,000 bytes to the device cost
   from an unknown address.
 - IPv6 underneath not tested (the test machine has no IPv6). No security
   review.
+
+## Passthrough (opt-in)
+
+With `"passthrough": true` (server config, device config, or both) Mamba
+encrypts only the IP and TCP/UDP headers of packets whose payload is already
+encrypted end to end (TLS after its handshake, QUIC short-header packets on
+port 443; `snakey/passthru` has the exact rules and what this gives up). The
+top bit of the counter field marks such a packet:
+
+```
+counter | 0x80000000 (4) | split (1) | ChaCha20-Poly1305(first split bytes) | tag (16) | rest of the IP packet, as it is
+```
+
+21 bytes per packet instead of 20. The counter field and split are
+authenticated; the rest is not checked by Mamba. Counters are now rebuilt
+from 31 bits. A server announces that it understands these packets in its
+session parameters (`Passthrough`), and a client that understands them says
+so after every handshake with the control message `0x00 'p'`, so neither
+side sends one to an older peer.

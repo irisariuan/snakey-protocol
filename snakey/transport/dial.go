@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/irisariuan/snakey-protocol/snakey/cdn"
+	"github.com/irisariuan/snakey-protocol/snakey/cobra"
 	"github.com/irisariuan/snakey-protocol/snakey/mamba"
 	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
 )
@@ -16,20 +17,25 @@ import (
 //
 // The protocols are named after snakes: Fast is Viper (HTTP/3 with
 // CONNECT-IP over QUIC), WS is Boa (WebSocket over TLS, through a CDN if
-// needed), Mamba is Mamba (Noise over plain UDP).
+// needed), Mamba is Mamba (Noise over plain UDP), Cobra is Cobra (Noise
+// over plain TCP, several connections at once).
 type Target struct {
 	Fast  *FastTarget
 	WS    *cdn.Target
 	Mamba *mamba.Target
+	Cobra *cobra.Target
 }
 
-// Name returns the protocol's config name: "quic", "ws" or "mamba".
+// Name returns the protocol's config name: "quic", "ws", "mamba" or
+// "cobra".
 func (t Target) Name() string {
 	switch {
 	case t.Fast != nil:
 		return "quic"
 	case t.Mamba != nil:
 		return "mamba"
+	case t.Cobra != nil:
+		return "cobra"
 	}
 	return "ws"
 }
@@ -47,6 +53,8 @@ func ProtocolName(transport string) string {
 		return "Boa"
 	case "mamba":
 		return "Mamba"
+	case "cobra":
+		return "Cobra"
 	}
 	return transport
 }
@@ -84,6 +92,8 @@ func Dial(ctx context.Context, targets []Target, d *tunnel.Dialer, attempt time.
 			s, err = cdn.Dial(actx, *t.WS, d)
 		case t.Mamba != nil:
 			s, err = mamba.Dial(actx, *t.Mamba, d)
+		case t.Cobra != nil:
+			s, err = cobra.Dial(actx, *t.Cobra, d)
 		default:
 			err = errors.New("empty target")
 		}

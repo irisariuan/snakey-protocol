@@ -32,9 +32,23 @@
 // index: a server finds the session by the packet's source address, and a
 // packet from an address it does not know is tried against each session's
 // keys (that is how a client that changed networks is found again). The
-// receiver rebuilds the full counter from the low 32 bits like a QUIC packet
+// receiver rebuilds the full counter from the low 31 bits like a QUIC packet
 // number (RFC 9000 Appendix A.3), and the full counter is the AEAD nonce, so
 // a nonce is never reused within one key.
+//
+// The top bit of the counter field marks a passthrough packet (opt-in, see
+// package passthru), whose payload is already encrypted end to end:
+//
+//	counter | 0x80000000 (4) | n (1) | ChaCha20-Poly1305(first n bytes) | tag (16) | rest of the IP packet, as it is
+//
+// Only the IP and transport headers are encrypted and authenticated; the
+// rest crosses as it is. The 4 counter bytes and n are the AEAD's
+// additional data. A side sends such packets only when it is configured
+// to and the peer said it understands them (the server in its session
+// parameters, the client with a notice right after each handshake), so
+// older peers never see one. Senders before passthrough used all 32 bits
+// for the counter, so they set the top bit only after 2^31 packets under
+// one key, which rekeying every RekeyAfter rules out.
 package mamba
 
 import (
@@ -63,6 +77,10 @@ const (
 	// UDPOverhead is Overhead plus the outer IPv6 and UDP headers: the
 	// most the network sees on top of a tunnelled packet.
 	UDPOverhead = Overhead + 40 + 8
+	// ptFlag marks a passthrough packet in the counter field.
+	ptFlag = 1 << 31
+	// ptOverhead is what a passthrough packet adds: one more byte.
+	ptOverhead = Overhead + 1
 
 	mac1Size = 16
 	version  = 1
@@ -190,10 +208,50 @@ type keys struct {
 // seal appends a data packet carrying pt to out, using counter n.
 func (k *keys) seal(out []byte, n uint64, pt []byte) []byte {
 	var hdr [HeaderSize]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(n))
+	binary.BigEndian.PutUint32(hdr[:], uint32(n)&^ptFlag)
 	out = append(out, hdr[:]...)
 	return k.send.Encrypt(out, n, hdr[:], pt)
 }
+
+// sealSplit is seal for a packet whose first split bytes are its headers
+// and the rest already encrypted: with split > 0 only the headers are
+// encrypted (a passthrough packet).
+func (k *keys) sealSplit(out []byte, n uint64, pt []byte, split int) []byte {
+	if split <= 0 || split > 255 || split >= len(pt) {
+		return k.seal(out, n, pt)
+	}
+	var hdr [HeaderSize + 1]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(n)|ptFlag)
+	hdr[HeaderSize] = byte(split)
+	out = append(out, hdr[:]...)
+	out = k.send.Encrypt(out, n, hdr[:], pt[:split])
+	return append(out, pt[split:]...)
+}
+
+// decrypt opens a data packet, plain or passthrough, under counter n.
+func (k *keys) decrypt(out []byte, n uint64, pkt []byte) ([]byte, error) {
+	if pkt[0]&0x80 == 0 {
+		return k.recv.Decrypt(out, n, pkt[:HeaderSize], pkt[HeaderSize:])
+	}
+	if len(pkt) < ptOverhead {
+		return nil, errShort
+	}
+	split := int(pkt[HeaderSize])
+	end := HeaderSize + 1 + split + TagSize
+	if split == 0 || len(pkt) < end {
+		return nil, errShort
+	}
+	out, err := k.recv.Decrypt(out, n, pkt[:HeaderSize+1], pkt[HeaderSize+1:end])
+	if err != nil {
+		return nil, err
+	}
+	return append(out, pkt[end:]...), nil
+}
+
+var errShort = errors.New("mamba: packet too short")
+
+// counterOf returns the low 31 bits of a data packet's counter.
+func counterOf(pkt []byte) uint32 { return binary.BigEndian.Uint32(pkt) &^ ptFlag }
 
 // open decrypts a data packet into out. It does not mark the counter as
 // seen: the caller does that with accept once it keeps the packet.
@@ -201,25 +259,25 @@ func (k *keys) open(out, pkt []byte) ([]byte, uint64, bool) {
 	if len(pkt) < Overhead {
 		return nil, 0, false
 	}
-	n := decodeCounter(k.window.top, k.window.any, binary.BigEndian.Uint32(pkt))
+	n := decodeCounter(k.window.top, k.window.any, counterOf(pkt))
 	if !k.window.fresh(n) {
 		return nil, 0, false
 	}
-	pt, err := k.recv.Decrypt(out, n, pkt[:HeaderSize], pkt[HeaderSize:])
+	pt, err := k.decrypt(out, n, pkt)
 	if err != nil {
 		return nil, 0, false
 	}
 	return pt, n, true
 }
 
-// decodeCounter rebuilds a 64-bit counter from its low 32 bits, choosing
+// decodeCounter rebuilds a 64-bit counter from its low 31 bits, choosing
 // the value closest to the next expected one (RFC 9000 Appendix A.3).
 func decodeCounter(largest uint64, any bool, low uint32) uint64 {
 	expected := uint64(0)
 	if any {
 		expected = largest + 1
 	}
-	const win = uint64(1) << 32
+	const win = uint64(1) << 31
 	const hwin = win / 2
 	cand := expected&^(win-1) | uint64(low)
 	switch {
@@ -273,7 +331,16 @@ func (w *window) accept(n uint64) {
 // drop it like any other packet that is not IP.
 var byePacket = []byte{0}
 
-func isBye(pt []byte) bool { return len(pt) > 0 && pt[0] == 0 }
+func isBye(pt []byte) bool { return len(pt) == 1 && pt[0] == 0 }
+
+// rxNotice is the plaintext a client sends after each handshake to say it
+// understands passthrough packets. Like a goodbye it starts with 0, so it
+// is never taken for an IP packet; a client sends it only to a server
+// that announced passthrough, since older servers took any such packet
+// for a goodbye.
+var rxNotice = []byte{0, 'p'}
+
+func isRxNotice(pt []byte) bool { return len(pt) == 2 && pt[0] == 0 && pt[1] == 'p' }
 
 // ipLen returns the length an IP packet says it has, or 0 if b does not
 // start with an IP header. Padding after the packet is cut off with it.

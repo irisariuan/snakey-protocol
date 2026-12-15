@@ -116,6 +116,9 @@ decrypted and filtered by SNI at the border ([Zohaib et al., USENIX Security
 - **Mamba** — plain UDP with a Noise IK handshake, data in the first packet
   and a 20-byte data header (§4.6, [docs/MAMBA.md](docs/MAMBA.md)). Config
   name `mamba`.
+- **Cobra** — plain TCP with Mamba's handshake and keys, several TCP
+  connections per session against head-of-line blocking, 18 bytes per packet
+  (§4.7, [docs/COBRA.md](docs/COBRA.md)). Config name `cobra`.
 - **Fast path** — Viper (older name, still used in this document).
 - **Reach path** — HTTP/2 or HTTP/1.1 over TLS / TCP transport.
 - **IP mode** — whole IP packets are tunnelled (default).
@@ -231,6 +234,25 @@ HTTP; it trades disguise for size and speed.
   after 60 s.
 - Full wire format, timers, and a byte-by-byte comparison with Viper, Boa and
   WireGuard: [docs/MAMBA.md](docs/MAMBA.md).
+
+### 4.7 Cobra — plain TCP
+
+Added on request (2026-12-15): a fast protocol over TCP, for networks that
+block UDP. The person's choices: several parallel TCP connections against
+head-of-line blocking, plain encrypted bytes on the wire, and the Mamba keys.
+
+- Handshake as Mamba (§4.6) on the first TCP connection, prologue
+  `snakey-cobra/1`, with a masked length after `e` and mac1 at the end;
+  message 2 carries a fresh lane secret and the number of lanes granted.
+- Lanes: the other connections join with single-use 16-byte tokens derived
+  from the lane secret; each flow sticks to one lane in both directions.
+- Frames: 2-byte length masked by a ChaCha20 keystream, ChaCha20-Poly1305
+  with the frame number as nonce: 18 bytes per packet.
+- Short queues: `TCP_NOTSENT_LOWAT` 128 KiB, 256 packets per lane, drop
+  when full. Optional kernel congestion control (`bbr`).
+- Opt-in passthrough (also on Mamba): payloads already encrypted end to end
+  get only their headers encrypted (`snakey/passthru`).
+- Details and the comparison with Boa: [docs/COBRA.md](docs/COBRA.md).
 
 ### 4.5 Path selection
 
@@ -711,6 +733,8 @@ Built in this repository (Go 1.26, `quic-go` v0.66.0, `connect-ip-go` v0.8.0,
 | No outer congestion control on the fast path (patched quic-go) | `third_party/quic-go`, `snakey/transport` | a test over a lossy, delayed relay that fails with stock quic-go (9 s to send) and passes with the patch (0.7 s); `bench/run.sh` |
 | Setup wizards (`setup server`, `setup client`), invite, `device add/remove/list/invite` | `cmd/snakey` | scripted-answer tests; `scripts/e2e.sh` runs a tunnel on each transport from wizard-written files only |
 | Mamba (Noise IK over UDP, data in the first packet), `snakey mambakey`; batched send/receive (sendmmsg/recvmmsg), encryption on several cores, UDP GSO/GRO (`mamba_no_offload` / `no_offload` to turn off), new handshake after 3 s unanswered | `snakey/mamba`, `snakey/tunnel/batch.go`, `cmd/snakey` | unit tests: both directions, first packet in the handshake, silence to garbage / unknown keys / wrong server key, replayed message 1, stale timestamp, rekey, roaming, spoofed source, counter rebuilding, replay window, batches keep order with offload on and off, recovery from a server restart, padded batches do not shrink the router's buffers; `scripts/e2e.sh` (ping, full MTU, iperf3, wizard files, random probes get no answer); `bench/run.sh` (`mamba`) |
+| Cobra (Noise IK over TCP, parallel lanes, data in message 1), `cobra_listen` / `cobra` block, invite `cobra_addr`, wizards | `snakey/cobra`, `cmd/snakey` | unit tests: both directions on all lanes, flow hash symmetric and spread, first packet in the handshake, frames reject any flipped bit and other lanes' keys, silence to strangers and junk, broken lanes rejoin with a new generation, join tokens single use, server restart noticed, goodbye, a second handshake replaces the session, lane limit; `scripts/e2e.sh`; `bench/run.sh` (`cobra`, `cobra_bbr`, `STREAMS`) |
+| Passthrough, opt-in (`passthrough`): header-only encryption of TLS-after-handshake and QUIC short-header packets, Mamba and Cobra | `snakey/passthru`, `snakey/mamba`, `snakey/cobra` | unit tests: TLS state per connection (ClientHello never passes, earlier sequence numbers never pass, SYN resets, wrap), QUIC long headers / other ports / fragments / IPv6 extension headers stay whole; header and split authenticated; both protocols end to end with packets counted on the wire |
 | Passes: short-lived access issued by an allowed device (`may_issue`, `pass_port`, `snakey pass issue|client`) | `snakey/pass`, `cmd/snakey` | unit tests (address pool, use window, lease, renew, cancel, keys of fixed devices, HTTP service); `scripts/pass-e2e.sh`: three namespaces, refused without `may_issue`, guest connects on each transport with a token, the token is dead once the guest disconnects, cancel cuts it off, another key with the same token is refused |
 
 Not built: the HTTP/2 reach path (§4.3), racing and re-probing (§4.5), stream

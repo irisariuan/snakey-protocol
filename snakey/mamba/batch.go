@@ -1,7 +1,6 @@
 package mamba
 
 import (
-	"encoding/binary"
 	"sync/atomic"
 )
 
@@ -26,7 +25,7 @@ func openBatch(pkts [][]byte, slots []rxSlot) {
 			sl.k = nil
 			continue
 		}
-		sl.n = decodeCounter(sl.k.window.top, sl.k.window.any, binary.BigEndian.Uint32(p))
+		sl.n = decodeCounter(sl.k.window.top, sl.k.window.any, counterOf(p))
 		if !sl.k.window.fresh(sl.n) {
 			sl.k = nil
 		}
@@ -38,7 +37,7 @@ func openBatch(pkts [][]byte, slots []rxSlot) {
 		}
 		bp := bufs.Get().(*[]byte)
 		p := pkts[i]
-		pt, err := sl.k.recv.Decrypt((*bp)[:0], sl.n, p[:HeaderSize], p[HeaderSize:])
+		pt, err := sl.k.decrypt((*bp)[:0], sl.n, p)
 		if err != nil {
 			bufs.Put(bp)
 			return
@@ -48,13 +47,18 @@ func openBatch(pkts [][]byte, slots []rxSlot) {
 }
 
 // sealBatch encrypts each plaintext into a pooled buffer, with counters
-// taken in order, on several cores.
-func sealBatch(k *keys, pts [][]byte, outs []*[]byte) {
+// taken in order, on several cores. splits, if not nil, gives each
+// packet's header length for passthrough (0 = encrypt it whole).
+func sealBatch(k *keys, pts [][]byte, outs []*[]byte, splits []int) {
 	n := uint64(len(pts))
 	base := atomic.AddUint64(&k.sendCtr, n) - n
 	parallel(len(pts), func(i int) {
 		bp := bufs.Get().(*[]byte)
-		*bp = k.seal((*bp)[:0], base+uint64(i), pts[i])
+		if splits != nil {
+			*bp = k.sealSplit((*bp)[:0], base+uint64(i), pts[i], splits[i])
+		} else {
+			*bp = k.seal((*bp)[:0], base+uint64(i), pts[i])
+		}
 		outs[i] = bp
 	})
 }

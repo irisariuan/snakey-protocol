@@ -46,6 +46,10 @@ type Params struct {
 	// Services the server offers inside the tunnel, such as passes,
 	// listen there.
 	Gateways []netip.Addr `json:",omitempty"`
+	// Passthrough says the server understands Mamba passthrough
+	// packets (header-only encryption, package passthru). Set by Mamba
+	// servers that know them; clients use them only if this is set.
+	Passthrough bool `json:",omitempty"`
 }
 
 // Session is one established tunnel, on either transport.

@@ -42,6 +42,7 @@ import (
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
 	"github.com/irisariuan/snakey-protocol/snakey/cdn"
+	"github.com/irisariuan/snakey-protocol/snakey/cobra"
 	"github.com/irisariuan/snakey-protocol/snakey/mamba"
 	"github.com/irisariuan/snakey-protocol/snakey/pass"
 	"github.com/irisariuan/snakey-protocol/snakey/transport"
@@ -196,8 +197,8 @@ func server(args []string) error {
 	if err != nil {
 		return err
 	}
-	if c.QUICListen == "" && c.WSListen == "" && c.MambaListen == "" {
-		return errors.New("none of quic_listen, mamba_listen and ws_listen is set")
+	if c.QUICListen == "" && c.WSListen == "" && c.MambaListen == "" && c.CobraListen == "" {
+		return errors.New("none of quic_listen, mamba_listen, cobra_listen and ws_listen is set")
 	}
 	log := slog.Default()
 
@@ -236,6 +237,9 @@ func server(args []string) error {
 		Log:   log,
 	}
 	log.Info("snakey server", "pin", pin, "tun", dev.Name(), "mtu", mtu, "routes", routes, "devices", len(c.Devices))
+	if c.Passthrough {
+		log.Warn("passthrough is on: already encrypted payloads cross Mamba and Cobra without a second encryption")
+	}
 
 	errc := make(chan error, 3)
 	go func() { errc <- router.Run() }()
@@ -277,7 +281,7 @@ func server(args []string) error {
 		if err != nil {
 			return err
 		}
-		ms, err := mamba.Listen(c.MambaListen, mamba.Config{Key: key, NoOffload: c.MambaNoOffload, Device: func(pub mamba.Key) (auth.Device, bool) {
+		ms, err := mamba.Listen(c.MambaListen, mamba.Config{Key: key, NoOffload: c.MambaNoOffload, Passthrough: c.Passthrough, Device: func(pub mamba.Key) (auth.Device, bool) {
 			if d, ok := devs[pub]; ok {
 				return d, true
 			}
@@ -290,6 +294,28 @@ func server(args []string) error {
 		pub, _ := mamba.PublicKey(key)
 		gso, gro := ms.Offload()
 		log.Info("Mamba listening", "udp", ms.Addr().String(), "key", pub.String(), "devices", len(devs), "gso", gso, "gro", gro)
+	}
+	if c.CobraListen != "" {
+		key, err := mamba.ParseKey(c.MambaKey)
+		if err != nil {
+			return fmt.Errorf("cobra_listen needs mamba_key: %w", err)
+		}
+		devs, err := c.mambaDevices()
+		if err != nil {
+			return err
+		}
+		cs, err := cobra.Listen(c.CobraListen, cobra.Config{Key: key, MaxLanes: c.CobraLanes, Congestion: c.CobraCongestion, Passthrough: c.Passthrough,
+			Device: func(pub mamba.Key) (auth.Device, bool) {
+				if d, ok := devs[pub]; ok {
+					return d, true
+				}
+				return book.MambaDevice(pub)
+			}}, ep)
+		if err != nil {
+			return err
+		}
+		defer cs.Close()
+		log.Info("Cobra listening", "tcp", cs.Addr().String(), "devices", len(devs), "congestion", c.CobraCongestion)
 	}
 	if c.WSListen != "" {
 		if len(c.WSPath) < 2 || c.WSPath[0] != '/' {
@@ -376,6 +402,7 @@ func client(args []string) error {
 		var t mamba.Target
 		t.Addr = c.Mamba.Addr
 		t.NoOffload = c.Mamba.NoOffload
+		t.Passthrough = c.Passthrough
 		if t.ServerKey, err = mamba.ParseKey(c.Mamba.ServerKey); err != nil {
 			return fmt.Errorf("mamba: server_key: %w", err)
 		}
@@ -384,9 +411,16 @@ func client(args []string) error {
 		}
 		byName["mamba"] = transport.Target{Mamba: &t}
 	}
+	if c.Cobra != nil {
+		t, err := c.cobraTarget()
+		if err != nil {
+			return err
+		}
+		byName["cobra"] = transport.Target{Cobra: &t}
+	}
 	order := c.Transports
 	if len(order) == 0 {
-		order = []string{"mamba", "quic", "ws"}
+		order = defaultOrder
 	}
 	var targets []transport.Target
 	for _, name := range order {
@@ -397,7 +431,7 @@ func client(args []string) error {
 		}
 	}
 	if len(targets) == 0 {
-		return errors.New("no transport configured: set mamba, quic or ws")
+		return errors.New("no transport configured: set mamba, cobra, quic or ws")
 	}
 
 	ctx, stop := signalContext()
@@ -586,6 +620,9 @@ func targetHost(t transport.Target) string {
 		}
 	case t.Mamba != nil:
 		host, _, _ := net.SplitHostPort(t.Mamba.Addr)
+		return host
+	case t.Cobra != nil:
+		host, _, _ := net.SplitHostPort(t.Cobra.Addr)
 		return host
 	}
 	return ""

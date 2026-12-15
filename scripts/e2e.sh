@@ -69,6 +69,7 @@ cat > server.json <<EOF
   "quic_listen": "172.31.0.1:443",
   "mamba_listen": "172.31.0.1:7443",
   "mamba_key": "$SMPRIV",
+  "cobra_listen": "172.31.0.1:7443",
   "ws_listen": "172.31.0.1:8443",
   "ws_path": "/e2e-secret-path",
   "ws_tls": true,
@@ -87,7 +88,8 @@ client_config() { # $1 = transport
   "transports": ["$1"],
   "quic": {"addr": "172.31.0.1:443", "server_name": "snakey.test", "knock_key": "$KNOCK"},
   "ws": {"url": "wss://172.31.0.1:8443/e2e-secret-path", "pin_outer": true},
-  "mamba": {"addr": "172.31.0.1:7443", "server_key": "$SMPUB", "key": "$CMPRIV"}
+  "mamba": {"addr": "172.31.0.1:7443", "server_key": "$SMPUB", "key": "$CMPRIV"},
+  "cobra": {"addr": "172.31.0.1:7443"}
 }
 EOF
 }
@@ -153,7 +155,7 @@ SPID=$!
 PIDS="$PIDS $SPID"
 sleep 1
 
-for T in quic ws mamba; do
+for T in quic ws mamba cobra; do
 	echo "== transport: $T"
 	client_config $T
 	: > client.log # empty it here: a background job opens its file later
@@ -319,19 +321,20 @@ if ip -n $C link show snakey0 >/dev/null 2>&1; then fail "the interface was left
 echo "== setup wizards"
 kill $SPID
 wait $SPID 2>/dev/null || true
-# Server: Viper on UDP 443, Mamba on UDP 7443, Boa (WebSocket) straight to the server on TCP
+# Server: Viper on UDP 443, Mamba on UDP 7443, Cobra on TCP 7443, Boa (WebSocket) straight to the server on TCP
 # 8443, fast path first, default tunnel network, reach 192.168.77.0/24, no
 # DNS, no devices made on the server.
-printf '%s\n' 1 443 172.31.0.1 y 7443 2 8443 "" 1 "" 1 192.168.77.0/24 "" "" |
+printf '%s\n' 1 443 172.31.0.1 y 7443 y 7443 2 8443 "" 1 "" 1 192.168.77.0/24 "" "" |
 	"$BIN" setup server -dir wiz-server > wiz-server.out || fail "server wizard"
 INVITE=$(grep '^snakey-invite:' wiz-server.out)
 [ -n "$INVITE" ] || fail "the server wizard printed no invite"
-# Three devices set themselves up from the invite: one per protocol.
-# Choices: 1 all, 2 Boa only, 3 Mamba only, 4 Viper only.
-printf '%s\n' phone "$INVITE" 4 y y | "$BIN" setup client -dir wiz-phone > wiz-phone.out || fail "client wizard (phone)"
+# Four devices set themselves up from the invite: one per protocol.
+# Choices: 1 all, 2 Boa only, 3 Mamba only, 4 Cobra only, 5 Viper only.
+printf '%s\n' phone "$INVITE" 5 y y | "$BIN" setup client -dir wiz-phone > wiz-phone.out || fail "client wizard (phone)"
 printf '%s\n' pad "$INVITE" 2 y y | "$BIN" setup client -dir wiz-pad > wiz-pad.out || fail "client wizard (pad)"
 printf '%s\n' box "$INVITE" 3 y y | "$BIN" setup client -dir wiz-box > wiz-box.out || fail "client wizard (box)"
-for D in phone pad box; do
+printf '%s\n' cat "$INVITE" 4 y y | "$BIN" setup client -dir wiz-cat > wiz-cat.out || fail "client wizard (cat)"
+for D in phone pad box cat; do
 	# One paste of the device code brings the pin and the Mamba key.
 	CODE=$(grep -o 'snakey-device:[A-Za-z0-9_-]*' wiz-$D.out | head -1)
 	[ -n "$CODE" ] || fail "the client wizard ($D) printed no device code"
@@ -343,7 +346,7 @@ done
 ip netns exec $S "$BIN" server -config wiz-server/server.json 2>> server.log &
 PIDS="$PIDS $!"
 sleep 1
-for D in phone:quic pad:ws box:mamba; do
+for D in phone:quic pad:ws box:mamba cat:cobra; do
 	T=${D#*:}
 	D=${D%:*}
 	: > client.log # empty it here: a background job opens its file later

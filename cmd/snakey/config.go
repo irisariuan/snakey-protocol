@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/cobra"
 	"github.com/irisariuan/snakey-protocol/snakey/mamba"
 	"github.com/irisariuan/snakey-protocol/snakey/shape"
 	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
@@ -95,6 +97,25 @@ type serverConfig struct {
 	// datagrams: GSO and GRO, Linux only). Offload is on by default
 	// where the kernel supports it.
 	MambaNoOffload bool `json:"mamba_no_offload,omitempty"`
+	// CobraListen is the TCP address of Cobra, e.g. ":7443". Cobra uses
+	// the Mamba keys, so it needs mamba_key (mamba_listen may be empty).
+	// Empty turns Cobra off.
+	CobraListen string `json:"cobra_listen,omitempty"`
+	// CobraLanes is the most TCP connections one device may use at once
+	// (0 = 16).
+	CobraLanes int `json:"cobra_lanes,omitempty"`
+	// CobraCongestion is the kernel's congestion control for what the
+	// server sends on Cobra, such as "bbr" (Linux only; a kernel
+	// without it keeps its default).
+	CobraCongestion string `json:"cobra_congestion,omitempty"`
+	// Passthrough, on Mamba and Cobra, encrypts only the headers of
+	// packets whose payload is already encrypted end to end (TLS after
+	// its handshake, QUIC short headers) and sends their payload as it
+	// is. Off by default. It saves CPU, but those payload bytes look the
+	// same inside the tunnel as after it, so someone watching both ends
+	// can match them; the tunnel no longer checks them either (the
+	// application's TLS or QUIC does).
+	Passthrough bool `json:"passthrough,omitempty"`
 	// WSListen is the TCP address of the WebSocket transport, e.g.
 	// "127.0.0.1:8443" behind a Cloudflare Tunnel. Empty turns it off.
 	WSListen string `json:"ws_listen,omitempty"`
@@ -143,6 +164,19 @@ type mambaClientConfig struct {
 	NoOffload bool `json:"no_offload,omitempty"`
 }
 
+type cobraClientConfig struct {
+	Addr string `json:"addr"`
+	// ServerKey and Key are the Mamba keys. Empty takes them from the
+	// mamba block.
+	ServerKey string `json:"server_key,omitempty"`
+	Key       string `json:"key,omitempty"`
+	// Lanes is how many TCP connections to use (0 = 4).
+	Lanes int `json:"lanes,omitempty"`
+	// Congestion is the kernel's congestion control for uploads, such
+	// as "bbr" (Linux only).
+	Congestion string `json:"congestion,omitempty"`
+}
+
 type wsClientConfig struct {
 	URL string `json:"url"`
 	// PinOuter checks the outer TLS against server_pin instead of the
@@ -156,13 +190,14 @@ type clientConfig struct {
 	// ServerPin is the pin of the server's key.
 	ServerPin string `json:"server_pin"`
 	// Transports is the order to try. Each protocol has a config name
-	// and a snake name, and either works: "mamba", "quic" or "viper",
-	// "ws" or "boa". Empty means every configured one, in the order
-	// Mamba, Viper, Boa.
+	// and a snake name, and either works: "mamba", "cobra", "quic" or
+	// "viper", "ws" or "boa". Empty means every configured one, in the
+	// order Mamba, Cobra, Viper, Boa.
 	Transports []string           `json:"transports,omitempty"`
 	QUIC       *quicClientConfig  `json:"quic,omitempty"`
 	WS         *wsClientConfig    `json:"ws,omitempty"`
 	Mamba      *mambaClientConfig `json:"mamba,omitempty"`
+	Cobra      *cobraClientConfig `json:"cobra,omitempty"`
 	TUN        string             `json:"tun,omitempty"`
 	MTU        int                `json:"mtu,omitempty"`
 	Shape      shapeConfig        `json:"shape,omitzero"`
@@ -179,6 +214,14 @@ type clientConfig struct {
 	// announces, reached through the tunnel, so lookups do not go to the
 	// local network's resolver. Ignored with no_routes.
 	NoServerDNS bool `json:"no_server_dns,omitempty"`
+	// Passthrough, on Mamba and Cobra, encrypts only the headers of
+	// packets whose payload is already encrypted end to end (TLS after
+	// its handshake, QUIC short headers) and sends their payload as it
+	// is. Off by default. It saves CPU, but those payload bytes look the
+	// same inside the tunnel as after it, so someone watching both ends
+	// can match them; the tunnel no longer checks them either (the
+	// application's TLS or QUIC does).
+	Passthrough bool `json:"passthrough,omitempty"`
 }
 
 func loadConfig(path string, v any) (dir string, err error) {
@@ -312,4 +355,32 @@ func withHosts(routes []netip.Prefix, addrs []netip.Addr) []netip.Prefix {
 		}
 	}
 	return out
+}
+
+// defaultOrder is the transport order when a client config names none:
+// Mamba first (fastest), then Cobra (TCP, for networks that block UDP,
+// so a device behind such a network waits only for Mamba to time out),
+// then Viper and Boa.
+var defaultOrder = []string{"mamba", "cobra", "quic", "ws"}
+
+// cobraTarget builds the Cobra target, taking the keys from the mamba
+// block where the cobra block has none.
+func (c *clientConfig) cobraTarget() (cobra.Target, error) {
+	t := cobra.Target{Addr: c.Cobra.Addr, Lanes: c.Cobra.Lanes, Congestion: c.Cobra.Congestion, Passthrough: c.Passthrough}
+	srv, key := c.Cobra.ServerKey, c.Cobra.Key
+	if c.Mamba != nil {
+		srv = cmp.Or(srv, c.Mamba.ServerKey)
+		key = cmp.Or(key, c.Mamba.Key)
+	}
+	var err error
+	if t.ServerKey, err = mamba.ParseKey(srv); err != nil {
+		return t, fmt.Errorf("cobra: server_key: %w", err)
+	}
+	if t.Key, err = mamba.ParseKey(key); err != nil {
+		return t, fmt.Errorf("cobra: key: %w", err)
+	}
+	if t.Lanes < 0 || t.Lanes > cobra.MaxLanes {
+		return t, fmt.Errorf("cobra: lanes %d is outside 1..%d", t.Lanes, cobra.MaxLanes)
+	}
+	return t, nil
 }

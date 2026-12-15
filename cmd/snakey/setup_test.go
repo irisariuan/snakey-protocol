@@ -63,6 +63,8 @@ func TestSetupServerThenClient(t *testing.T) {
 		"",                 // offer Mamba: yes
 		"443",              // refused: Viper's port
 		"",                 // Mamba port 7443
+		"",                 // offer Cobra: yes
+		"",                 // Cobra port 7443 (TCP)
 		"",                 // WebSocket front: Cloudflare Tunnel or CDN
 		"",                 // local port 8443
 		"tunnel.example.com",
@@ -117,8 +119,15 @@ func TestSetupServerThenClient(t *testing.T) {
 	}
 	lmPub, _ := mamba.PublicKey(lmk)
 	if lc.Mamba.Addr != "home.example.com:7443" || lc.Mamba.ServerKey != smPub.String() || sc.Devices[0].MambaKey != lmPub.String() ||
-		strings.Join(lc.Transports, ",") != "mamba,quic,ws" {
+		strings.Join(lc.Transports, ",") != "mamba,cobra,quic,ws" {
 		t.Fatalf("laptop Mamba config does not match the server: %+v %+v", lc.Mamba, lc.Transports)
+	}
+	// Cobra: same keys, taken from the mamba block.
+	if sc.CobraListen != ":7443" || lc.Cobra == nil || lc.Cobra.Addr != "home.example.com:7443" || lc.Cobra.Key != "" {
+		t.Fatalf("Cobra: server %q, laptop %+v", sc.CobraListen, lc.Cobra)
+	}
+	if ct, err := lc.cobraTarget(); err != nil || ct.Key != lmk || ct.ServerKey != smPub {
+		t.Fatalf("laptop Cobra target: %+v, %v", ct, err)
 	}
 	// Secrets must not be readable by others.
 	for _, f := range []string{"server.key", serverFile, "devices/laptop/laptop.key", "devices/laptop/client.json"} {

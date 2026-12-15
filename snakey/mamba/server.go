@@ -16,6 +16,7 @@ import (
 	"github.com/flynn/noise"
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/passthru"
 	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
 )
 
@@ -29,6 +30,11 @@ type Config struct {
 	// NoOffload keeps the kernel from joining datagrams (UDP GSO and
 	// GRO on Linux). Batched sends and receives stay on.
 	NoOffload bool
+	// Passthrough encrypts only the headers of packets whose payload is
+	// already encrypted (package passthru), for clients that understand
+	// it. Off by default. The server understands such packets from
+	// clients either way.
+	Passthrough bool
 }
 
 // Server is a listening Mamba server.
@@ -194,7 +200,7 @@ func (s *Server) readLoop(sock *udpSock) {
 					if ipLen(sl.pt) > 0 {
 						queue(ss.in, sl.bp, sl.pt)
 					} else {
-						bye := isBye(sl.pt)
+						bye := ss.control(sl.pt)
 						bufs.Put(sl.bp)
 						if bye {
 							ss.Close()
@@ -304,6 +310,7 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		p.MTU = tunnel.DefaultMTU
 	}
 	p.Gateways = slices.Clone(s.ep.Gateways)
+	p.Passthrough = true
 	reply, err := json.Marshal(p)
 	if err != nil {
 		return
@@ -322,6 +329,9 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	if fresh {
 		ss = &serverSession{srv: s, key: pub, dev: dev, params: p,
 			in: make(chan *[]byte, queueLen), done: make(chan struct{})}
+		if s.cfg.Passthrough {
+			ss.cls = passthru.New()
+		}
 		ss.lastRecv.Store(time.Now().UnixNano())
 		s.byKey[pub] = ss
 	} else if s.byAddr[ss.addr()] == ss {
@@ -331,6 +341,9 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	ss.setLocal(dst)
 	ss.sock.Store(sock)
 	s.byAddr[from] = ss
+	// The client says again after this handshake whether it understands
+	// passthrough packets.
+	ss.peerRx.Store(false)
 	// The new keys are used for sending only once the client shows it
 	// has them, so a lost message 2 does not cut the tunnel.
 	ss.next.Store(k)
@@ -406,6 +419,8 @@ type serverSession struct {
 	sent           atomic.Uint64
 	lastSend       atomic.Int64
 	lastRecv       atomic.Int64
+	cls            *passthru.Classifier // nil unless passthrough is on
+	peerRx         atomic.Bool          // the client understands passthrough
 
 	in        chan *[]byte
 	done      chan struct{}
@@ -468,7 +483,7 @@ func (ss *serverSession) receive(pkt []byte) bool {
 		if ipLen(pt) > 0 {
 			queue(ss.in, bp, pt)
 		} else {
-			bye := isBye(pt)
+			bye := ss.control(pt)
 			bufs.Put(bp)
 			if bye {
 				ss.Close()
@@ -519,13 +534,16 @@ func (ss *serverSession) send(pt []byte) error {
 	}
 	n := atomic.AddUint64(&k.sendCtr, 1) - 1
 	pol := ss.srv.ep.Shape
+	split := 0
 	if len(pt) > 0 {
 		if seq := ss.sent.Add(1) - 1; pol.Active(seq) {
 			pt = append(slices.Clip(pt), make([]byte, pol.PadLen(len(pt), ss.params.MTU))...)
+		} else if ss.cls != nil && ss.peerRx.Load() {
+			split = ss.cls.Split(pt)
 		}
 	}
 	bp := bufs.Get().(*[]byte)
-	*bp = k.seal((*bp)[:0], n, pt)
+	*bp = k.sealSplit((*bp)[:0], n, pt, split)
 	err := ss.write([][]byte{*bp})
 	bufs.Put(bp)
 	ss.lastSend.Store(time.Now().UnixNano())
@@ -555,13 +573,19 @@ func (ss *serverSession) WritePackets(pkts [][]byte) error {
 		return nil
 	}
 	pol := ss.srv.ep.Shape
+	var splits []int
+	if ss.cls != nil && ss.peerRx.Load() {
+		splits = make([]int, len(pkts))
+	}
 	for i, pt := range pkts {
 		if seq := ss.sent.Add(1) - 1; pol.Active(seq) {
 			pkts[i] = append(slices.Clip(pt), make([]byte, pol.PadLen(len(pt), ss.params.MTU))...)
+		} else if splits != nil {
+			splits[i] = ss.cls.Split(pt)
 		}
 	}
 	outs := make([]*[]byte, len(pkts))
-	sealBatch(k, pkts, outs)
+	sealBatch(k, pkts, outs, splits)
 	wire := make([][]byte, len(outs))
 	for i, bp := range outs {
 		wire[i] = *bp
@@ -616,4 +640,13 @@ func (ss *serverSession) Close() error {
 		ss.srv.remove(ss)
 	})
 	return nil
+}
+
+// control handles a control message from the client and reports whether
+// it was a goodbye.
+func (ss *serverSession) control(pt []byte) bool {
+	if isRxNotice(pt) {
+		ss.peerRx.Store(true)
+	}
+	return isBye(pt)
 }

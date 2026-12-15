@@ -17,7 +17,7 @@ func newTestServer(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "srv")
 	var out bytes.Buffer
-	if err := runSetup(answers("", "", "home.example.com", "", "", "", "", "", "tunnel.example.com", "", "", "2", "", "laptop", "", ""), &out, dir); err != nil {
+	if err := runSetup(answers("", "", "home.example.com", "", "", "n", "", "", "", "tunnel.example.com", "", "", "2", "", "laptop", "", ""), &out, dir); err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
 	return dir

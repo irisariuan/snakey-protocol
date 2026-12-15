@@ -151,6 +151,9 @@ type endpoints struct {
 	QUICAddr string `json:"quic_addr,omitempty"`
 	// MambaAddr is the host:port devices dial for Mamba.
 	MambaAddr string `json:"mamba_addr,omitempty"`
+	// CobraAddr is the host:port devices dial for Cobra (TCP). Cobra
+	// uses the Mamba keys.
+	CobraAddr string `json:"cobra_addr,omitempty"`
 	// WSURL is the WebSocket URL devices dial.
 	WSURL string `json:"ws_url,omitempty"`
 	// PinOuter is set when the WebSocket's outer TLS uses the server's
@@ -213,7 +216,7 @@ type invite struct {
 	Version   int    `json:"v"`
 	ServerPin string `json:"server_pin"`
 	KnockKey  string `json:"knock_key,omitempty"`
-	// MambaKey is the server's Mamba public key.
+	// MambaKey is the server's Mamba public key, for Mamba and Cobra.
 	MambaKey  string    `json:"mamba_key,omitempty"`
 	Endpoints endpoints `json:"endpoints"`
 }
@@ -221,7 +224,7 @@ type invite struct {
 // newInvite builds the invite of a server config.
 func newInvite(c *serverConfig, serverPin string, ep endpoints) invite {
 	i := invite{Version: 1, ServerPin: serverPin, KnockKey: c.KnockKey, Endpoints: ep}
-	if ep.MambaAddr != "" {
+	if ep.MambaAddr != "" || ep.CobraAddr != "" {
 		if k, err := mamba.ParseKey(c.MambaKey); err == nil {
 			if pub, err := mamba.PublicKey(k); err == nil {
 				i.MambaKey = pub.String()
@@ -252,10 +255,10 @@ func parseInvite(s string) (invite, error) {
 	if !auth.ValidPin(i.ServerPin) {
 		return i, errors.New("the invite has no valid server pin")
 	}
-	if i.Endpoints.QUICAddr == "" && i.Endpoints.WSURL == "" && i.Endpoints.MambaAddr == "" {
+	if i.Endpoints.QUICAddr == "" && i.Endpoints.WSURL == "" && i.Endpoints.MambaAddr == "" && i.Endpoints.CobraAddr == "" {
 		return i, errors.New("the invite names no way to reach the server")
 	}
-	if i.Endpoints.MambaAddr != "" {
+	if i.Endpoints.MambaAddr != "" || i.Endpoints.CobraAddr != "" {
 		if _, err := mamba.ParseKey(i.MambaKey); err != nil {
 			return i, errors.New("the invite has no valid Mamba key")
 		}
@@ -316,14 +319,9 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 	if ep.WSURL != "" {
 		cc.WS = &wsClientConfig{URL: ep.WSURL, PinOuter: ep.PinOuter}
 	}
-	var mambaPub string
-	if ep.MambaAddr != "" {
-		priv, pub, err := mamba.GenerateKey()
-		if err != nil {
-			return err
-		}
-		cc.Mamba = &mambaClientConfig{Addr: ep.MambaAddr, ServerKey: inv.MambaKey, Key: priv.String()}
-		mambaPub = pub.String()
+	mambaPub, err := addMambaBlocks(&cc, ep, inv.MambaKey)
+	if err != nil {
+		return err
 	}
 	if cc.Transports, err = chooseTransports(w, cc, ep.Order); err != nil {
 		return err
@@ -388,8 +386,8 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 // first choice tries them all, fastest first; the others pick one.
 func chooseTransports(w *wizard, cc clientConfig, order []string) ([]string, error) {
 	var all []string
-	for _, n := range []string{"mamba", "quic", "ws"} {
-		if n == "mamba" && cc.Mamba != nil || n == "quic" && cc.QUIC != nil || n == "ws" && cc.WS != nil {
+	for _, n := range defaultOrder {
+		if n == "mamba" && cc.Mamba != nil || n == "cobra" && cc.Cobra != nil || n == "quic" && cc.QUIC != nil || n == "ws" && cc.WS != nil {
 			all = append(all, n)
 		}
 	}
@@ -398,6 +396,7 @@ func chooseTransports(w *wizard, cc clientConfig, order []string) ([]string, err
 	}
 	label := map[string]string{
 		"mamba": "Mamba only (plain UDP, smallest overhead)",
+		"cobra": "Cobra only (plain TCP, for networks that block UDP)",
 		"quic":  "Viper only (HTTP/3 over UDP)",
 		"ws":    "Boa only (WebSocket; slower; behind a CDN this device never contacts the server's own address)",
 	}
@@ -409,7 +408,7 @@ func chooseTransports(w *wizard, cc clientConfig, order []string) ([]string, err
 	choices := [][]string{all}
 	// Boa first among the single choices: it is the one picked to stay
 	// hidden.
-	for _, n := range []string{"ws", "mamba", "quic"} {
+	for _, n := range []string{"ws", "mamba", "cobra", "quic"} {
 		if slices.Contains(all, n) {
 			opts = append(opts, label[n])
 			choices = append(choices, []string{n})
@@ -564,6 +563,20 @@ func runSetup(in io.Reader, out io.Writer, dir string) error {
 			return err
 		}
 		c.MambaKey = priv.String()
+		w.say("Cobra is the same idea over TCP, for networks that block UDP. It uses the")
+		w.say("Mamba keys and several TCP connections at once, so one lost packet stalls less.")
+		useCobra, err := w.yesNo("Offer Cobra too?", true)
+		if err != nil {
+			return err
+		}
+		if useCobra {
+			port, err := w.askValid("TCP port for Cobra", "7443", checkPort)
+			if err != nil {
+				return err
+			}
+			c.CobraListen = ":" + port
+			ep.CobraAddr = net.JoinHostPort(host, port)
+		}
 	}
 	if useWS {
 		front, err := w.choose("What is in front of the WebSocket?", []string{
@@ -588,7 +601,15 @@ func runSetup(in io.Reader, out io.Writer, dir string) error {
 			c.WSListen = "127.0.0.1:" + port
 			ep.WSURL = "wss://" + host + c.WSPath
 		} else {
-			port, err := w.askValid("TCP port for the WebSocket", "443", checkPort)
+			port, err := w.askValid("TCP port for the WebSocket", "443", func(s string) error {
+				if err := checkPort(s); err != nil {
+					return err
+				}
+				if c.CobraListen == ":"+s {
+					return errors.New("Cobra already uses that TCP port")
+				}
+				return nil
+			})
 			if err != nil {
 				return err
 			}
@@ -625,7 +646,11 @@ func runSetup(in io.Reader, out io.Writer, dir string) error {
 		ep.Order = []string{"ws"}
 	}
 	if useMamba && ep.Order[0] != "ws" {
-		ep.Order = append([]string{"mamba"}, ep.Order...)
+		first := []string{"mamba"}
+		if ep.CobraAddr != "" {
+			first = append(first, "cobra")
+		}
+		ep.Order = append(first, ep.Order...)
 	}
 
 	// 2. Addresses.
@@ -948,13 +973,10 @@ func enroll(w *wizard, dir string, c *serverConfig, ep endpoints, serverPin, nam
 		cc.WS = &wsClientConfig{URL: ep.WSURL, PinOuter: ep.PinOuter}
 	}
 	var mambaPub string
-	if ep.MambaAddr != "" && c.MambaKey != "" {
-		priv, pub, err := mamba.GenerateKey()
-		if err != nil {
+	if c.MambaKey != "" {
+		if mambaPub, err = addMambaBlocks(&cc, ep, newInvite(c, serverPin, ep).MambaKey); err != nil {
 			return err
 		}
-		cc.Mamba = &mambaClientConfig{Addr: ep.MambaAddr, ServerKey: newInvite(c, serverPin, ep).MambaKey, Key: priv.String()}
-		mambaPub = pub.String()
 	}
 	if err := writeJSON(filepath.Join(devDir, "client.json"), cc, 0o600); err != nil {
 		return err
@@ -962,4 +984,27 @@ func enroll(w *wizard, dir string, c *serverConfig, ep endpoints, serverPin, nam
 	c.Devices = append(c.Devices, deviceConfig{Name: name, Pin: pin, MambaKey: mambaPub, Addresses: []netip.Addr{addr}})
 	w.say("  %s: address %s, key and config written to %s", name, addr, devDir)
 	return nil
+}
+
+// addMambaBlocks gives a device config its Mamba and Cobra blocks, with a
+// new Mamba key pair shared by both, and returns the public key ("" when
+// the server offers neither).
+func addMambaBlocks(cc *clientConfig, ep endpoints, serverKey string) (string, error) {
+	if ep.MambaAddr == "" && ep.CobraAddr == "" {
+		return "", nil
+	}
+	priv, pub, err := mamba.GenerateKey()
+	if err != nil {
+		return "", err
+	}
+	if ep.MambaAddr != "" {
+		cc.Mamba = &mambaClientConfig{Addr: ep.MambaAddr, ServerKey: serverKey, Key: priv.String()}
+	}
+	if ep.CobraAddr != "" {
+		cc.Cobra = &cobraClientConfig{Addr: ep.CobraAddr}
+		if cc.Mamba == nil {
+			cc.Cobra.ServerKey, cc.Cobra.Key = serverKey, priv.String()
+		}
+	}
+	return pub.String(), nil
 }

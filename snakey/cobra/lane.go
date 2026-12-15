@@ -391,4 +391,3 @@ func (c *core) LanesUp() int {
 	}
 	return n
 }
-

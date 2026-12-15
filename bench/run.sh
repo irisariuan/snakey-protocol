@@ -18,6 +18,8 @@ S=bench-srv
 C=bench-cli
 PIDS=""
 IPERF_T=${IPERF_T:-10}
+# STREAMS=N runs N TCP streams at once in each iperf3 test (default 1).
+STREAMS=${STREAMS:-1}
 
 log() { echo "$*" >&2; }
 cleanup() {
@@ -72,6 +74,7 @@ cat > server.json <<EOF
   "quic_listen": "172.31.0.1:443",
   "mamba_listen": "172.31.0.1:7443",
   "mamba_key": "$SMPRIV",
+  "cobra_listen": "172.31.0.1:7443",
   "ws_listen": "172.31.0.1:8443",
   "ws_path": "/bench",
   "ws_tls": true,
@@ -81,7 +84,7 @@ cat > server.json <<EOF
 EOF
 # The same server with BBR on the fast path (both directions).
 sed 's/"quic_listen"/"congestion": "bbr",\n  "quic_listen"/' server.json > server-bbr.json
-for T in quic ws mamba; do
+for T in quic ws mamba cobra; do
 	cat > client-$T.json <<EOF
 {
   "identity": {"cert": "phone.crt", "key": "phone.key"},
@@ -90,6 +93,7 @@ for T in quic ws mamba; do
   "quic": {"addr": "172.31.0.1:443", "knock_key": "$KNOCK"},
   "ws": {"url": "wss://172.31.0.1:8443/bench", "pin_outer": true},
   "mamba": {"addr": "172.31.0.1:7443", "server_key": "$SMPUB", "key": "$CMPRIV"},
+  "cobra": {"addr": "172.31.0.1:7443"},
   "no_kill_switch": true
 }
 EOF
@@ -98,6 +102,9 @@ sed 's/"knock_key": "\([^"]*\)"}/"knock_key": "\1", "congestion": "bbr"}/' clien
 # Mamba without UDP offload (GSO/GRO), both ends.
 sed 's/"mamba_listen"/"mamba_no_offload": true,\n  "mamba_listen"/' server.json > server-nooff.json
 sed '/"mamba":/s/"key": "\([^"]*\)"}/"key": "\1", "no_offload": true}/' client-mamba.json > client-mamba_nooff.json
+# Cobra with the kernel's BBR on both ends' TCP connections.
+sed 's/"cobra_listen"/"cobra_congestion": "bbr",\n  "cobra_listen"/' server.json > server-cobra_bbr.json
+sed 's/"cobra": {"addr": "\([^"]*\)"}/"cobra": {"addr": "\1", "congestion": "bbr"}/' client-cobra.json > client-cobra_bbr.json
 
 bg() { # run in background, remember the pid
 	"$@" > /dev/null 2>> "$WORK/bg.log" &
@@ -122,6 +129,7 @@ server_snakey() { # $1 = config file
 	wait_for listening -u sport = :443
 	wait_for listening -t sport = :8443
 	wait_for listening -u sport = :7443
+	wait_for listening -t sport = :7443
 	TARGET=10.99.0.1
 }
 server_quic() { server_snakey; }
@@ -133,6 +141,10 @@ client_mamba_nooff() { bg ip netns exec $C ./snakey client -config client-mamba_
 client_quic() { bg ip netns exec $C ./snakey client -config client-quic.json; }
 client_ws() { bg ip netns exec $C ./snakey client -config client-ws.json; }
 server_quic_bbr() { server_snakey server-bbr.json; }
+server_cobra() { server_snakey; }
+client_cobra() { bg ip netns exec $C ./snakey client -config client-cobra.json; }
+server_cobra_bbr() { server_snakey server-cobra_bbr.json; }
+client_cobra_bbr() { bg ip netns exec $C ./snakey client -config client-cobra_bbr.json; }
 client_quic_bbr() {
 	# SNAKEY_BBR_DEBUG=1 prints BBR's phases to BBR_LOG.
 	ip netns exec $C ./snakey client -config client-quic_bbr.json >> "${BBR_LOG:-/dev/null}" 2>> "$WORK/bg.log" &
@@ -181,7 +193,7 @@ far 50 30ms 0.01
 lossy 20 50ms 0.03
 "
 # ONLY="far lossy" limits the run to those links.
-TUNNELS=${TUNNELS:-"none mamba mamba_nooff quic quic_bbr ws wireguard openvpn_udp openvpn_tcp"}
+TUNNELS=${TUNNELS:-"none mamba mamba_nooff cobra cobra_bbr quic quic_bbr ws wireguard openvpn_udp openvpn_tcp"}
 
 echo "condition,tunnel,rep,connect_ms,idle_rtt_ms,loaded_rtt_ms,down_mbps,up_mbps"
 echo "$CONDITIONS" | while read -r COND RATE DELAY LOSS; do
@@ -226,11 +238,11 @@ echo "$CONDITIONS" | while read -r COND RATE DELAY LOSS; do
 			# through its tunnel. Ping alongside shows queueing delay.
 			ip netns exec $C ping -i 0.2 -w $IPERF_T -q $TARGET > loaded.out 2>/dev/null &
 			PP=$!
-			DOWN=$(ip netns exec $C iperf3 -c $TARGET -p 5201 -R -t $IPERF_T -J 2>/dev/null | tee down.json |
+			DOWN=$(ip netns exec $C iperf3 -c $TARGET -p 5201 -R -t $IPERF_T -P "$STREAMS" -J 2>/dev/null | tee down.json |
 				python3 -c 'import json,sys; print(round(json.load(sys.stdin)["end"]["sum_received"]["bits_per_second"]/1e6,1))' || echo 0)
 			wait $PP || true
 			LOADED=$(awk -F/ '/rtt/ {print $5}' loaded.out)
-			UP=$(ip netns exec $C iperf3 -c $TARGET -p 5202 -t $IPERF_T -J 2>/dev/null |
+			UP=$(ip netns exec $C iperf3 -c $TARGET -p 5202 -t $IPERF_T -P "$STREAMS" -J 2>/dev/null |
 				python3 -c 'import json,sys; print(round(json.load(sys.stdin)["end"]["sum_received"]["bits_per_second"]/1e6,1))' || echo 0)
 
 			echo "$COND,$TUN,$REP,$CONNECT,${IDLE:-},${LOADED:-},$DOWN,$UP"

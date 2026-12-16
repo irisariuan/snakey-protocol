@@ -62,6 +62,7 @@ server_config() { # $1 = may_issue
   "quic_listen": ":443",
   "mamba_listen": ":7443",
   "mamba_key": "$(key server private)",
+  "cobra_listen": ":7443",
   "ws_listen": ":8443",
   "ws_path": "/pass-e2e",
   "ws_tls": true,
@@ -78,6 +79,7 @@ cat > router.json <<EOF
   "quic": {"addr": "172.31.1.1:443", "server_name": "snakey.test", "knock_key": "$KNOCK"},
   "ws": {"url": "wss://172.31.1.1:8443/pass-e2e", "pin_outer": true},
   "mamba": {"addr": "172.31.1.1:7443", "server_key": "$(key server public)", "key": "$(key router private)"},
+  "cobra": {"addr": "172.31.1.1:7443"},
   "no_server_dns": true
 }
 EOF
@@ -124,7 +126,7 @@ start_server
 start_router
 grep -q "pass service listening" server.log || fail "pass service not started"
 
-for T in mamba quic ws; do
+for T in mamba cobra quic ws; do
 	echo "== guest on $T"
 	: > issue.log
 	: > token # empty it here: a background job opens its file later

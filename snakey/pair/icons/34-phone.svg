@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Phone</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M10 1H22Q26 1 26 5V27Q26 31 22 31H10Q6 31 6 27V5Q6 1 10 1ZM10 6H22V22H10ZM14.1 26.5a1.9 1.9 0 1 0 3.8 0a1.9 1.9 0 1 0 -3.8 0Z"/>
+  </g>
+</svg>

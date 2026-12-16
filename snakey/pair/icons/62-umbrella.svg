@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Umbrella</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M1 17Q3 3 16 3Q29 3 31 17Q26 13 21 17Q16 13 11 17Q6 13 1 17Z"/>
+    <path d="M16 14V25C16 30 24 30 24 25" fill="none" stroke="#153f35" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

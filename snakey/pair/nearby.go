@@ -1,0 +1,311 @@
+package pair
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"os"
+	"strings"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+	"golang.org/x/net/ipv4"
+)
+
+// Nearby discovery uses Multicast DNS service discovery (RFC 6762/6763), so
+// Apple's Bonjour browser finds servers too. The service type is
+// _snakey-pair._tcp; it is only announced while a server waits for a
+// device.
+//
+// Browse sends one-shot queries from a random port (RFC 6762 section
+// 5.1), so it needs no port 5353 of its own; responders must answer such
+// queries by unicast straight back to that port (section 6.7).
+
+// ServiceType is the DNS-SD service type of a server waiting for a device.
+const ServiceType = "_snakey-pair._tcp.local."
+
+var mdnsGroup = &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}
+
+// Found is a server that answered a Browse.
+type Found struct {
+	// Name is the name the server shows (its instance name).
+	Name string
+	// Addr is where to connect (the answer's source address and the
+	// service's port).
+	Addr netip.AddrPort
+}
+
+// Announcer answers DNS-SD queries for one waiting server until Close.
+type Announcer struct {
+	conn *net.UDPConn
+	name string
+	port uint16
+	host string
+	done chan struct{}
+}
+
+// Announce starts answering queries for a server named name that waits on
+// port. It fails if port 5353 cannot be opened (for example another mDNS
+// responder holds it without SO_REUSEADDR); devices can still pair by
+// address or QR code then.
+func Announce(name string, port int) (*Announcer, error) {
+	conn, err := net.ListenMulticastUDP("udp4", nil, mdnsGroup)
+	if err != nil {
+		return nil, err
+	}
+	host, _ := os.Hostname()
+	host = dnsLabel(strings.SplitN(host, ".", 2)[0])
+	if host == "" {
+		host = "snakey"
+	}
+	a := &Announcer{conn: conn, name: dnsLabel(name), port: uint16(port), host: host + ".local.", done: make(chan struct{})}
+	go a.serve()
+	return a, nil
+}
+
+// Close stops answering.
+func (a *Announcer) Close() error {
+	select {
+	case <-a.done:
+		return nil
+	default:
+		close(a.done)
+	}
+	return a.conn.Close()
+}
+
+func (a *Announcer) serve() {
+	buf := make([]byte, 9000)
+	for {
+		n, from, err := a.conn.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		reply, unicast := a.answer(buf[:n], from.Port != 5353)
+		if reply == nil {
+			continue
+		}
+		to := mdnsGroup
+		if unicast {
+			to = from
+		}
+		a.conn.WriteToUDP(reply, to)
+	}
+}
+
+// answer builds the reply to one query, or nil if it is not about us.
+// legacy is set when the query came from a port other than 5353 (RFC 6762
+// section 6.7): then the reply repeats the id and question, goes back by
+// unicast, and its TTLs are at most 10 s.
+func (a *Announcer) answer(query []byte, legacy bool) ([]byte, bool) {
+	var p dnsmessage.Parser
+	h, err := p.Start(query)
+	if err != nil || h.Response {
+		return nil, false
+	}
+	qs, err := p.AllQuestions()
+	if err != nil {
+		return nil, false
+	}
+	svc := dnsmessage.MustNewName(ServiceType)
+	inst, err := dnsmessage.NewName(a.name + "." + ServiceType)
+	if err != nil {
+		return nil, false
+	}
+	var asked []dnsmessage.Question
+	unicastAsked := false
+	for _, q := range qs {
+		name := strings.ToLower(q.Name.String())
+		if name == ServiceType || name == strings.ToLower(inst.String()) {
+			asked = append(asked, q)
+			// The top bit of the class asks for a unicast reply (QU).
+			if q.Class&(1<<15) != 0 {
+				unicastAsked = true
+			}
+		}
+	}
+	if len(asked) == 0 {
+		return nil, false
+	}
+	ttl := uint32(120)
+	if legacy {
+		ttl = 10
+	}
+	host := dnsmessage.MustNewName(a.host)
+	rh := dnsmessage.ResourceHeader{Class: dnsmessage.ClassINET, TTL: ttl}
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{Response: true, Authoritative: true})
+	if legacy {
+		b = dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: h.ID, Response: true, Authoritative: true})
+		b.StartQuestions()
+		for _, q := range asked {
+			b.Question(q)
+		}
+	}
+	b.StartAnswers()
+	rh.Name = svc
+	b.PTRResource(rh, dnsmessage.PTRResource{PTR: inst})
+	b.StartAdditionals()
+	rh.Name = inst
+	b.SRVResource(rh, dnsmessage.SRVResource{Port: a.port, Target: host})
+	b.TXTResource(rh, dnsmessage.TXTResource{TXT: []string{"v=1"}})
+	rh.Name = host
+	for _, ip := range localIPv4s() {
+		b.AResource(rh, dnsmessage.AResource{A: ip.As4()})
+	}
+	out, err := b.Finish()
+	if err != nil {
+		return nil, false
+	}
+	return out, legacy || unicastAsked
+}
+
+// Browse asks the local networks for waiting servers for as long as wait,
+// and returns each one once.
+func Browse(ctx context.Context, wait time.Duration) ([]Found, error) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{})
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	q := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0})
+	q.StartQuestions()
+	q.Question(dnsmessage.Question{Name: dnsmessage.MustNewName(ServiceType), Type: dnsmessage.TypePTR, Class: dnsmessage.ClassINET})
+	query, err := q.Finish()
+	if err != nil {
+		return nil, err
+	}
+	// Ask on every interface that can multicast, then on the default one.
+	pc := ipv4.NewPacketConn(conn)
+	sent := false
+	ifs, _ := net.Interfaces()
+	for _, ifi := range ifs {
+		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagMulticast == 0 || ifi.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if pc.SetMulticastInterface(&ifi) == nil {
+			if _, err := conn.WriteToUDP(query, mdnsGroup); err == nil {
+				sent = true
+			}
+		}
+	}
+	if !sent {
+		if _, err := conn.WriteToUDP(query, mdnsGroup); err != nil {
+			return nil, err
+		}
+	}
+	return collect(ctx, conn, wait)
+}
+
+func collect(ctx context.Context, conn *net.UDPConn, wait time.Duration) ([]Found, error) {
+	end := time.Now().Add(wait)
+	if d, ok := ctx.Deadline(); ok && d.Before(end) {
+		end = d
+	}
+	conn.SetReadDeadline(end)
+	stop := context.AfterFunc(ctx, func() { conn.SetReadDeadline(time.Now()) })
+	defer stop()
+	var found []Found
+	seen := map[Found]bool{}
+	buf := make([]byte, 9000)
+	for {
+		n, from, err := conn.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				return found, nil
+			}
+			return found, err
+		}
+		for _, f := range parseReply(buf[:n], from.Addr().Unmap()) {
+			if !seen[f] {
+				seen[f] = true
+				found = append(found, f)
+			}
+		}
+	}
+}
+
+// parseReply reads the servers out of one reply. The address to connect to
+// is the one the reply came from: it is on a network we share.
+func parseReply(msg []byte, from netip.Addr) []Found {
+	var p dnsmessage.Parser
+	h, err := p.Start(msg)
+	if err != nil || !h.Response {
+		return nil
+	}
+	p.SkipAllQuestions()
+	insts := map[string]string{} // lower case -> as sent
+	ports := map[string]uint16{}
+	read := func(next func() (dnsmessage.ResourceHeader, error)) {
+		for {
+			rh, err := next()
+			if err != nil {
+				return
+			}
+			switch rh.Type {
+			case dnsmessage.TypePTR:
+				r, err := p.PTRResource()
+				if err != nil {
+					return
+				}
+				if strings.EqualFold(rh.Name.String(), ServiceType) {
+					insts[strings.ToLower(r.PTR.String())] = r.PTR.String()
+				}
+			case dnsmessage.TypeSRV:
+				r, err := p.SRVResource()
+				if err != nil {
+					return
+				}
+				{
+					ports[strings.ToLower(rh.Name.String())] = r.Port
+				}
+			default:
+				if _, err := p.UnknownResource(); err != nil {
+					return
+				}
+			}
+		}
+	}
+	read(p.AnswerHeader)
+	read(p.AuthorityHeader)
+	read(p.AdditionalHeader)
+	var out []Found
+	for inst, sent := range insts {
+		if len(sent) <= len(ServiceType)+1 {
+			continue
+		}
+		port, ok := ports[inst]
+		if !ok {
+			port = Port
+		}
+		name := sent[:len(sent)-len(ServiceType)-1]
+		out = append(out, Found{Name: unescapeLabel(name), Addr: netip.AddrPortFrom(from, port)})
+	}
+	return out
+}
+
+// dnsLabel makes s fit one DNS label (63 bytes, no dots).
+func dnsLabel(s string) string {
+	s = strings.ReplaceAll(strings.TrimSpace(s), ".", "-")
+	if len(s) > 63 {
+		s = s[:63]
+	}
+	return s
+}
+
+func unescapeLabel(s string) string { return strings.ReplaceAll(s, `\ `, " ") }
+
+func localIPv4s() []netip.Addr {
+	var out []netip.Addr
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if pfx, err := netip.ParsePrefix(a.String()); err == nil {
+			ip := pfx.Addr()
+			if ip.Is4() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+				out = append(out, ip)
+			}
+		}
+	}
+	return out
+}

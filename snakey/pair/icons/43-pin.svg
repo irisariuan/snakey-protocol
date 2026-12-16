@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Pin</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M16 31C11 25 4 19 4 13A12 12 0 0 1 28 13C28 19 21 25 16 31ZM11 13a5 5 0 1 0 10 0a5 5 0 1 0 -10 0Z"/>
+  </g>
+</svg>

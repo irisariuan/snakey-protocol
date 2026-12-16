@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Key</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M1 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0ZM6.5 11a3.5 3.5 0 1 0 7.0 0a3.5 3.5 0 1 0 -7.0 0Z"/>
+    <path fill-rule="evenodd" d="M15 20L20 15L31 26V30H25V27H21V24H19Z"/>
+  </g>
+</svg>

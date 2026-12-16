@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Eye</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M1 16Q16 -6 31 16Q16 38 1 16ZM9 16a7 7 0 1 0 14 0a7 7 0 1 0 -14 0Z"/>
+    <circle cx="16" cy="16" r="3.5"/>
+  </g>
+</svg>

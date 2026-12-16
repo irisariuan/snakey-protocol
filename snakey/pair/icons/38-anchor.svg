@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Anchor</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M10 7a6 6 0 1 0 12 0a6 6 0 1 0 -12 0ZM13.5 7a2.5 2.5 0 1 0 5.0 0a2.5 2.5 0 1 0 -5.0 0Z"/>
+    <path d="M16 11V28M4 20Q16 37 28 20" fill="none" stroke="#153f35" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <path fill-rule="evenodd" d="M1 16L10 19L3 25ZM31 16L22 19L29 25Z"/>
+  </g>
+</svg>

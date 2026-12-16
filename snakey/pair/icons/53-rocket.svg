@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Rocket</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M9 15Q14 2 30 2Q30 18 17 23L9 15ZM17.5 11a3.5 3.5 0 1 0 7.0 0a3.5 3.5 0 1 0 -7.0 0Z"/>
+    <path fill-rule="evenodd" d="M12 11H7L1 19L10 18ZM21 20V25L13 31L14 22ZM3 29Q4 21 10 22Q11 28 3 29Z"/>
+  </g>
+</svg>

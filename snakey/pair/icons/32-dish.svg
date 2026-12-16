@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Dish</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M5 4L28 27Q17 33 8 24Q0 16 5 4Z"/>
+    <path d="M15 18L24 9M10 22L6 29H17" fill="none" stroke="#153f35" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="24" cy="8" r="4"/>
+  </g>
+</svg>

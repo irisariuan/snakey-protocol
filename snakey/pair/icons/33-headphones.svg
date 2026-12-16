@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Headphones</title>
+  <g fill="#153f35">
+    <path d="M4 22V16C4 0 28 0 28 16V22" fill="none" stroke="#153f35" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+    <path fill-rule="evenodd" d="M2 16H11V28H7Q2 28 2 23ZM30 16H21V28H25Q30 28 30 23Z"/>
+  </g>
+</svg>

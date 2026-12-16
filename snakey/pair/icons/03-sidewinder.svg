@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Sidewinder</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M2 28Q2 22 9 22H18Q24 22 20 19L11 13C6 10 10 3 16 3H21Q27 3 30 11Q30 13 27 13H21Q17 13 14 12L24 17C31 21 27 28 21 28ZM20 6Q21 10 25 10Q24 6 20 6Z"/>
+  </g>
+</svg>

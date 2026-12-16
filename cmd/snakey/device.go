@@ -31,6 +31,8 @@ const deviceUsage = `usage: snakey device [command] [-dir DIR]
   address NAME IP         change a device's tunnel address
   passes NAME on|off      let a device hand out passes (short-lived access
                           for other devices; off by default)
+  pair [NAME]             wait for a device and add it by matching 7 icons
+                          (on the device: snakey setup client, "Match icons")
   invite                  print the invite devices paste into snakey setup client
 
 -dir is the server's folder. Without it: ./snakey-server, or the folder of the
@@ -201,6 +203,15 @@ func (d *deviceCmd) run(verb string, pos []string) error {
 			return err
 		}
 		return d.show(pos[0])
+	case "pair":
+		if len(pos) > 1 {
+			return errors.New("usage: snakey device pair [NAME]")
+		}
+		name := ""
+		if len(pos) == 1 {
+			name = pos[0]
+		}
+		return d.pair(name)
 	case "invite":
 		if err := need(0, ""); err != nil {
 			return err
@@ -666,7 +677,17 @@ func (d *deviceCmd) menu() error {
 		case 0:
 			cmdErr = d.list()
 		case 1:
-			cmdErr = d.change(func(c *serverConfig) error { return d.add(c, "") })
+			var how int
+			if how, cmdErr = d.w.choose("How?", []string{
+				"Match icons with the device (on the device: snakey setup client)",
+				"Other ways: paste the device's code, or its pin",
+			}, 0); cmdErr == nil {
+				if how == 0 {
+					cmdErr = d.pair("")
+				} else {
+					cmdErr = d.change(func(c *serverConfig) error { return d.add(c, "") })
+				}
+			}
 		case 2:
 			var name string
 			if name, cmdErr = pick(); cmdErr == nil {

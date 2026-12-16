@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Vault</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M2 7Q2 3 6 3H26Q30 3 30 7V25Q30 29 26 29H6Q2 29 2 25ZM8 16a8 8 0 1 0 16 0a8 8 0 1 0 -16 0Z"/>
+    <circle cx="16" cy="16" r="4"/>
+  </g>
+</svg>

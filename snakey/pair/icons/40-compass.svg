@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Compass</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M16 0L20 12L32 16L20 20L16 32L12 20L0 16L12 12ZM13 16a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z"/>
+  </g>
+</svg>

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Hourglass</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M5 2H27V7L20 16L27 25V30H5V25L12 16L5 7ZM11 7H21L16 13Z"/>
+  </g>
+</svg>

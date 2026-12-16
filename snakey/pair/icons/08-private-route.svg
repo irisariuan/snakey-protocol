@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Private Route</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M16 1L29 6V14Q29 25 16 31Q3 25 3 14V6ZM10 21V15Q10 10 16 10H19V7L25 12L19 17V14H16Q14 14 14 16V21Z"/>
+  </g>
+</svg>

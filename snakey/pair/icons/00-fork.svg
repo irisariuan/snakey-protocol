@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Fork</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M16 2C23 2 24 7 29 13Q34 21 20 24H12Q-2 21 3 13C8 7 9 2 16 2ZM7 12Q8 18 14 18Q13 12 7 12ZM25 12Q24 18 18 18Q19 12 25 12Z"/>
+    <path fill-rule="evenodd" d="M14 23H18V26L22 31L16 29L10 31L14 26Z"/>
+  </g>
+</svg>

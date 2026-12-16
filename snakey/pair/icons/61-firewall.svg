@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Firewall</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M2 4H14V10H2ZM18 4H30V10H18ZM2 13H8V19H2ZM11 13H21V19H11ZM24 13H30V19H24ZM2 22H14V28H2ZM18 22H30V28H18Z"/>
+  </g>
+</svg>

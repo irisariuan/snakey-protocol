@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Terminal</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M1 4H31V28H1ZM5 11L8 8L16 16L8 24L5 21L10 16ZM17 20H26V24H17Z"/>
+  </g>
+</svg>

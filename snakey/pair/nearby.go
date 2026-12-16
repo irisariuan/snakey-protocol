@@ -39,27 +39,53 @@ type Found struct {
 // Announcer answers DNS-SD queries for one waiting server until Close.
 type Announcer struct {
 	conn *net.UDPConn
+	pc   *ipv4.PacketConn
 	name string
 	port uint16
 	host string
 	done chan struct{}
+	// addrs are the addresses put in A records: those of the interface
+	// the current query came in on.
+	addrs []netip.Addr
 }
 
 // Announce starts answering queries for a server named name that waits on
-// port. It fails if port 5353 cannot be opened (for example another mDNS
-// responder holds it without SO_REUSEADDR); devices can still pair by
+// port. It shares port 5353 with a system mDNS responder (avahi sets
+// SO_REUSEADDR and SO_REUSEPORT on its sockets, avahi-core/socket.c) and
+// joins the group on every interface that can multicast, so a router
+// answers on its LAN bridge, not only on the interface of its default
+// route. It fails if no interface could join; devices can still pair by
 // address or QR code then.
 func Announce(name string, port int) (*Announcer, error) {
-	conn, err := net.ListenMulticastUDP("udp4", nil, mdnsGroup)
+	lc := net.ListenConfig{Control: reusePort}
+	c, err := lc.ListenPacket(context.Background(), "udp4", "0.0.0.0:5353")
 	if err != nil {
 		return nil, err
 	}
+	conn := c.(*net.UDPConn)
+	pc := ipv4.NewPacketConn(conn)
+	joined := 0
+	ifs, _ := net.Interfaces()
+	for _, ifi := range ifs {
+		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagMulticast == 0 {
+			continue
+		}
+		if pc.JoinGroup(&ifi, &net.UDPAddr{IP: mdnsGroup.IP}) == nil {
+			joined++
+		}
+	}
+	if joined == 0 {
+		conn.Close()
+		return nil, errors.New("no network interface could join the mDNS group")
+	}
+	pc.SetControlMessage(ipv4.FlagInterface, true) // which interface a query came in on
+	pc.SetMulticastTTL(255)                        // RFC 6762 section 11
 	host, _ := os.Hostname()
 	host = dnsLabel(strings.SplitN(host, ".", 2)[0])
 	if host == "" {
 		host = "snakey"
 	}
-	a := &Announcer{conn: conn, name: dnsLabel(name), port: uint16(port), host: host + ".local.", done: make(chan struct{})}
+	a := &Announcer{conn: conn, pc: pc, name: dnsLabel(name), port: uint16(port), host: host + ".local.", done: make(chan struct{})}
 	go a.serve()
 	return a, nil
 }
@@ -78,19 +104,28 @@ func (a *Announcer) Close() error {
 func (a *Announcer) serve() {
 	buf := make([]byte, 9000)
 	for {
-		n, from, err := a.conn.ReadFromUDP(buf)
+		n, cm, from, err := a.pc.ReadFrom(buf)
 		if err != nil {
 			return
 		}
-		reply, unicast := a.answer(buf[:n], from.Port != 5353)
+		src, ok := from.(*net.UDPAddr)
+		if !ok {
+			continue
+		}
+		ifIndex := 0
+		if cm != nil {
+			ifIndex = cm.IfIndex
+		}
+		a.addrs = interfaceIPv4s(ifIndex)
+		reply, unicast := a.answer(buf[:n], src.Port != 5353)
 		if reply == nil {
 			continue
 		}
-		to := mdnsGroup
+		var to net.Addr = mdnsGroup
 		if unicast {
-			to = from
+			to = src
 		}
-		a.conn.WriteToUDP(reply, to)
+		a.pc.WriteTo(reply, &ipv4.ControlMessage{IfIndex: ifIndex}, to)
 	}
 }
 
@@ -150,7 +185,7 @@ func (a *Announcer) answer(query []byte, legacy bool) ([]byte, bool) {
 	b.SRVResource(rh, dnsmessage.SRVResource{Port: a.port, Target: host})
 	b.TXTResource(rh, dnsmessage.TXTResource{TXT: []string{"v=1"}})
 	rh.Name = host
-	for _, ip := range localIPv4s() {
+	for _, ip := range a.addrs {
 		b.AResource(rh, dnsmessage.AResource{A: ip.As4()})
 	}
 	out, err := b.Finish()
@@ -296,9 +331,16 @@ func dnsLabel(s string) string {
 
 func unescapeLabel(s string) string { return strings.ReplaceAll(s, `\ `, " ") }
 
-func localIPv4s() []netip.Addr {
+// interfaceIPv4s lists the usable IPv4 addresses of one interface (all
+// interfaces for index 0).
+func interfaceIPv4s(index int) []netip.Addr {
 	var out []netip.Addr
-	addrs, _ := net.InterfaceAddrs()
+	var addrs []net.Addr
+	if index == 0 {
+		addrs, _ = net.InterfaceAddrs()
+	} else if ifi, err := net.InterfaceByIndex(index); err == nil {
+		addrs, _ = ifi.Addrs()
+	}
 	for _, a := range addrs {
 		if pfx, err := netip.ParsePrefix(a.String()); err == nil {
 			ip := pfx.Addr()

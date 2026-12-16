@@ -91,3 +91,28 @@ func TestAnnounceBrowseLive(t *testing.T) {
 	}
 	t.Skipf("no multicast loopback on this machine (found %v)", found)
 }
+
+// Two responders share port 5353, as snakey does next to avahi.
+func TestAnnounceSharesPort(t *testing.T) {
+	if testing.Short() {
+		t.Skip("short")
+	}
+	a, err := Announce("first", 7001)
+	if err != nil {
+		t.Skipf("no multicast here: %v", err)
+	}
+	defer a.Close()
+	b, err := Announce("second", 7002)
+	if err != nil {
+		t.Fatalf("a second responder could not share port 5353: %v", err)
+	}
+	defer b.Close()
+	found, _ := Browse(context.Background(), 1500*time.Millisecond)
+	names := map[string]bool{}
+	for _, f := range found {
+		names[f.Name] = true
+	}
+	if len(found) > 0 && (!names["first"] || !names["second"]) {
+		t.Fatalf("found %v", found)
+	}
+}

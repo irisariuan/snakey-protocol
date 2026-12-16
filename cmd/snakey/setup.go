@@ -372,7 +372,7 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 	if mambaPub != "" {
 		w.say("   and its Mamba key %s", mambaPub)
 	}
-	w.say("   and nothing secret), then restart the server.")
+	w.say("   and nothing secret), then reload the server (snakey service reload server).")
 	w.say("2. Here, connect (as root, it creates a network interface):")
 	w.say("     snakey client -config %s", filepath.Join(dir, "client.json"))
 	w.say("   or keep it connected from boot on (systemd or launchd):")

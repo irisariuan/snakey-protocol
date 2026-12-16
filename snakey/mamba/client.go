@@ -165,7 +165,10 @@ type clientSession struct {
 	cls           *passthru.Classifier // nil unless passthrough is on
 	peer          string
 	under         netip.Addr
-	params        tunnel.Params
+	params        tunnel.Live
+	mtu           int         // params.MTU, the same for the whole session
+	ptServer      atomic.Bool // the server understands passthrough
+	lastRev       atomic.Uint64
 	rekey         time.Duration
 
 	cur, prev atomic.Pointer[keys]
@@ -280,7 +283,9 @@ func (s *clientSession) handshake(ctx context.Context, early []byte) error {
 				if p.MTU <= 0 {
 					p.MTU = tunnel.DefaultMTU
 				}
-				s.params = p
+				s.params.Store(p)
+				s.mtu = p.MTU
+				s.ptServer.Store(p.Passthrough)
 				s.conn.SetReadDeadline(time.Time{})
 				s.cur.Store(k)
 				now := time.Now().UnixNano()
@@ -343,6 +348,11 @@ func (s *clientSession) receiveBatch(pkts [][]byte) {
 		if sl.ok {
 			if sl.keep() {
 				got = true
+				if len(sl.pt) > 0 && sl.pt[0] == 0 {
+					s.fromServer(sl.pt)
+					bufs.Put(sl.bp)
+					continue
+				}
 				queueWait(s.in, s.done, sl.bp, sl.pt)
 			}
 			continue
@@ -366,10 +376,27 @@ func (s *clientSession) slow(pkt []byte) {
 	if hs == nil {
 		return
 	}
-	if k, _, ok := s.finish(hs, pkt); ok {
+	if k, payload, ok := s.finish(hs, pkt); ok {
 		s.mu.Lock()
 		s.pending = nil
 		s.mu.Unlock()
+		// Message 2 carries the server's parameters as they are now: it
+		// may have restarted with other settings, or changed them while
+		// it could not reach this client.
+		var p tunnel.Params
+		if err := json.Unmarshal(payload, &p); err != nil || len(p.Addresses) == 0 {
+			s.fail(errors.New("mamba: server sent bad session parameters"))
+			return
+		}
+		if p.MTU <= 0 {
+			p.MTU = tunnel.DefaultMTU
+		}
+		if !tunnel.SameNetwork(s.params.Load(), p) {
+			s.fail(tunnel.ErrParamsChanged)
+			return
+		}
+		s.params.Store(p)
+		s.ptServer.Store(p.Passthrough)
 		if old := s.cur.Load(); old != nil {
 			s.prev.Store(old)
 		}
@@ -384,15 +411,58 @@ func (s *clientSession) slow(pkt []byte) {
 // understands passthrough packets too. The server forgets it at every
 // handshake, so it is sent after each one.
 func (s *clientSession) noticeRx() {
-	if s.params.Passthrough {
+	p := s.params.Load()
+	if p.Passthrough {
 		s.control(rxNotice)
 	}
+	if p.Updates {
+		s.control(updatesNotice)
+	}
 }
+
+// fromServer handles a control message from the server: an update.
+func (s *clientSession) fromServer(pt []byte) {
+	if len(pt) == 2 && pt[1] == serverBye[1] {
+		s.fail(ErrServerEnded)
+		return
+	}
+	rev, body, ok := parseUpdate(pt)
+	if !ok {
+		return
+	}
+	// Confirm every copy (the answer may have been lost), apply each
+	// update once.
+	defer s.control(updateAck(rev))
+	for {
+		last := s.lastRev.Load()
+		if rev <= last {
+			return
+		}
+		if s.lastRev.CompareAndSwap(last, rev) {
+			break
+		}
+	}
+	var p tunnel.Params
+	if err := json.Unmarshal(body, &p); err != nil || len(p.Addresses) == 0 {
+		return
+	}
+	if p.MTU <= 0 {
+		p.MTU = tunnel.DefaultMTU
+	}
+	if !tunnel.SameNetwork(s.params.Load(), p) {
+		s.fail(tunnel.ErrParamsChanged)
+		return
+	}
+	s.params.Store(p)
+}
+
+// Changed is closed when the server sends new parameters (tunnel.Watchable).
+func (s *clientSession) Changed() <-chan struct{} { return s.params.Changed() }
 
 // split returns how many header bytes of pt to encrypt alone, or 0 to
 // encrypt it whole.
 func (s *clientSession) split(pt []byte) int {
-	if s.cls == nil || !s.params.Passthrough {
+	if s.cls == nil || !s.ptServer.Load() {
 		return 0
 	}
 	return s.cls.Split(pt)
@@ -411,7 +481,9 @@ func (s *clientSession) receive(pkt []byte) bool {
 		}
 		k.window.accept(n)
 		s.heard(time.Now().UnixNano())
-		if l := ipLen(pt); l > 0 {
+		if len(pt) > 0 && pt[0] == 0 {
+			s.fromServer(pt)
+		} else if l := ipLen(pt); l > 0 {
 			*bp = pt[:l]
 			select {
 			case s.in <- bp:
@@ -485,7 +557,7 @@ func (s *clientSession) send(pt []byte) error {
 	split := 0
 	if len(pt) > 0 {
 		if seq := s.sent.Add(1) - 1; s.shape.Active(seq) {
-			pt = append(slices.Clip(pt), make([]byte, s.shape.PadLen(len(pt), s.params.MTU))...)
+			pt = append(slices.Clip(pt), make([]byte, s.shape.PadLen(len(pt), s.mtu))...)
 		} else {
 			split = s.split(pt)
 		}
@@ -507,12 +579,12 @@ func (s *clientSession) WritePackets(pkts [][]byte) error {
 	default:
 	}
 	var splits []int
-	if s.cls != nil && s.params.Passthrough {
+	if s.cls != nil && s.ptServer.Load() {
 		splits = make([]int, len(pkts))
 	}
 	for i, pt := range pkts {
 		if seq := s.sent.Add(1) - 1; s.shape.Active(seq) {
-			pkts[i] = append(slices.Clip(pt), make([]byte, s.shape.PadLen(len(pt), s.params.MTU))...)
+			pkts[i] = append(slices.Clip(pt), make([]byte, s.shape.PadLen(len(pt), s.mtu))...)
 		} else if splits != nil {
 			splits[i] = s.cls.Split(pt)
 		}
@@ -567,7 +639,7 @@ func (s *clientSession) WritePacket(b []byte) ([]byte, error) {
 	return nil, s.send(b)
 }
 
-func (s *clientSession) Params() tunnel.Params { return s.params }
+func (s *clientSession) Params() tunnel.Params { return s.params.Load() }
 func (s *clientSession) Transport() string     { return "mamba" }
 func (s *clientSession) Peer() string          { return s.peer }
 func (s *clientSession) Underlay() netip.Addr  { return s.under }

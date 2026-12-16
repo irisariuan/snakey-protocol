@@ -222,6 +222,11 @@ type clientConfig struct {
 	// can match them; the tunnel no longer checks them either (the
 	// application's TLS or QUIC does).
 	Passthrough bool `json:"passthrough,omitempty"`
+	// NoInviteUpdates keeps this file as it is. By default, a server
+	// that sends its current invite (its addresses, ports, protocols and
+	// keys) has it saved here when it differs, so the device follows the
+	// server's changes.
+	NoInviteUpdates bool `json:"no_invite_updates,omitempty"`
 }
 
 func loadConfig(path string, v any) (dir string, err error) {

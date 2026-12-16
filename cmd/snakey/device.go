@@ -33,8 +33,9 @@ const deviceUsage = `usage: snakey device [command] [-dir DIR]
 
 -dir is the server's folder. Without it: ./snakey-server, or the folder of the
 config the installed server service runs.
-After a change, the installed server service is restarted when you agree
-(-restart to do it without asking, -no-restart to leave it).`
+After a change, the installed server service reloads its device list
+when you agree (-restart to do it without asking, -no-restart to leave
+it). Connected devices keep their sessions and get their changes.`
 
 // deviceOptions are the flags of "snakey device".
 type deviceOptions struct {
@@ -43,6 +44,8 @@ type deviceOptions struct {
 	pin, mambaKey      string
 	address            string
 	restart, noRestart bool
+	// mustRestart is set by a change a reload cannot apply.
+	mustRestart bool
 }
 
 // device handles "snakey device ...".
@@ -65,8 +68,8 @@ func device(args []string) error {
 	fs.StringVar(&o.pin, "pin", "", "add: the device code (snakey-device:…) or pin, printed by snakey setup client")
 	fs.StringVar(&o.mambaKey, "mamba-key", "", "add: the device's Mamba key, printed by snakey setup client")
 	fs.StringVar(&o.address, "address", "", "add: the device's tunnel address (default: the lowest free one)")
-	fs.BoolVar(&o.restart, "restart", false, "restart the installed server service after a change without asking")
-	fs.BoolVar(&o.noRestart, "no-restart", false, "do not restart the installed server service after a change")
+	fs.BoolVar(&o.restart, "restart", false, "reload (or where needed restart) the installed server service after a change without asking")
+	fs.BoolVar(&o.noRestart, "no-restart", false, "leave the installed server service as it is after a change")
 	// Flags may come before or after the names.
 	var pos []string
 	for {
@@ -100,8 +103,10 @@ func findServerDir() string {
 	return "snakey-server"
 }
 
-// restartServerFor offers to restart the installed server service if it
-// runs the config at path. It returns whether a service was found.
+// restartServerFor offers to apply a change to the installed server service
+// if it runs the config at path: a reload, which keeps every session and
+// hands connected devices their changes, or a restart for the changes a
+// reload cannot apply. It returns whether a service was found.
 func restartServerFor(w *wizard, path string, o deviceOptions) (bool, error) {
 	m := newServiceManager()
 	s, ok := installedServices(m)["server"]
@@ -112,24 +117,35 @@ func restartServerFor(w *wizard, path string, o deviceOptions) (bool, error) {
 	if err != nil || s.config != abs {
 		return false, nil
 	}
+	verb, how := "reload", "Reload"
+	if o.mustRestart {
+		verb, how = "restart", "Restart"
+	}
 	if o.noRestart {
-		w.say("The server service still runs the old list until: sudo snakey service restart server")
+		w.say("The server service still runs the old list until: sudo snakey service %s server", verb)
 		return true, nil
 	}
 	if !o.restart {
-		yes, err := w.yesNo("Restart the server service now so the change takes effect?", true)
+		yes, err := w.yesNo(how+" the server service now so the change takes effect?", true)
 		if err != nil || !yes {
-			w.say("Later: sudo snakey service restart server")
+			w.say("Later: sudo snakey service %s server", verb)
 			return true, nil
 		}
 	}
 	if err := needRoot(); err != nil {
 		return true, err
 	}
-	if err := m.restart("server"); err != nil {
+	if o.mustRestart {
+		if err := m.restart("server"); err != nil {
+			return true, err
+		}
+		w.say("Restarted the server service.")
+		return true, nil
+	}
+	if err := m.reload("server"); err != nil {
 		return true, err
 	}
-	w.say("Restarted the server service.")
+	w.say("Reloaded the server service: connected devices keep their sessions and get the change.")
 	return true, nil
 }
 
@@ -243,7 +259,11 @@ func (d *deviceCmd) change(f func(*serverConfig) error) error {
 			return err
 		}
 	}
-	d.w.say("Restart the server for this to take effect.")
+	if d.o.mustRestart {
+		d.w.say("Restart the server for this to take effect.")
+	} else {
+		d.w.say("Reload the server for this to take effect (snakey service reload server, or send it SIGHUP).")
+	}
 	return nil
 }
 
@@ -516,6 +536,9 @@ func (d *deviceCmd) setPasses(c *serverConfig, name, v string) error {
 	if err != nil {
 		return err
 	}
+	// The pass service starts with the server, and a pass ends with it:
+	// only a restart applies this.
+	d.o.mustRestart = true
 	switch v {
 	case "on":
 		dv.MayIssue = true

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
@@ -30,36 +31,40 @@ func (c *serverConfig) issuers() int {
 
 // passBook builds the server's pass book: guests get addresses from the
 // tunnel networks that no fixed device uses, and never a fixed device's
-// keys.
-func (c *serverConfig) passBook() (*pass.Book, error) {
-	taken := map[netip.Addr]bool{}
-	pins := map[string]bool{}
-	keys := map[mamba.Key]bool{}
-	for _, d := range c.Devices {
-		for _, a := range d.Addresses {
-			taken[a] = true
-		}
-		pins[d.Pin] = true
-		if d.MambaKey != "" {
-			k, err := mamba.ParseKey(d.MambaKey)
-			if err != nil {
-				return nil, fmt.Errorf("device %q: mamba_key: %w", d.Name, err)
-			}
-			keys[k] = true
-		}
+// keys. now returns the current config, which a reload can change.
+func (c *serverConfig) passBook(now func() *serverConfig) (*pass.Book, error) {
+	if _, err := c.mambaDevices(); err != nil {
+		return nil, err
 	}
 	return pass.NewBook(pass.Config{
 		Networks: c.Addresses,
-		Taken:    func(a netip.Addr) bool { return taken[a] },
-		KeyTaken: func(pin string, k mamba.Key) bool { return pins[pin] || (k != mamba.Key{} && keys[k]) },
+		Taken: func(a netip.Addr) bool {
+			for _, d := range now().Devices {
+				if slices.Contains(d.Addresses, a) {
+					return true
+				}
+			}
+			return false
+		},
+		KeyTaken: func(pin string, k mamba.Key) bool {
+			for _, d := range now().Devices {
+				if d.Pin == pin {
+					return true
+				}
+				if dk, err := mamba.ParseKey(d.MambaKey); err == nil && k != (mamba.Key{}) && dk == k {
+					return true
+				}
+			}
+			return false
+		},
 	}), nil
 }
 
 // passCaller finds the fixed device that owns a tunnel address. Guests are
 // not fixed devices, so a guest can never issue.
-func (c *serverConfig) passCaller(lookup func(auth.Device) (tunnel.Params, bool)) pass.Caller {
+func passCaller(now func() *serverConfig, lookup func(auth.Device) (tunnel.Params, bool)) pass.Caller {
 	return func(src netip.Addr) (auth.Device, tunnel.Params, bool, bool) {
-		for _, d := range c.Devices {
+		for _, d := range now().Devices {
 			for _, a := range d.Addresses {
 				if a == src {
 					dev := auth.Device{Name: d.Name, Pin: d.Pin}

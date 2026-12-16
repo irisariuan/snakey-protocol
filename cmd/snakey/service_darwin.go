@@ -96,6 +96,12 @@ func (launchd) deactivate(role string) error {
 func (launchd) removed(role string) error { return nil }
 
 // restart: kickstart -k kills the running instance and starts it again.
+// reload sends the service SIGHUP (launchctl(1): kill signal-name
+// service-target).
+func (launchd) reload(role string) error {
+	return run("launchctl", "kill", "SIGHUP", "system/"+label(role))
+}
+
 func (launchd) restart(role string) error {
 	return run("launchctl", "kickstart", "-k", "system/"+label(role))
 }

@@ -36,12 +36,38 @@ type wireParams struct {
 	DNS       []netip.Addr   `json:"dns,omitempty"`
 	MTU       int            `json:"mtu"`
 	Gateways  []netip.Addr   `json:"gateways,omitempty"`
+	Updates   bool           `json:"updates,omitempty"`
+	Invite    string         `json:"invite,omitempty"`
+}
+
+func toWire(p tunnel.Params) wireParams {
+	return wireParams{Version: 1, Addresses: p.Addresses, Routes: p.Routes, DNS: p.DNS, MTU: p.MTU, Gateways: p.Gateways, Updates: p.Updates, Invite: p.Invite}
+}
+
+// fromWire checks and converts parameters read from the wire.
+func fromWire(body []byte) (tunnel.Params, error) {
+	var w wireParams
+	if err := json.Unmarshal(body, &w); err != nil {
+		return tunnel.Params{}, fmt.Errorf("cdn: bad session parameters: %w", err)
+	}
+	if w.Version != 1 {
+		return tunnel.Params{}, fmt.Errorf("cdn: unsupported parameters version %d", w.Version)
+	}
+	if len(w.Addresses) == 0 {
+		return tunnel.Params{}, errors.New("cdn: the server assigned no address")
+	}
+	if w.MTU < 576 || w.MTU > tunnel.MaxMTU {
+		return tunnel.Params{}, fmt.Errorf("cdn: unusable MTU %d", w.MTU)
+	}
+	return tunnel.Params{Addresses: w.Addresses, Routes: w.Routes, DNS: w.DNS, MTU: w.MTU, Gateways: w.Gateways, Updates: w.Updates, Invite: w.Invite}, nil
 }
 
 // session is a tunnel.Session over the inner TLS stream.
 type session struct {
 	tls      *tls.Conn
-	params   tunnel.Params
+	params   tunnel.Live
+	mtu      int // params.MTU, the same for the whole session
+	server   bool
 	peer     string
 	underlay netip.Addr
 	policy   shape.Policy
@@ -53,6 +79,9 @@ type session struct {
 
 	rbuf []byte
 
+	// peerUpdates (server side) says the client takes updates.
+	peerUpdates atomic.Bool
+
 	closeOnce sync.Once
 	closed    chan struct{}
 	closeFn   func()
@@ -61,7 +90,7 @@ type session struct {
 func newSession(tc *tls.Conn, p tunnel.Params, peer string, policy shape.Policy, closeFn func()) *session {
 	s := &session{
 		tls:     tc,
-		params:  p,
+		mtu:     p.MTU,
 		peer:    peer,
 		policy:  policy,
 		wbuf:    make([]byte, 0, frameHeader+2+p.MTU+policy.MaxPad),
@@ -69,15 +98,50 @@ func newSession(tc *tls.Conn, p tunnel.Params, peer string, policy shape.Policy,
 		closed:  make(chan struct{}),
 		closeFn: closeFn,
 	}
+	s.params.Store(p)
 	s.lastSent.Store(time.Now().UnixNano())
 	go s.keepalive()
 	return s
 }
 
-func (s *session) Params() tunnel.Params { return s.params }
-func (s *session) Transport() string     { return "ws" }
-func (s *session) Peer() string          { return s.peer }
-func (s *session) Underlay() netip.Addr  { return s.underlay }
+func (s *session) Params() tunnel.Params { return s.params.Load() }
+
+// Changed is closed when the server sends new parameters (tunnel.Watchable).
+func (s *session) Changed() <-chan struct{} { return s.params.Changed() }
+
+// Update sends the client new parameters (tunnel.Updater, server side).
+func (s *session) Update(p tunnel.Params) bool {
+	if !s.server || !s.peerUpdates.Load() || !tunnel.SameNetwork(s.params.Load(), p) {
+		return false
+	}
+	p.Updates = true
+	body, err := json.Marshal(toWire(p))
+	if err != nil {
+		return false
+	}
+	s.wmu.Lock()
+	err = s.writeLocked(frameUpdate, body, 0)
+	s.wmu.Unlock()
+	if err != nil {
+		return false
+	}
+	s.params.Store(p)
+	return true
+}
+
+// noticeUpdates tells a server that announced updates that this client
+// takes them (client side).
+func (s *session) noticeUpdates() error {
+	if !s.params.Load().Updates {
+		return nil
+	}
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return s.writeLocked(frameUpdates, nil, 0)
+}
+func (s *session) Transport() string    { return "ws" }
+func (s *session) Peer() string         { return s.peer }
+func (s *session) Underlay() netip.Addr { return s.underlay }
 
 func (s *session) ReadPacket(b []byte) (int, error) {
 	for {
@@ -88,10 +152,27 @@ func (s *session) ReadPacket(b []byte) (int, error) {
 		}
 		switch typ {
 		case framePacket, framePadded:
-			if len(body) == 0 || len(body) > s.params.MTU {
+			if len(body) == 0 || len(body) > s.mtu {
 				continue
 			}
 			return copy(b, body), nil
+		case frameUpdates:
+			if s.server {
+				s.peerUpdates.Store(true)
+			}
+		case frameUpdate:
+			if s.server {
+				continue
+			}
+			p, err := fromWire(body)
+			if err != nil {
+				continue
+			}
+			if !tunnel.SameNetwork(s.params.Load(), p) {
+				s.Close()
+				return 0, tunnel.ErrParamsChanged
+			}
+			s.params.Store(p)
 		default:
 			// Keepalives, and frame types a newer peer may send.
 		}
@@ -99,7 +180,7 @@ func (s *session) ReadPacket(b []byte) (int, error) {
 }
 
 func (s *session) WritePacket(b []byte) ([]byte, error) {
-	if len(b) > s.params.MTU {
+	if len(b) > s.mtu {
 		return nil, nil
 	}
 	s.wmu.Lock()
@@ -107,7 +188,7 @@ func (s *session) WritePacket(b []byte) ([]byte, error) {
 	typ, pad := byte(framePacket), 0
 	if s.policy.Active(s.sent) {
 		typ = framePadded
-		pad = s.policy.PadLen(len(b), s.params.MTU+s.policy.MaxPad)
+		pad = s.policy.PadLen(len(b), s.mtu+s.policy.MaxPad)
 	}
 	s.sent++
 	return nil, s.writeLocked(typ, b, pad)
@@ -163,7 +244,7 @@ func (s *session) Close() error {
 
 // sendParams writes the session parameters as the first frame.
 func sendParams(tc *tls.Conn, p tunnel.Params) error {
-	body, err := json.Marshal(wireParams{Version: 1, Addresses: p.Addresses, Routes: p.Routes, DNS: p.DNS, MTU: p.MTU, Gateways: p.Gateways})
+	body, err := json.Marshal(toWire(p))
 	if err != nil {
 		return err
 	}
@@ -184,20 +265,7 @@ func recvParams(tc *tls.Conn) (tunnel.Params, error) {
 	if typ != frameParams {
 		return tunnel.Params{}, errors.New("cdn: the server did not start with the session parameters")
 	}
-	var w wireParams
-	if err := json.Unmarshal(body, &w); err != nil {
-		return tunnel.Params{}, fmt.Errorf("cdn: bad session parameters: %w", err)
-	}
-	if w.Version != 1 {
-		return tunnel.Params{}, fmt.Errorf("cdn: unsupported parameters version %d", w.Version)
-	}
-	if len(w.Addresses) == 0 {
-		return tunnel.Params{}, errors.New("cdn: the server assigned no address")
-	}
-	if w.MTU < 576 || w.MTU > tunnel.MaxMTU {
-		return tunnel.Params{}, fmt.Errorf("cdn: unusable MTU %d", w.MTU)
-	}
-	return tunnel.Params{Addresses: w.Addresses, Routes: w.Routes, DNS: w.DNS, MTU: w.MTU, Gateways: w.Gateways}, nil
+	return fromWire(body)
 }
 
 // handshake runs the inner TLS handshake with a time limit.

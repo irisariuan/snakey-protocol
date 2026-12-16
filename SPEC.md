@@ -420,6 +420,37 @@ padding ([§7](#7-traffic-shape-hardening)) is applied to it.
   RTT matters little. QUIC connection migration keeps a session alive across
   network changes without a new handshake.
 
+#### Server changes during a session
+
+The server sends a device its session parameters (tunnel addresses, routes,
+DNS, MTU, gateways and the server's current invite) when the session starts.
+A server that sets `Updates` in them also sends changes while the session runs,
+to a device that says it takes them:
+
+| Protocol | Device says it takes updates | Server sends a change | Invite |
+|---|---|---|---|
+| Mamba | control `0 'w'` after each handshake | control `0 'u'` rev, len, JSON; device confirms with `0 'a'` rev; resent each second, session cut after 5 tries | in the parameters |
+| Cobra | control `0 'w'` on its lanes | control `0 'u'` rev, len, JSON (TCP, no confirmation) | in the parameters |
+| Boa | frame type 5 | frame type 4 (JSON, like frame type 2) | in the parameters |
+| Viper | request header `Snakey-Updates: 1` | ROUTE_ADVERTISEMENT and DNS capsules (RFC 9484) | response header `Snakey-Invite`; a change ends the session |
+
+Routes, DNS and the invite change in place. A change of addresses or MTU ends
+the session instead, and the device connects again; so does any change for a
+device that did not say it takes updates. A Mamba device also compares the
+parameters in every message 2 (a server that restarted answers its next
+handshake with the new ones) and ends the session when the addresses or MTU
+differ, instead of keeping its old address while the server drops its packets.
+A Mamba server that ends a session tells a device that takes updates so
+(`0 'x'`), and the device connects again at once.
+
+The `snakey` program: `snakey server` reloads its devices, routes and DNS on
+SIGHUP (`snakey service reload server`; `snakey device` commands offer it), and
+announces the invite of `endpoints.json`. Other config changes wait for a
+restart; as it stops, the server tells connected devices the invite of the
+config on disk, so a restart with new ports, protocols or keys does not strand
+them. `snakey client` applies route and DNS changes and saves a changed invite
+into its config (`no_invite_updates` keeps the file as it is).
+
 ---
 
 ### 6.7 Passes — short-lived access issued by another device

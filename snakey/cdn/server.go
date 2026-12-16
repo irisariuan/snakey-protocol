@@ -64,9 +64,10 @@ func serve(r *http.Request, ws *websocket.Conn, inner *tls.Config, ep *tunnel.En
 		return
 	}
 	s := newSession(tc, params, dev.Name, ep.Shape, cancel)
+	s.server = true
 	// Behind a CDN the TCP peer is the CDN, not the device.
 	s.underlay = addrOf(nc.RemoteAddr())
 	log.Info("session up", "device", dev.Name, "transport", "ws", "from", r.RemoteAddr)
-	err = ep.Serve(s)
+	err = ep.Run(dev, s)
 	log.Info("session down", "device", dev.Name, "transport", "ws", "reason", err)
 }

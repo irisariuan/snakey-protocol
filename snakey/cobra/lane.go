@@ -150,13 +150,31 @@ type core struct {
 	sent   atomic.Uint64
 	drops  atomic.Uint64
 	passed atomic.Uint64 // packets sent with passthrough
-	params tunnel.Params
+	params tunnel.Live
 	under  netip.Addr
 	peer   string
 	// laneDown is called when a lane ends, unless the session is closed.
 	laneDown func(l *lane)
 	// onBye is called when the peer says goodbye.
 	onBye func()
+	// onControl, if set, is called with any other control message.
+	onControl func(pt []byte)
+	// err is why the session ended, if it ended itself (fail).
+	err atomic.Value
+}
+
+// fail ends the session with err, which reads then return.
+func (c *core) fail(err error) {
+	c.err.CompareAndSwap(nil, err)
+	c.shutdown()
+}
+
+// ended is the error reads return once the session is over.
+func (c *core) ended() error {
+	if err, ok := c.err.Load().(error); ok {
+		return err
+	}
+	return tunnel.ErrClosed
 }
 
 func newCore(n int, sh shape.Policy, mtu int) *core {
@@ -217,11 +235,15 @@ func (c *core) readLoop(l *lane) {
 		case len(pt) == 0: // keepalive
 			bufs.Put(bp)
 		case isControl(pt):
-			bufs.Put(bp)
 			if c.onBye != nil && len(pt) == 1 {
+				bufs.Put(bp)
 				c.onBye()
 				return
 			}
+			if c.onControl != nil {
+				c.onControl(pt)
+			}
+			bufs.Put(bp)
 		default:
 			n := ipLen(pt)
 			if n == 0 {
@@ -315,6 +337,21 @@ func (c *core) keepalives(now time.Time) {
 	}
 }
 
+// control queues a control message on every lane that is up (TCP keeps
+// it, but a lane can end before it is sent; the receiver ignores
+// copies). It reports whether any lane took it.
+func (c *core) control(msg []byte) bool {
+	sent := false
+	for i := range c.lanes {
+		if l := c.lanes[i].Load(); l != nil && l.up.Load() {
+			bp := bufs.Get().(*[]byte)
+			*bp = append((*bp)[:0], msg...)
+			sent = l.enqueue(bp) || sent
+		}
+	}
+	return sent
+}
+
 // goodbye queues a goodbye on every lane and gives the writers a moment
 // to send it.
 func (c *core) goodbye() {
@@ -351,7 +388,7 @@ func (c *core) ReadPacket(b []byte) (int, error) {
 		bufs.Put(bp)
 		return n, nil
 	case <-c.done:
-		return 0, tunnel.ErrClosed
+		return 0, c.ended()
 	}
 }
 
@@ -362,7 +399,7 @@ func (c *core) ReadPackets(b [][]byte, sizes []int) (int, error) {
 		sizes[0] = copy(b[0], *bp)
 		bufs.Put(bp)
 	case <-c.done:
-		return 0, tunnel.ErrClosed
+		return 0, c.ended()
 	}
 	k := 1
 	for k < len(b) {
@@ -390,7 +427,7 @@ func (c *core) WritePackets(pkts [][]byte) error {
 	return nil
 }
 
-func (c *core) Params() tunnel.Params { return c.params }
+func (c *core) Params() tunnel.Params { return c.params.Load() }
 func (c *core) Transport() string     { return "cobra" }
 func (c *core) Peer() string          { return c.peer }
 func (c *core) Underlay() netip.Addr  { return c.under }

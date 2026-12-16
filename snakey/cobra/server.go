@@ -9,7 +9,6 @@ import (
 	"math/big"
 	"net"
 	"net/netip"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -223,16 +222,11 @@ func (s *Server) handshake(c net.Conn, first []byte) bool {
 	}
 	s.lastTS[pub] = ts
 	s.mu.Unlock()
-	p, ok := s.ep.Lookup(dev)
-	if !ok || len(p.Addresses) == 0 {
+	p, ok := s.ep.Params(dev)
+	if !ok {
 		s.ep.Logger().Warn("cobra: device has no tunnel address", "device", dev.Name)
 		return false
 	}
-	p.MTU = s.ep.MTU
-	if p.MTU <= 0 {
-		p.MTU = tunnel.DefaultMTU
-	}
-	p.Gateways = slices.Clone(s.ep.Gateways)
 	params, err := json.Marshal(p)
 	if err != nil {
 		return false
@@ -259,8 +253,13 @@ func (s *Server) handshake(c net.Conn, first []byte) bool {
 
 	ss := &serverSession{core: newCore(lanes, s.ep.Shape, p.MTU), srv: s, key: pub, dev: dev,
 		secret: secret, next: make([]uint32, lanes)}
-	ss.params = p
+	ss.params.Store(p)
 	ss.peer = dev.Name
+	ss.onControl = func(pt []byte) {
+		if isUpdatesNotice(pt) {
+			ss.peerUpdates.Store(true)
+		}
+	}
 	if s.cfg.Passthrough {
 		ss.cls = passthru.New()
 	}
@@ -305,7 +304,7 @@ func (s *Server) handshake(c net.Conn, first []byte) bool {
 	}
 	s.ep.Logger().Info("cobra session", "device", dev.Name, "from", c.RemoteAddr().String(), "lanes", lanes)
 	go func() {
-		err := s.ep.Serve(ss)
+		err := s.ep.Run(dev, ss)
 		ss.Close()
 		s.ep.Logger().Info("cobra session ended", "device", dev.Name, "err", err)
 	}()
@@ -347,6 +346,26 @@ type serverSession struct {
 	next     []uint32 // oldest generation accepted per lane; under srv.mu
 	lastDown atomic.Int64
 	closeMu  sync.Once
+
+	rev         atomic.Uint64
+	peerUpdates atomic.Bool // the client takes updates
+}
+
+// Update sends the client new parameters (tunnel.Updater).
+func (ss *serverSession) Update(p tunnel.Params) bool {
+	if !ss.peerUpdates.Load() || ss.closed() || !tunnel.SameNetwork(ss.params.Load(), p) {
+		return false
+	}
+	p.Updates = true
+	body, err := json.Marshal(p)
+	if err != nil || len(body) > 0xffff {
+		return false
+	}
+	if !ss.control(updateMessage(ss.rev.Add(1), body)) {
+		return false
+	}
+	ss.params.Store(p)
+	return true
 }
 
 // addTokens registers the join tokens of lane i for generations from

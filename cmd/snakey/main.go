@@ -193,10 +193,17 @@ func server(args []string) error {
 	if err != nil {
 		return err
 	}
-	allow, lookup, gateways, routes, err := c.build()
+	allow, _, gateways, routes, err := c.build()
 	if err != nil {
 		return err
 	}
+	live := &liveServer{path: *path, dir: dir, base: baseOf(&c), allow: allow, log: slog.Default()}
+	st, _, err := newState(&c, dir)
+	if err != nil {
+		return err
+	}
+	live.cur.Store(st)
+	now := func() *serverConfig { return live.state().cfg }
 	if c.QUICListen == "" && c.WSListen == "" && c.MambaListen == "" && c.CobraListen == "" {
 		return errors.New("none of quic_listen, mamba_listen, cobra_listen and ws_listen is set")
 	}
@@ -211,7 +218,7 @@ func server(args []string) error {
 		return err
 	}
 	router := tunnel.NewRouter(dev, log)
-	book, err := c.passBook()
+	book, err := c.passBook(now)
 	if err != nil {
 		return err
 	}
@@ -224,11 +231,12 @@ func server(args []string) error {
 		Identity: id,
 		Allow:    allow,
 		Lookup: func(d auth.Device) (tunnel.Params, bool) {
-			if p, ok := lookup(d); ok {
+			if p, ok := live.lookup(d); ok {
 				return p, true
 			}
 			return book.Params(d)
 		},
+		Invite:   live.invite,
 		Gateways: gateways,
 		MTU:      mtu,
 		Shape:    c.Shape.policy(),
@@ -236,6 +244,7 @@ func server(args []string) error {
 		Serve: book.Serve(router.Serve, ended),
 		Log:   log,
 	}
+	live.ep = ep
 	log.Info("snakey server", "pin", pin, "tun", dev.Name(), "mtu", mtu, "routes", routes, "devices", len(c.Devices))
 	if c.Passthrough {
 		log.Warn("passthrough is on: already encrypted payloads cross Mamba and Cobra without a second encryption")
@@ -248,7 +257,7 @@ func server(args []string) error {
 	defer close(stopBook)
 	go book.Run(stopBook, ended)
 	if c.issuers() > 0 {
-		ps, err := pass.Listen(gateways, c.PassPort, pass.Handler(book, c.passCaller(lookup), ended))
+		ps, err := pass.Listen(gateways, c.PassPort, pass.Handler(book, passCaller(now, live.lookup), ended))
 		if err != nil {
 			return err
 		}
@@ -277,12 +286,8 @@ func server(args []string) error {
 		if err != nil {
 			return fmt.Errorf("mamba_listen needs mamba_key: %w", err)
 		}
-		devs, err := c.mambaDevices()
-		if err != nil {
-			return err
-		}
 		ms, err := mamba.Listen(c.MambaListen, mamba.Config{Key: key, NoOffload: c.MambaNoOffload, Passthrough: c.Passthrough, Device: func(pub mamba.Key) (auth.Device, bool) {
-			if d, ok := devs[pub]; ok {
+			if d, ok := live.mambaDevice(pub); ok {
 				return d, true
 			}
 			return book.MambaDevice(pub)
@@ -293,20 +298,16 @@ func server(args []string) error {
 		defer ms.Close()
 		pub, _ := mamba.PublicKey(key)
 		gso, gro := ms.Offload()
-		log.Info("Mamba listening", "udp", ms.Addr().String(), "key", pub.String(), "devices", len(devs), "gso", gso, "gro", gro)
+		log.Info("Mamba listening", "udp", ms.Addr().String(), "key", pub.String(), "devices", len(live.state().mamba), "gso", gso, "gro", gro)
 	}
 	if c.CobraListen != "" {
 		key, err := mamba.ParseKey(c.MambaKey)
 		if err != nil {
 			return fmt.Errorf("cobra_listen needs mamba_key: %w", err)
 		}
-		devs, err := c.mambaDevices()
-		if err != nil {
-			return err
-		}
 		cs, err := cobra.Listen(c.CobraListen, cobra.Config{Key: key, MaxLanes: c.CobraLanes, Congestion: c.CobraCongestion, Passthrough: c.Passthrough,
 			Device: func(pub mamba.Key) (auth.Device, bool) {
-				if d, ok := devs[pub]; ok {
+				if d, ok := live.mambaDevice(pub); ok {
 					return d, true
 				}
 				return book.MambaDevice(pub)
@@ -315,7 +316,7 @@ func server(args []string) error {
 			return err
 		}
 		defer cs.Close()
-		log.Info("Cobra listening", "tcp", cs.Addr().String(), "devices", len(devs), "congestion", c.CobraCongestion)
+		log.Info("Cobra listening", "tcp", cs.Addr().String(), "devices", len(live.state().mamba), "congestion", c.CobraCongestion)
 	}
 	if c.WSListen != "" {
 		if len(c.WSPath) < 2 || c.WSPath[0] != '/' {
@@ -347,12 +348,26 @@ func server(args []string) error {
 
 	ctx, stop := signalContext()
 	defer stop()
-	select {
-	case <-ctx.Done():
-		log.Info("stopping")
-		return nil
-	case err := <-errc:
-		return err
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	for {
+		select {
+		case <-ctx.Done():
+			log.Info("stopping")
+			if live.announce() {
+				// Give the devices a moment to take the new invite
+				// (Mamba confirms within a round trip).
+				time.Sleep(time.Second)
+			}
+			return nil
+		case <-hup:
+			if err := live.reload(); err != nil {
+				log.Warn("reload failed; the server keeps its devices", "err", err)
+			}
+		case err := <-errc:
+			return err
+		}
 	}
 }
 
@@ -376,67 +391,14 @@ func client(args []string) error {
 	log := slog.Default()
 	d := &tunnel.Dialer{Identity: id, ServerPin: c.ServerPin, Shape: c.Shape.policy(), Log: log}
 
-	byName := map[string]transport.Target{}
-	if c.QUIC != nil {
-		knock, err := auth.ParseKnockKey(c.QUIC.KnockKey)
-		if err != nil {
-			return fmt.Errorf("quic: %w", err)
-		}
-		cc, err := transport.ParseCongestion(c.QUIC.Congestion)
-		if err != nil {
-			return fmt.Errorf("quic: %w", err)
-		}
-		byName["quic"] = transport.Target{Fast: &transport.FastTarget{Addr: c.QUIC.Addr, ServerName: c.QUIC.ServerName, Knock: knock, MTU: mtu, Congestion: cc}}
-	}
-	if c.WS != nil {
-		t := &cdn.Target{URL: c.WS.URL}
-		if c.WS.PinOuter {
-			if t.OuterTLS, err = auth.PinOnlyTLS(c.ServerPin, ""); err != nil {
-				return err
-			}
-			t.OuterTLS.NextProtos = []string{"http/1.1"}
-		}
-		byName["ws"] = transport.Target{WS: t}
-	}
-	if c.Mamba != nil {
-		var t mamba.Target
-		t.Addr = c.Mamba.Addr
-		t.NoOffload = c.Mamba.NoOffload
-		t.Passthrough = c.Passthrough
-		if t.ServerKey, err = mamba.ParseKey(c.Mamba.ServerKey); err != nil {
-			return fmt.Errorf("mamba: server_key: %w", err)
-		}
-		if t.Key, err = mamba.ParseKey(c.Mamba.Key); err != nil {
-			return fmt.Errorf("mamba: key: %w", err)
-		}
-		byName["mamba"] = transport.Target{Mamba: &t}
-	}
-	if c.Cobra != nil {
-		t, err := c.cobraTarget()
-		if err != nil {
-			return err
-		}
-		byName["cobra"] = transport.Target{Cobra: &t}
-	}
-	order := c.Transports
-	if len(order) == 0 {
-		order = defaultOrder
-	}
-	var targets []transport.Target
-	for _, name := range order {
-		if t, ok := byName[transportName(name)]; ok {
-			targets = append(targets, t)
-		} else if len(c.Transports) > 0 {
-			return fmt.Errorf("transport %q is listed but not configured", name)
-		}
-	}
-	if len(targets) == 0 {
-		return errors.New("no transport configured: set mamba, cobra, quic or ws")
+	targets, err := c.targets(mtu)
+	if err != nil {
+		return err
 	}
 
 	ctx, stop := signalContext()
 	defer stop()
-	r := &clientRunner{cfg: c, targets: targets, dialer: d, log: log,
+	r := &clientRunner{cfg: c, targets: targets, dialer: d, log: log, configPath: *path, mtu: mtu,
 		statePath: strings.TrimSuffix(*path, filepath.Ext(*path)) + ".state.json"}
 	defer r.close()
 	d.Protect = r.protect
@@ -485,11 +447,13 @@ func client(args []string) error {
 // is up, packets sent into the interface go nowhere, so traffic meant for
 // the tunnel cannot slip out through the normal network.
 type clientRunner struct {
-	cfg       clientConfig
-	statePath string
-	targets   []transport.Target
-	dialer    *tunnel.Dialer
-	log       *slog.Logger
+	cfg        clientConfig
+	statePath  string
+	configPath string
+	mtu        int
+	targets    []transport.Target // under mu once the client runs
+	dialer     *tunnel.Dialer
+	log        *slog.Logger
 
 	mu      sync.Mutex
 	dev     *tun.Device
@@ -675,7 +639,11 @@ func (r *clientRunner) close() {
 // runOnce brings a session up and runs it until it ends. woke reports that
 // it ended because the machine came back from sleep.
 func (r *clientRunner) runOnce(ctx context.Context) (woke bool, err error) {
-	s, err := transport.Dial(ctx, r.targets, r.dialer, 0)
+	r.mu.Lock()
+	targets := r.targets
+	r.dialer.ServerPin = r.cfg.ServerPin // a saved invite may have changed it
+	r.mu.Unlock()
+	s, err := transport.Dial(ctx, targets, r.dialer, 0)
 	if err != nil {
 		return false, err
 	}
@@ -687,12 +655,13 @@ func (r *clientRunner) runOnce(ctx context.Context) (woke bool, err error) {
 	}
 	r.saveState(p)
 	r.setDNS(p.DNS)
+	r.takeInvite(p.Invite)
 	r.log.Info("tunnel up", "protocol", transport.ProtocolName(s.Transport()), "transport", s.Transport(), "server", s.Peer(), "tun", dev.Name(),
 		"addresses", p.Addresses, "routes", p.Routes, "dns", p.DNS, "mtu", p.MTU)
 
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go r.followDNS(sctx, s)
+	go r.follow(sctx, s, p)
 	var wokeFlag atomic.Bool
 	go watchWake(sctx, time.Now, wakeTick, func(gap time.Duration) {
 		// A sleep shorter than the session's idle limit may have left
@@ -782,23 +751,72 @@ func (r *clientRunner) restoreDNS() {
 	r.log.Info("system DNS restored")
 }
 
-// followDNS takes the server's DNS servers when they come later than the
-// session (on the fast path they arrive in their own message) or change.
-func (r *clientRunner) followDNS(ctx context.Context, s tunnel.Session) {
-	if r.dns == nil {
-		return
-	}
+// follow applies what the server changes during the session: routes and
+// DNS (and DNS that comes later than the session, as on the fast path,
+// where it arrives in its own message), and a new invite.
+func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, applied tunnel.Params) {
+	w, watchable := s.(tunnel.Watchable)
 	t := time.NewTicker(200 * time.Millisecond)
 	defer t.Stop()
 	for {
+		var changed <-chan struct{}
+		if watchable {
+			changed = w.Changed()
+		}
+		p := s.Params()
+		if !slices.Equal(p.Routes, applied.Routes) {
+			if _, err := r.apply(r.settings(p, s.Underlay())); err != nil {
+				r.log.Warn("could not apply the server's new routes", "err", err)
+			} else {
+				r.log.Info("the server changed the routes", "routes", p.Routes)
+			}
+		}
+		if r.dns != nil && len(p.DNS) > 0 && !slices.Equal(p.DNS, r.dns.nowOrNil()) {
+			r.setDNS(p.DNS)
+		}
+		if p.Invite != applied.Invite {
+			r.takeInvite(p.Invite)
+		}
+		if !slices.Equal(p.Routes, applied.Routes) || !slices.Equal(p.DNS, applied.DNS) {
+			r.saveState(p)
+		}
+		applied = p
 		select {
 		case <-ctx.Done():
 			return
+		case <-changed:
 		case <-t.C:
 		}
-		if dns := s.Params().DNS; len(dns) > 0 && !slices.Equal(dns, r.dns.nowOrNil()) {
-			r.setDNS(dns)
-			r.saveState(s.Params())
-		}
 	}
+}
+
+// takeInvite saves the server's current invite into the config file, so
+// that changed ports, protocols or keys reach this device, and uses it for
+// the next connection.
+func (r *clientRunner) takeInvite(line string) {
+	if line == "" || r.cfg.NoInviteUpdates {
+		return
+	}
+	inv, err := parseInvite(line)
+	if err != nil {
+		r.log.Warn("the server sent an invite this program cannot read", "err", err)
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	next := r.cfg
+	if !next.applyInvite(inv) {
+		return
+	}
+	targets, err := next.targets(r.mtu)
+	if err != nil {
+		r.log.Warn("the server's new invite leaves this device no way in; keeping the config", "err", err)
+		return
+	}
+	if err := writeJSONAtomic(r.configPath, next, 0o600); err != nil {
+		r.log.Warn("could not save the server's new invite", "err", err)
+		return
+	}
+	r.cfg, r.targets = next, targets
+	r.log.Info("saved the server's new invite: the next connection uses it", "config", r.configPath)
 }

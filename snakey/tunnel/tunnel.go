@@ -31,7 +31,11 @@ const DefaultMTU = 1280
 // MaxMTU bounds the configurable tunnel MTU.
 const MaxMTU = 9000
 
-// Params is what a server tells a client when a session starts.
+// Params is what a server tells a client when a session starts. A server
+// that sets Updates also sends changed Params while the session runs
+// (see Updater and Live): routes, DNS and the invite can change in place;
+// a change of addresses or MTU ends the session instead, so the client
+// connects again and sets its interface up anew.
 type Params struct {
 	// Addresses are the tunnel addresses assigned to the client.
 	Addresses []netip.Prefix
@@ -50,6 +54,16 @@ type Params struct {
 	// packets (header-only encryption, package passthru). Set by Mamba
 	// servers that know them; clients use them only if this is set.
 	Passthrough bool `json:",omitempty"`
+	// Updates says the server sends changed parameters during the
+	// session. A client that understands them says so (each transport
+	// has its own way), and a server sends them only to such a client;
+	// any other client is cut off instead, and connects again.
+	Updates bool `json:",omitempty"`
+	// Invite is the server's current invite line, if the server knows
+	// it (an opaque text to this package; programs define its format).
+	// A client may save it in place of the invite it was set up with,
+	// so that changed ports, protocols or keys reach it.
+	Invite string `json:",omitempty"`
 }
 
 // Session is one established tunnel, on either transport.
@@ -190,7 +204,12 @@ type Endpoint struct {
 	// Serve is called with each new session and should block until the
 	// session ends. Usually it is (*Router).Serve.
 	Serve func(Session) error
-	Log   *slog.Logger
+	// Invite, if set, returns the invite line a device is told about in
+	// its session parameters ("" for none).
+	Invite func(dev auth.Device) string
+	Log    *slog.Logger
+
+	live liveSessions
 }
 
 // Logger returns the endpoint's logger, or the default one.
@@ -222,16 +241,31 @@ func (e *Endpoint) Identify(cs tls.ConnectionState) (auth.Device, Params, error)
 	if !ok {
 		return auth.Device{}, Params{}, errors.New("tunnel: unknown device")
 	}
+	p, ok := e.Params(dev)
+	if !ok {
+		return auth.Device{}, Params{}, fmt.Errorf("tunnel: device %q has no tunnel address", dev.Name)
+	}
+	return dev, p, nil
+}
+
+// Params returns the full session parameters of an allowed device: what
+// Lookup gives, with the MTU, gateways, invite and Updates filled in.
+// ok is false if the device has no tunnel address (or is unknown).
+func (e *Endpoint) Params(dev auth.Device) (Params, bool) {
 	p, ok := e.Lookup(dev)
 	if !ok || len(p.Addresses) == 0 {
-		return auth.Device{}, Params{}, fmt.Errorf("tunnel: device %q has no tunnel address", dev.Name)
+		return Params{}, false
 	}
 	p.MTU = e.MTU
 	if p.MTU <= 0 {
 		p.MTU = DefaultMTU
 	}
 	p.Gateways = slices.Clone(e.Gateways)
-	return dev, p, nil
+	p.Updates = true
+	if e.Invite != nil {
+		p.Invite = e.Invite(dev)
+	}
+	return p, true
 }
 
 // Dialer is what a client-side transport needs to know to connect.

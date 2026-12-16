@@ -44,6 +44,7 @@ After=network-online.target
 [Service]
 Type=simple
 ExecStart=%s %s -config %s
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 
@@ -82,6 +83,12 @@ func (systemd) deactivate(role string) error {
 func (systemd) removed(role string) error { return run("systemctl", "daemon-reload") }
 
 func (systemd) restart(role string) error { return run("systemctl", "restart", unitName(role)) }
+
+// reload signals the main process directly, so units installed before
+// ExecReload was added reload too (systemctl(1): kill --kill-whom=main).
+func (systemd) reload(role string) error {
+	return run("systemctl", "kill", "--kill-whom=main", "--signal=SIGHUP", unitName(role))
+}
 
 // status shows systemctl's own report. systemctl status exits non-zero
 // when the unit is not running; that is an answer, not a failure here.

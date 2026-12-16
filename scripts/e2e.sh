@@ -366,6 +366,80 @@ for D in phone:quic pad:ws box:mamba cat:cobra; do
 	echo "   $D over $T: ok"
 done
 
+# Server changes while devices are connected: routes and the invite reach
+# them in their session (SIGHUP reloads the server), and a new tunnel
+# address makes them connect again with it. Before, a Mamba device kept its
+# old address after such a change, and its packets were dropped.
+echo "== server changes reach connected devices"
+SRVPID=$(pgrep -f "server -config wiz-server/server.json" | head -1)
+edit_json() { python3 -c "import json,sys; p=sys.argv[1]; c=json.load(open(p)); exec(sys.argv[2]); json.dump(c, open(p,'w'), indent=2)" "$@"; }
+if command -v python3 >/dev/null; then
+	for D in phone:quic pad:ws box:mamba cat:cobra; do
+		T=${D#*:}
+		D=${D%:*}
+		: > client.log
+		ip netns exec $C "$BIN" client -config wiz-$D/client.json 2>> client.log &
+		CPID=$!
+		PIDS="$PIDS $CPID"
+		wait_log "tunnel up" 1 100 || fail "changes ($D): the tunnel did not come up"
+		sleep 0.5 # the client's "I take updates" reaches the server
+		# A route to one more network.
+		edit_json wiz-server/server.json "c['routes'].append('192.168.78.0/24')"
+		kill -HUP $SRVPID
+		i=0
+		until ip -n $C route | grep -q 192.168.78.0/24; do
+			i=$((i + 1))
+			[ $i -lt 50 ] || fail "changes ($D over $T): the new route did not reach the device"
+			sleep 0.1
+		done
+		[ "$(grep -c 'tunnel up' client.log)" = 1 ] || fail "changes ($D over $T): the route change cost a reconnect"
+		ip netns exec $C ping -c 2 -W 2 -q 192.168.77.1 >/dev/null || fail "changes ($D over $T): ping after the route change"
+		echo "   $D over $T: new route in place, same session"
+		edit_json wiz-server/server.json "c['routes'].remove('192.168.78.0/24')"
+		kill -HUP $SRVPID
+		i=0
+		while ip -n $C route | grep -q 192.168.78.0/24; do
+			i=$((i + 1))
+			[ $i -lt 50 ] || fail "changes ($D over $T): the removed route stayed"
+			sleep 0.1
+		done
+		# A new tunnel address: the device connects again and uses it.
+		OLDADDR=$(python3 -c "import json; c=json.load(open('wiz-server/server.json')); print([d for d in c['devices'] if d['name']=='$D'][0]['addresses'][0])")
+		"$BIN" device address -dir wiz-server -no-restart $D 10.99.0.200 > /dev/null || fail "device address $D"
+		kill -HUP $SRVPID
+		wait_log "tunnel up" 2 150 || fail "changes ($D over $T): no reconnect after the address change"
+		i=0
+		until ip -n $C addr show snakey0 | grep -q 10.99.0.200; do
+			i=$((i + 1))
+			[ $i -lt 50 ] || fail "changes ($D over $T): the interface did not get the new address"
+			sleep 0.1
+		done
+		ip netns exec $C ping -c 2 -W 2 -q 192.168.77.1 >/dev/null || fail "changes ($D over $T): ping from the new address"
+		echo "   $D over $T: new address after a reconnect, traffic flows"
+		"$BIN" device address -dir wiz-server -no-restart $D "$OLDADDR" > /dev/null
+		kill -HUP $SRVPID
+		wait_log "tunnel up" 3 150 || fail "changes ($D over $T): no reconnect after the address went back"
+		kill $CPID
+		wait $CPID 2>/dev/null || true
+	done
+	# A changed invite (here Viper moved to another port) is saved into the
+	# config of a connected device.
+	: > client.log
+	ip netns exec $C "$BIN" client -config wiz-box/client.json 2>> client.log &
+	CPID=$!
+	PIDS="$PIDS $CPID"
+	wait_log "tunnel up" 1 100 || fail "invite: the tunnel did not come up"
+	sleep 0.5
+	edit_json wiz-server/endpoints.json "c['quic_addr']='172.31.0.1:4443'"
+	kill -HUP $SRVPID
+	wait_log "saved the server's new invite" 1 50 || fail "invite: the device did not save the new invite"
+	grep -q '172.31.0.1:4443' wiz-box/client.json || fail "invite: the config file does not have the new address"
+	[ "$(grep -c 'tunnel up' client.log)" = 1 ] || fail "invite: the change cost a reconnect"
+	echo "   box: new invite saved, same session"
+	kill $CPID
+	wait $CPID 2>/dev/null || true
+fi
+
 # The fast path must be silent to a stranger: a plain UDP probe gets no reply.
 if command -v python3 >/dev/null; then
 	ip netns exec $C python3 - <<'EOF' || fail "Viper or Mamba answered a stranger"

@@ -39,6 +39,15 @@ const (
 	// frameKeepalive has a body the receiver ignores. It keeps the
 	// WebSocket from being closed as idle, and doubles as padding.
 	frameKeepalive = 3
+	// frameUpdate carries changed session parameters as JSON (like
+	// frameParams), server to client, during the session. A server
+	// sends it only to a client that sent frameUpdates; older clients
+	// would ignore it.
+	frameUpdate = 4
+	// frameUpdates has an empty body: a client sends it once, after the
+	// parameters, to a server that announced updates, to say it takes
+	// them. Older servers ignore it.
+	frameUpdates = 5
 )
 
 const (

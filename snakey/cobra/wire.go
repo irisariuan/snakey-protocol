@@ -385,6 +385,39 @@ var byePacket = []byte{0}
 
 func isControl(pt []byte) bool { return len(pt) > 0 && pt[0] == 0 }
 
+// Updates. A server that announces Updates in its session parameters
+// sends changed parameters during the session, to a client that said it
+// takes them (updatesNotice, sent on each lane once it is up). An update
+// is
+//
+//	0 'u' | rev (8 bytes) | length (2 bytes) | parameters as JSON
+//
+// rev counts up within a session; the client keeps the newest. TCP
+// delivers it, so there is no confirmation. Peers that predate updates
+// ignore both messages, like any control message other than goodbye.
+var updatesNotice = []byte{0, 'w'}
+
+func isUpdatesNotice(pt []byte) bool { return len(pt) == 2 && pt[0] == 0 && pt[1] == 'w' }
+
+func updateMessage(rev uint64, body []byte) []byte {
+	b := make([]byte, 0, 12+len(body))
+	b = append(b, 0, 'u')
+	b = binary.BigEndian.AppendUint64(b, rev)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(body)))
+	return append(b, body...)
+}
+
+func parseUpdate(pt []byte) (rev uint64, body []byte, ok bool) {
+	if len(pt) < 12 || pt[0] != 0 || pt[1] != 'u' {
+		return 0, nil, false
+	}
+	n := int(binary.BigEndian.Uint16(pt[10:12]))
+	if len(pt) < 12+n {
+		return 0, nil, false
+	}
+	return binary.BigEndian.Uint64(pt[2:10]), pt[12 : 12+n], true
+}
+
 // ipLen returns the length an IP packet says it has, or 0 if b does not
 // start with an IP header.
 func ipLen(b []byte) int {

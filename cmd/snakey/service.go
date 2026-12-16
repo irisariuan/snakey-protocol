@@ -19,6 +19,7 @@ import (
 //	snakey service install server|client [-config FILE]
 //	snakey service uninstall server|client
 //	snakey service restart server|client
+//	snakey service reload server
 //	snakey service status server|client
 
 // serviceManager is one operating system's service manager.
@@ -40,6 +41,9 @@ type serviceManager interface {
 	// removed runs after the caller removed the file.
 	removed(role string) error
 	restart(role string) error
+	// reload asks the running service to read its config again
+	// (SIGHUP; only the server does anything with it).
+	reload(role string) error
 	status(role string) error
 	// logsHint says where the output goes.
 	logsHint(role string) string
@@ -51,7 +55,7 @@ type serviceManager interface {
 var roles = []string{"server", "client"}
 
 func service(args []string) error {
-	const use = "usage: snakey service install|uninstall|restart|status server|client [-config FILE]"
+	const use = "usage: snakey service install|uninstall|restart|reload|status server|client [-config FILE]"
 	if len(args) < 2 {
 		return errors.New(use)
 	}
@@ -76,6 +80,14 @@ func service(args []string) error {
 			return err
 		}
 		return m.restart(role)
+	case "reload":
+		if role != "server" {
+			return errors.New("only the server reloads its config; restart a client instead")
+		}
+		if err := needInstalled(m, role); err != nil {
+			return err
+		}
+		return m.reload(role)
 	case "status":
 		if err := needInstalled(m, role); err != nil {
 			return err

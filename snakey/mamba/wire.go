@@ -59,6 +59,7 @@ import (
 	"fmt"
 	"hash"
 	"sync"
+	"time"
 
 	"github.com/flynn/noise"
 	"golang.org/x/crypto/blake2s"
@@ -341,6 +342,65 @@ func isBye(pt []byte) bool { return len(pt) == 1 && pt[0] == 0 }
 var rxNotice = []byte{0, 'p'}
 
 func isRxNotice(pt []byte) bool { return len(pt) == 2 && pt[0] == 0 && pt[1] == 'p' }
+
+// Updates: a server that announces Updates in its session parameters
+// sends changed parameters during the session, to a client that says
+// after each handshake that it takes them (updatesNotice; sent only to
+// such a server, for the reason given at rxNotice). An update is
+//
+//	0 'u' | rev (8 bytes) | length (2 bytes) | parameters as JSON
+//
+// and the client confirms it with 0 'a' | rev (8 bytes). rev counts up
+// within a session. Older clients drop an update like any packet that is
+// not IP, and never confirm it.
+var updatesNotice = []byte{0, 'w'}
+
+func isUpdatesNotice(pt []byte) bool { return len(pt) == 2 && pt[0] == 0 && pt[1] == 'w' }
+
+// UpdateTries is how many times a server sends an update, a second apart,
+// before it gives up on the client confirming it and cuts the session.
+const UpdateTries = 5
+
+var updateRetry = time.Second
+
+func updateMessage(rev uint64, body []byte) []byte {
+	b := make([]byte, 0, 12+len(body))
+	b = append(b, 0, 'u')
+	b = binary.BigEndian.AppendUint64(b, rev)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(body)))
+	return append(b, body...)
+}
+
+func parseUpdate(pt []byte) (rev uint64, body []byte, ok bool) {
+	if len(pt) < 12 || pt[0] != 0 || pt[1] != 'u' {
+		return 0, nil, false
+	}
+	n := int(binary.BigEndian.Uint16(pt[10:12]))
+	if len(pt) < 12+n {
+		return 0, nil, false
+	}
+	return binary.BigEndian.Uint64(pt[2:10]), pt[12 : 12+n], true
+}
+
+// serverBye is what a server sends a client that takes updates when it
+// ends the client's session (the device was removed or its address
+// changed, or the server stops): the client ends its side and connects
+// again. Older clients drop it.
+var serverBye = []byte{0, 'x'}
+
+// ErrServerEnded ends a client session whose server ended it.
+var ErrServerEnded = errors.New("mamba: the server ended the session")
+
+func updateAck(rev uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte{0, 'a'}, rev)
+}
+
+func parseUpdateAck(pt []byte) (uint64, bool) {
+	if len(pt) != 10 || pt[0] != 0 || pt[1] != 'a' {
+		return 0, false
+	}
+	return binary.BigEndian.Uint64(pt[2:]), true
+}
 
 // ipLen returns the length an IP packet says it has, or 0 if b does not
 // start with an IP header. Padding after the packet is cut off with it.

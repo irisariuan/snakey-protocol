@@ -1,0 +1,191 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/cdn"
+	"github.com/irisariuan/snakey-protocol/snakey/mamba"
+	"github.com/irisariuan/snakey-protocol/snakey/transport"
+)
+
+// targets builds the transports to try, in order.
+func (c *clientConfig) targets(mtu int) ([]transport.Target, error) {
+	byName := map[string]transport.Target{}
+	var err error
+	if c.QUIC != nil {
+		knock, err := auth.ParseKnockKey(c.QUIC.KnockKey)
+		if err != nil {
+			return nil, fmt.Errorf("quic: %w", err)
+		}
+		cc, err := transport.ParseCongestion(c.QUIC.Congestion)
+		if err != nil {
+			return nil, fmt.Errorf("quic: %w", err)
+		}
+		byName["quic"] = transport.Target{Fast: &transport.FastTarget{Addr: c.QUIC.Addr, ServerName: c.QUIC.ServerName, Knock: knock, MTU: mtu, Congestion: cc}}
+	}
+	if c.WS != nil {
+		t := &cdn.Target{URL: c.WS.URL}
+		if c.WS.PinOuter {
+			if t.OuterTLS, err = auth.PinOnlyTLS(c.ServerPin, ""); err != nil {
+				return nil, err
+			}
+			t.OuterTLS.NextProtos = []string{"http/1.1"}
+		}
+		byName["ws"] = transport.Target{WS: t}
+	}
+	if c.Mamba != nil {
+		var t mamba.Target
+		t.Addr = c.Mamba.Addr
+		t.NoOffload = c.Mamba.NoOffload
+		t.Passthrough = c.Passthrough
+		if t.ServerKey, err = mamba.ParseKey(c.Mamba.ServerKey); err != nil {
+			return nil, fmt.Errorf("mamba: server_key: %w", err)
+		}
+		if t.Key, err = mamba.ParseKey(c.Mamba.Key); err != nil {
+			return nil, fmt.Errorf("mamba: key: %w", err)
+		}
+		byName["mamba"] = transport.Target{Mamba: &t}
+	}
+	if c.Cobra != nil {
+		t, err := c.cobraTarget()
+		if err != nil {
+			return nil, err
+		}
+		byName["cobra"] = transport.Target{Cobra: &t}
+	}
+	order := c.Transports
+	if len(order) == 0 {
+		order = defaultOrder
+	}
+	var targets []transport.Target
+	for _, name := range order {
+		if t, ok := byName[transportName(name)]; ok {
+			targets = append(targets, t)
+		} else if len(c.Transports) > 0 {
+			return nil, fmt.Errorf("transport %q is listed but not configured", name)
+		}
+	}
+	if len(targets) == 0 {
+		return nil, errors.New("no transport configured: set mamba, cobra, quic or ws")
+	}
+	return targets, nil
+}
+
+// applyInvite brings the config's server details up to the invite: the
+// server's pin, and the address and keys of each protocol it offers.
+// Protocols it no longer offers are dropped, and new ones added where this
+// device can use them (Mamba and Cobra need this device's Mamba key, which
+// the server must already know). The device's own keys and choices stay.
+// It reports whether anything changed.
+func (c *clientConfig) applyInvite(inv invite) bool {
+	before, _ := json.Marshal(c)
+	ep := inv.Endpoints
+	c.ServerPin = inv.ServerPin
+	if ep.QUICAddr != "" {
+		q := clientCopy(c.QUIC)
+		q.Addr, q.KnockKey = ep.QUICAddr, inv.KnockKey
+		c.QUIC = &q
+	} else {
+		c.QUIC = nil
+	}
+	if ep.WSURL != "" {
+		w := clientCopy(c.WS)
+		w.URL, w.PinOuter = ep.WSURL, ep.PinOuter
+		c.WS = &w
+	} else {
+		c.WS = nil
+	}
+	myKey := ""
+	if c.Mamba != nil {
+		myKey = c.Mamba.Key
+	} else if c.Cobra != nil {
+		myKey = c.Cobra.Key
+	}
+	if ep.MambaAddr != "" && myKey != "" && inv.MambaKey != "" {
+		m := clientCopy(c.Mamba)
+		m.Addr, m.ServerKey, m.Key = ep.MambaAddr, inv.MambaKey, myKey
+		c.Mamba = &m
+	} else {
+		c.Mamba = nil
+	}
+	if ep.CobraAddr != "" && myKey != "" && inv.MambaKey != "" {
+		k := clientCopy(c.Cobra)
+		k.Addr = ep.CobraAddr
+		k.ServerKey, k.Key = "", ""
+		if c.Mamba == nil {
+			k.ServerKey, k.Key = inv.MambaKey, myKey
+		}
+		c.Cobra = &k
+	} else {
+		c.Cobra = nil
+	}
+	// Keep the device's choice of protocols, less those that are gone.
+	if len(c.Transports) > 0 {
+		var keep []string
+		for _, n := range c.Transports {
+			switch transportName(n) {
+			case "quic":
+				if c.QUIC == nil {
+					continue
+				}
+			case "ws":
+				if c.WS == nil {
+					continue
+				}
+			case "mamba":
+				if c.Mamba == nil {
+					continue
+				}
+			case "cobra":
+				if c.Cobra == nil {
+					continue
+				}
+			}
+			keep = append(keep, n)
+		}
+		c.Transports = keep // empty: every one there is
+	}
+	after, _ := json.Marshal(c)
+	return string(before) != string(after)
+}
+
+// clientCopy returns a copy of *p, or the zero value for nil.
+func clientCopy[T any](p *T) T {
+	var v T
+	if p != nil {
+		v = *p
+	}
+	return v
+}
+
+// writeJSONAtomic writes v to path through a temporary file and a rename,
+// so a crash never leaves half a config.
+func writeJSONAtomic(path string, v any, mode os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(append(b, '\n')); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}

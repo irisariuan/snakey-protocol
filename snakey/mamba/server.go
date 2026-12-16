@@ -300,16 +300,11 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	}
 	s.lastTS[pub] = ts
 	s.mu.Unlock()
-	p, ok := s.ep.Lookup(dev)
-	if !ok || len(p.Addresses) == 0 {
+	p, ok := s.ep.Params(dev)
+	if !ok {
 		s.ep.Logger().Warn("mamba: device has no tunnel address", "device", dev.Name)
 		return
 	}
-	p.MTU = s.ep.MTU
-	if p.MTU <= 0 {
-		p.MTU = tunnel.DefaultMTU
-	}
-	p.Gateways = slices.Clone(s.ep.Gateways)
 	p.Passthrough = true
 	reply, err := json.Marshal(p)
 	if err != nil {
@@ -325,10 +320,25 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 
 	s.mu.Lock()
 	ss := s.byKey[pub]
+	if ss != nil && (ss.dev != dev || !tunnel.SameNetwork(ss.Params(), p)) {
+		// The device's address or MTU changed (or the key now belongs to
+		// another device): the running session is registered under the
+		// old ones, so it ends and a new one starts. The client ends its
+		// own side when it sees the new parameters in message 2.
+		old := ss
+		ss = nil
+		s.mu.Unlock()
+		old.Close()
+		s.mu.Lock()
+		if cur := s.byKey[pub]; cur != nil && cur != old {
+			ss = cur
+		}
+	}
 	fresh := ss == nil
 	if fresh {
-		ss = &serverSession{srv: s, key: pub, dev: dev, params: p,
+		ss = &serverSession{srv: s, key: pub, dev: dev, mtu: p.MTU,
 			in: make(chan *[]byte, queueLen), done: make(chan struct{})}
+		ss.params.Store(p)
 		if s.cfg.Passthrough {
 			ss.cls = passthru.New()
 		}
@@ -342,8 +352,14 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	ss.sock.Store(sock)
 	s.byAddr[from] = ss
 	// The client says again after this handshake whether it understands
-	// passthrough packets.
+	// passthrough packets and updates. Message 2 carries the current
+	// parameters, so an update still waiting for its answer is done.
 	ss.peerRx.Store(false)
+	ss.peerUpdates.Store(false)
+	if !fresh {
+		ss.params.Store(p)
+		ss.acked.Store(ss.rev.Load())
+	}
 	// The new keys are used for sending only once the client shows it
 	// has them, so a lost message 2 does not cut the tunnel.
 	ss.next.Store(k)
@@ -364,7 +380,7 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	if fresh {
 		s.ep.Logger().Info("mamba session", "device", dev.Name, "from", from.String())
 		go func() {
-			err := s.ep.Serve(ss)
+			err := s.ep.Run(dev, ss)
 			ss.Close()
 			s.ep.Logger().Info("mamba session ended", "device", dev.Name, "err", err)
 		}()
@@ -410,7 +426,13 @@ type serverSession struct {
 	srv    *Server
 	key    Key
 	dev    auth.Device
-	params tunnel.Params
+	params tunnel.Live
+	mtu    int // params.MTU, which never changes within a session
+
+	// Updates (see Update): rev numbers them, acked is the newest the
+	// client confirmed, peerUpdates says the client takes them.
+	rev, acked  atomic.Uint64
+	peerUpdates atomic.Bool
 
 	to             atomic.Pointer[netip.AddrPort]
 	src            atomic.Pointer[local] // address the client sends to
@@ -537,7 +559,7 @@ func (ss *serverSession) send(pt []byte) error {
 	split := 0
 	if len(pt) > 0 {
 		if seq := ss.sent.Add(1) - 1; pol.Active(seq) {
-			pt = append(slices.Clip(pt), make([]byte, pol.PadLen(len(pt), ss.params.MTU))...)
+			pt = append(slices.Clip(pt), make([]byte, pol.PadLen(len(pt), ss.mtu))...)
 		} else if ss.cls != nil && ss.peerRx.Load() {
 			split = ss.cls.Split(pt)
 		}
@@ -548,6 +570,21 @@ func (ss *serverSession) send(pt []byte) error {
 	bufs.Put(bp)
 	ss.lastSend.Store(time.Now().UnixNano())
 	return err
+}
+
+// sendControl sends a control message as it is: no padding, never
+// passthrough.
+func (ss *serverSession) sendControl(msg []byte) {
+	k := ss.sendKeys()
+	if k == nil {
+		return
+	}
+	n := atomic.AddUint64(&k.sendCtr, 1) - 1
+	bp := bufs.Get().(*[]byte)
+	*bp = k.seal((*bp)[:0], n, msg)
+	ss.write([][]byte{*bp})
+	bufs.Put(bp)
+	ss.lastSend.Store(time.Now().UnixNano())
 }
 
 // sendKeys returns the keys to send with: the confirmed ones, or for a
@@ -579,7 +616,7 @@ func (ss *serverSession) WritePackets(pkts [][]byte) error {
 	}
 	for i, pt := range pkts {
 		if seq := ss.sent.Add(1) - 1; pol.Active(seq) {
-			pkts[i] = append(slices.Clip(pt), make([]byte, pol.PadLen(len(pt), ss.params.MTU))...)
+			pkts[i] = append(slices.Clip(pt), make([]byte, pol.PadLen(len(pt), ss.mtu))...)
 		} else if splits != nil {
 			splits[i] = ss.cls.Split(pt)
 		}
@@ -630,12 +667,19 @@ func (ss *serverSession) WritePacket(b []byte) ([]byte, error) {
 	return nil, nil
 }
 
-func (ss *serverSession) Params() tunnel.Params { return ss.params }
+func (ss *serverSession) Params() tunnel.Params { return ss.params.Load() }
 func (ss *serverSession) Transport() string     { return "mamba" }
 func (ss *serverSession) Peer() string          { return ss.dev.Name }
 func (ss *serverSession) Underlay() netip.Addr  { return ss.addr().Addr() }
 func (ss *serverSession) Close() error {
 	ss.closeOnce.Do(func() {
+		if ss.peerUpdates.Load() {
+			// A client that takes updates also understands this: it
+			// connects again at once instead of after its next
+			// unanswered packets.
+			ss.sendControl(serverBye)
+			ss.sendControl(serverBye)
+		}
 		close(ss.done)
 		ss.srv.remove(ss)
 	})
@@ -645,8 +689,64 @@ func (ss *serverSession) Close() error {
 // control handles a control message from the client and reports whether
 // it was a goodbye.
 func (ss *serverSession) control(pt []byte) bool {
-	if isRxNotice(pt) {
+	switch {
+	case isRxNotice(pt):
 		ss.peerRx.Store(true)
+	case isUpdatesNotice(pt):
+		ss.peerUpdates.Store(true)
+	default:
+		if rev, ok := parseUpdateAck(pt); ok {
+			for {
+				cur := ss.acked.Load()
+				if rev <= cur || ss.acked.CompareAndSwap(cur, rev) {
+					break
+				}
+			}
+		}
 	}
 	return isBye(pt)
+}
+
+// Update sends the client new parameters in an update message, sent
+// again every second until the client confirms it. A client that does not
+// confirm within UpdateTries seconds is cut off (it then runs a new
+// handshake, whose message 2 carries the new parameters).
+func (ss *serverSession) Update(p tunnel.Params) bool {
+	if !ss.peerUpdates.Load() || !tunnel.SameNetwork(ss.params.Load(), p) {
+		return false
+	}
+	select {
+	case <-ss.done:
+		return false
+	default:
+	}
+	p.Passthrough = true
+	p.Updates = true
+	body, err := json.Marshal(p)
+	if err != nil {
+		return false
+	}
+	ss.params.Store(p)
+	rev := ss.rev.Add(1)
+	msg := updateMessage(rev, body)
+	go func() {
+		t := time.NewTicker(updateRetry)
+		defer t.Stop()
+		for try := 0; try < UpdateTries; try++ {
+			if ss.acked.Load() >= rev || ss.rev.Load() != rev {
+				return // confirmed, or a newer update took over
+			}
+			ss.sendControl(msg)
+			select {
+			case <-ss.done:
+				return
+			case <-t.C:
+			}
+		}
+		if ss.acked.Load() < rev && ss.rev.Load() == rev {
+			ss.srv.ep.Logger().Info("mamba: client did not confirm an update, cutting it off", "device", ss.dev.Name)
+			ss.Close()
+		}
+	}()
+	return true
 }

@@ -130,5 +130,9 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 	mu.Lock()
 	s.underlay = underlay
 	mu.Unlock()
+	if err := s.noticeUpdates(); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("ws: %w", err)
+	}
 	return s, nil
 }

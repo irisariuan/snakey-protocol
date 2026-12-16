@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/flynn/noise"
@@ -189,7 +190,8 @@ func handshake(ctx context.Context, nd *net.Dialer, raddr netip.AddrPort, t Targ
 	s := &clientSession{core: newCore(granted, sh, p.MTU), nd: nd, raddr: raddr,
 		secret: secret, congestion: t.Congestion,
 		gens: make([]uint32, granted), acked: make([]uint32, granted)}
-	s.params = p
+	s.params.Store(p)
+	s.onControl = s.fromServer
 	if t.Passthrough {
 		s.cls = passthru.New()
 	}
@@ -214,9 +216,52 @@ type clientSession struct {
 	gens    []uint32 // next generation to try, per lane
 	acked   []uint32 // the oldest generation the server still accepts, per lane
 	joining []bool
+
+	lastRev atomic.Uint64
+}
+
+// fromServer handles a control message from the server: an update.
+func (s *clientSession) fromServer(pt []byte) {
+	rev, body, ok := parseUpdate(pt)
+	if !ok {
+		return
+	}
+	for {
+		last := s.lastRev.Load()
+		if rev <= last {
+			return
+		}
+		if s.lastRev.CompareAndSwap(last, rev) {
+			break
+		}
+	}
+	var p tunnel.Params
+	if err := json.Unmarshal(body, &p); err != nil || len(p.Addresses) == 0 {
+		return
+	}
+	if p.MTU <= 0 {
+		p.MTU = tunnel.DefaultMTU
+	}
+	if !tunnel.SameNetwork(s.params.Load(), p) {
+		s.fail(tunnel.ErrParamsChanged)
+		return
+	}
+	s.params.Store(p)
+}
+
+// Changed is closed when the server sends new parameters (tunnel.Watchable).
+func (s *clientSession) Changed() <-chan struct{} { return s.params.Changed() }
+
+// noticeUpdates tells a server that announced updates that this client
+// takes them.
+func (s *clientSession) noticeUpdates() {
+	if s.params.Load().Updates {
+		s.control(updatesNotice)
+	}
 }
 
 func (s *clientSession) start() {
+	s.noticeUpdates()
 	s.joining = make([]bool, len(s.lanes))
 	for i := 1; i < len(s.lanes); i++ {
 		s.rejoin(i)

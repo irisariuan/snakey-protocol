@@ -103,12 +103,17 @@ func quicConfig(mtu int, cc Congestion) *quic.Config {
 
 // fastSession is a tunnel.Session over one CONNECT-IP stream.
 type fastSession struct {
-	conn     *connectip.Conn
-	mu       sync.Mutex // guards params.DNS, which can arrive late
-	params   tunnel.Params
-	peer     string
-	underlay netip.Addr
-	policy   shape.Policy
+	conn   *connectip.Conn
+	mu     sync.Mutex // serializes changes of params (DNS arrives late; routes and DNS can change)
+	params tunnel.Live
+	mtu    int
+	server bool
+	// peerUpdates (server side) says the client takes route and DNS
+	// changes during the session.
+	peerUpdates bool
+	peer        string
+	underlay    netip.Addr
+	policy      shape.Policy
 	// chaff[0] is the IPv4 source and destination for chaff, chaff[1]
 	// the IPv6 one. Invalid addresses mean no chaff for that version.
 	chaff [2][2]netip.Addr
@@ -118,12 +123,43 @@ type fastSession struct {
 	closeFn   func()
 }
 
-func (s *fastSession) Params() tunnel.Params {
+func (s *fastSession) Params() tunnel.Params { return s.params.Load() }
+
+// Changed is closed when the server sends new routes or DNS
+// (tunnel.Watchable).
+func (s *fastSession) Changed() <-chan struct{} { return s.params.Changed() }
+
+// change applies fn to the parameters.
+func (s *fastSession) change(fn func(p *tunnel.Params)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := s.params
-	p.DNS = append([]netip.Addr(nil), s.params.DNS...)
-	return p
+	p := s.params.Load()
+	fn(&p)
+	s.params.Store(p)
+}
+
+// Update sends the client new routes and DNS (tunnel.Updater, server
+// side). CONNECT-IP has capsules for both (RFC 9484 §4.7, and DNS). It
+// has none for the invite, which the client gets in a response header
+// when it connects; a changed invite therefore needs a new session.
+func (s *fastSession) Update(p tunnel.Params) bool {
+	cur := s.params.Load()
+	if !s.server || !s.peerUpdates || !tunnel.SameNetwork(cur, p) || p.Invite != cur.Invite {
+		return false
+	}
+	if !slices.Equal(cur.Routes, p.Routes) {
+		if err := s.conn.AdvertiseRoute(ipRoutes(p.Routes)); err != nil {
+			return false
+		}
+	}
+	if !slices.Equal(cur.DNS, p.DNS) {
+		if err := s.conn.SendDNSConfiguration(dnsConfig(p.DNS)); err != nil {
+			return false
+		}
+	}
+	p.Updates = true
+	s.params.Store(p)
+	return true
 }
 func (s *fastSession) Transport() string    { return "quic" }
 func (s *fastSession) Peer() string         { return s.peer }
@@ -155,7 +191,7 @@ func (s *fastSession) WritePacket(b []byte) ([]byte, error) {
 		}
 		if pair[0].IsValid() && pair[1].IsValid() {
 			for range s.policy.ChaffCount() {
-				s.conn.WritePacket(shape.MakeChaff(pair[0], pair[1], shape.ChaffSize(v6, s.params.MTU)))
+				s.conn.WritePacket(shape.MakeChaff(pair[0], pair[1], shape.ChaffSize(v6, s.mtu)))
 			}
 		}
 	}
@@ -266,6 +302,15 @@ func (h fastHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		return
 	}
+	// Snakey's own additions to CONNECT-IP, as header fields: the server
+	// sends route and DNS changes to a client that asks for them, and
+	// tells it the current invite.
+	peerUpdates := r.Header.Get(updatesHeader) == "1"
+	w.Header().Set(updatesHeader, "1")
+	if params.Invite != "" {
+		w.Header().Set(inviteHeader, params.Invite)
+	}
+	params.Updates = true
 	var proxy connectip.Proxy
 	conn, err := proxy.Proxy(w, req)
 	if err != nil {
@@ -287,7 +332,8 @@ func (h fastHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			log.Warn("fast path: sending DNS failed", "device", dev.Name, "err", err)
 		}
 	}
-	s := &fastSession{conn: conn, params: params, peer: dev.Name, policy: h.ep.Shape}
+	s := &fastSession{conn: conn, mtu: params.MTU, server: true, peerUpdates: peerUpdates, peer: dev.Name, policy: h.ep.Shape}
+	s.params.Store(params)
 	if ap, err := netip.ParseAddrPort(r.RemoteAddr); err == nil {
 		s.underlay = ap.Addr().Unmap()
 	}
@@ -301,12 +347,30 @@ func (h fastHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	log.Info("session up", "device", dev.Name, "transport", "quic", "from", r.RemoteAddr)
-	err = h.ep.Serve(s)
+	err = h.ep.Run(dev, s)
 	log.Info("session down", "device", dev.Name, "transport", "quic", "reason", err)
 }
 
 func tlsServer(ep *tunnel.Endpoint) *tls.Config {
 	return auth.ServerTLS(ep.Identity, ep.Allow)
+}
+
+// Header fields snakey adds to the CONNECT-IP request and response.
+const (
+	// updatesHeader, "1" in a request, asks for route and DNS changes
+	// during the session; "1" in a response says the server sends them.
+	updatesHeader = "Snakey-Updates"
+	// inviteHeader in a response carries the server's current invite.
+	inviteHeader = "Snakey-Invite"
+)
+
+// routePrefixes converts advertised ranges to prefixes.
+func routePrefixes(routes []connectip.IPRoute) []netip.Prefix {
+	var out []netip.Prefix
+	for _, r := range routes {
+		out = append(out, r.Prefixes()...)
+	}
+	return out
 }
 
 // ipRoutes converts prefixes to the address ranges CONNECT-IP advertises.
@@ -350,6 +414,9 @@ func lastAddr(p netip.Prefix) netip.Addr {
 }
 
 func dnsConfig(servers []netip.Addr) []connectip.DNSConfiguration {
+	if len(servers) == 0 {
+		return nil // no resolvers (any more)
+	}
 	var ns connectip.DNSNameserver
 	ns.ServicePriority = 1
 	for _, a := range servers {
@@ -444,6 +511,7 @@ func DialFast(ctx context.Context, t FastTarget, d *tunnel.Dialer) (tunnel.Sessi
 	if err != nil {
 		return fail(err)
 	}
+	req.Header().Set(updatesHeader, "1")
 	ct := &connectip.Transport{
 		TLSClientConfig: tlsConf,
 		QUICConfig:      quicConfig(mtu, t.Congestion),
@@ -486,18 +554,25 @@ func DialFast(ctx context.Context, t FastTarget, d *tunnel.Dialer) (tunnel.Sessi
 		policy:   d.Shape,
 		closeFn:  func() { cancel(); cleanup() },
 	}
-	s.params.MTU = mtu
+	var p tunnel.Params
+	p.MTU = mtu
+	s.mtu = mtu
+	if rsp != nil {
+		p.Updates = rsp.Header.Get(updatesHeader) == "1"
+		p.Invite = rsp.Header.Get(inviteHeader)
+	}
 	for _, a := range assigned {
 		if !a.Rejected() {
-			s.params.Addresses = append(s.params.Addresses, a.IPPrefix)
+			p.Addresses = append(p.Addresses, a.IPPrefix)
 		}
 	}
-	if len(s.params.Addresses) == 0 {
+	if len(p.Addresses) == 0 {
 		s.Close()
 		return nil, errors.New("fast path: server assigned no address")
 	}
+	p.Routes = routePrefixes(routes)
+	s.params.Store(p)
 	for _, r := range routes {
-		s.params.Routes = append(s.params.Routes, r.Prefixes()...)
 		// Chaff goes to an address inside a route, so the CONNECT-IP
 		// layer lets it through; the server drops it on arrival.
 		i := 0
@@ -507,13 +582,13 @@ func DialFast(ctx context.Context, t FastTarget, d *tunnel.Dialer) (tunnel.Sessi
 		if s.chaff[i][1].IsValid() {
 			continue
 		}
-		for _, p := range s.params.Addresses {
-			if p.Addr().Is4() == r.StartIP.Is4() {
+		for _, a := range p.Addresses {
+			if a.Addr().Is4() == r.StartIP.Is4() {
 				dst := r.StartIP
 				if n := dst.Next(); n.IsValid() && n.Compare(r.EndIP) <= 0 {
 					dst = n
 				}
-				s.chaff[i] = [2]netip.Addr{p.Addr(), dst}
+				s.chaff[i] = [2]netip.Addr{a.Addr(), dst}
 				break
 			}
 		}
@@ -534,9 +609,19 @@ func DialFast(ctx context.Context, t FastTarget, d *tunnel.Dialer) (tunnel.Sessi
 					dns = append(dns, ns.IPv6Addresses...)
 				}
 			}
-			s.mu.Lock()
-			s.params.DNS = dns
-			s.mu.Unlock()
+			s.change(func(p *tunnel.Params) { p.DNS = dns })
+		}
+	}()
+	// The server may advertise other routes later (RFC 9484 §4.7.3:
+	// the newest advertisement replaces the earlier ones).
+	go func() {
+		for {
+			routes, err := conn.Routes(sctx)
+			if err != nil {
+				return
+			}
+			pfx := routePrefixes(routes)
+			s.change(func(p *tunnel.Params) { p.Routes = pfx })
 		}
 	}()
 	return s, nil

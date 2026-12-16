@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Link</title>
+  <g fill="#153f35">
+    <path d="M14 8L15 7C23 -1 33 9 25 17L24 18M8 14L7 15C-1 23 9 33 17 25L18 24" fill="none" stroke="#153f35" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M11 21L21 11" fill="none" stroke="#153f35" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

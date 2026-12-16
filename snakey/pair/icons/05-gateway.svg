@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Gateway</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M2 3H13V9H8V23H13V29H2ZM30 3H19V9H24V23H19V29H30ZM8 14H15V10L22 16L15 22V18H8Z"/>
+  </g>
+</svg>

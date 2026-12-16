@@ -143,7 +143,7 @@ func TestDeviceMenu(t *testing.T) {
 	dir := newTestServer(t)
 	_, _, pin, _ := auth.GenerateIdentity("tv")
 	in := strings.Join([]string{
-		"2", "tv", pin, "", // add tv by pin, no Mamba key
+		"2", "2", "tv", pin, "", // add tv by pin (other ways), no Mamba key
 		"4", "2", "telly", // rename it
 		"3", "1", "y", // remove laptop
 		"1", // list

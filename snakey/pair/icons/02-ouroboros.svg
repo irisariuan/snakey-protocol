@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Ouroboros</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M24 5C12 -4 2 6 2 16C2 35 30 35 30 16L29 9L24 15C24 27 8 27 8 16Q8 9 15 9L14 14Q14 16 17 15L24 11Q28 8 24 5ZM18 11Q23 10 22 6Q18 7 18 11Z"/>
+  </g>
+</svg>

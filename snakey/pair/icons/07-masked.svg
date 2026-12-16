@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Masked</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M1 9Q16 4 31 9L29 20Q25 29 16 21Q7 29 3 20ZM7 12Q8 18 14 18Q13 12 7 12ZM25 12Q24 18 18 18Q19 12 25 12Z"/>
+  </g>
+</svg>

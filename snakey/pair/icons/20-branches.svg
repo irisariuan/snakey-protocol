@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Branches</title>
+  <g fill="#153f35">
+    <path d="M16 6V24M5 24V15H27V24" fill="none" stroke="#153f35" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="16" cy="6" r="4"/><circle cx="5" cy="25" r="4"/><circle cx="16" cy="25" r="4"/><circle cx="27" cy="25" r="4"/>
+  </g>
+</svg>

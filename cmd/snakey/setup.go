@@ -19,6 +19,7 @@ import (
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
 	"github.com/irisariuan/snakey-protocol/snakey/mamba"
+	"github.com/irisariuan/snakey-protocol/snakey/pair"
 	"github.com/irisariuan/snakey-protocol/snakey/transport"
 )
 
@@ -288,11 +289,16 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 	}
 
 	var inv invite
+	var paired *pairedServer
+	var certPEM, keyPEM []byte
+	var pin string
+	var mambaPriv *mamba.Key
 	w.say("")
-	w.say("The server prints an invite at the end of its setup, and again with:")
-	w.say("  snakey device invite")
-	raw, err := w.askValid("Paste the invite (Enter to type the server's details by hand)", "", func(s string) error {
-		if s == "" {
+	w.say("The easiest way: run  snakey device pair  on the server (or open \"Pair a device\"")
+	w.say("on the router page), then press Enter here and check both show the same icons.")
+	w.say("Other ways: paste the server's invite (snakey device invite), or type manual.")
+	raw, err := w.askValid("Press Enter to match icons, or paste the invite", "", func(s string) error {
+		if s == "" || strings.EqualFold(s, "manual") {
 			return nil
 		}
 		var err error
@@ -302,7 +308,23 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 	if err != nil {
 		return err
 	}
-	if raw == "" {
+	switch {
+	case raw == "":
+		// The device's keys are made first: they cross over during pairing.
+		if certPEM, keyPEM, pin, err = auth.GenerateIdentity(name); err != nil {
+			return err
+		}
+		priv, pub, err := mamba.GenerateKey()
+		if err != nil {
+			return err
+		}
+		mambaPriv = &priv
+		res, err := pairWithServer(w, pair.Device{Name: name, Pin: pin, MambaKey: pub.String()}, nearbyBrowse)
+		if err != nil {
+			return err
+		}
+		inv, paired = res.inv, &res
+	case strings.EqualFold(raw, "manual"):
 		if inv, err = askServerDetails(w); err != nil {
 			return err
 		}
@@ -319,7 +341,7 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 	if ep.WSURL != "" {
 		cc.WS = &wsClientConfig{URL: ep.WSURL, PinOuter: ep.PinOuter}
 	}
-	mambaPub, err := addMambaBlocks(&cc, ep, inv.MambaKey)
+	mambaPub, err := addMambaBlocks(&cc, ep, inv.MambaKey, mambaPriv)
 	if err != nil {
 		return err
 	}
@@ -343,9 +365,10 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	certPEM, keyPEM, pin, err := auth.GenerateIdentity(name)
-	if err != nil {
-		return err
+	if certPEM == nil {
+		if certPEM, keyPEM, pin, err = auth.GenerateIdentity(name); err != nil {
+			return err
+		}
 	}
 	if err := writeNew(filepath.Join(dir, name+".key"), keyPEM, 0o600); err != nil {
 		return err
@@ -363,6 +386,14 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 
 	w.say("")
 	w.say("Done. Files are in %s. The private key stays on this device.", dir)
+	if paired != nil {
+		w.say("The server allows this device as %q.", paired.name)
+		w.say("Connect (as root, it creates a network interface):")
+		w.say("  snakey client -config %s", filepath.Join(dir, "client.json"))
+		w.say("or keep it connected from boot on (systemd or launchd):")
+		w.say("  sudo snakey service install client -config %s", filepath.Join(dir, "client.json"))
+		return nil
+	}
 	w.say("")
 	w.say("1. On the server, allow this device:")
 	w.say("     snakey device add %s", name)
@@ -974,7 +1005,7 @@ func enroll(w *wizard, dir string, c *serverConfig, ep endpoints, serverPin, nam
 	}
 	var mambaPub string
 	if c.MambaKey != "" {
-		if mambaPub, err = addMambaBlocks(&cc, ep, newInvite(c, serverPin, ep).MambaKey); err != nil {
+		if mambaPub, err = addMambaBlocks(&cc, ep, newInvite(c, serverPin, ep).MambaKey, nil); err != nil {
 			return err
 		}
 	}
@@ -989,11 +1020,18 @@ func enroll(w *wizard, dir string, c *serverConfig, ep endpoints, serverPin, nam
 // addMambaBlocks gives a device config its Mamba and Cobra blocks, with a
 // new Mamba key pair shared by both, and returns the public key ("" when
 // the server offers neither).
-func addMambaBlocks(cc *clientConfig, ep endpoints, serverKey string) (string, error) {
+func addMambaBlocks(cc *clientConfig, ep endpoints, serverKey string, have *mamba.Key) (string, error) {
 	if ep.MambaAddr == "" && ep.CobraAddr == "" {
 		return "", nil
 	}
-	priv, pub, err := mamba.GenerateKey()
+	var priv, pub mamba.Key
+	var err error
+	if have != nil {
+		priv = *have
+		pub, err = mamba.PublicKey(priv)
+	} else {
+		priv, pub, err = mamba.GenerateKey()
+	}
 	if err != nil {
 		return "", err
 	}

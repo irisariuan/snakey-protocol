@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Gaze</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M2 7Q14 8 14 21Q2 20 2 7ZM30 7Q18 8 18 21Q30 20 30 7ZM14 23H18L22 29L16 27L10 29Z"/>
+  </g>
+</svg>

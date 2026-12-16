@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Flag</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M4 2H8V4Q13 0 19 4Q24 7 29 3V18Q24 22 18 19Q13 16 8 20V30H4Z"/>
+  </g>
+</svg>

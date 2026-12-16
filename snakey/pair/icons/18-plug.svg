@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Plug</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M6 10H26V15Q26 23 19 24V30H13V24Q6 23 6 15ZM9 2H14V10H9ZM18 2H23V10H18Z"/>
+  </g>
+</svg>

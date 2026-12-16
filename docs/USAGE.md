@@ -95,6 +95,39 @@ start `snakey server` from the system's own init scripts. Windows has no build
 The wizards ask a few questions and write everything described in the rest of
 this page.
 
+### Pairing by matching icons
+
+The easiest way to add a device: nothing to copy.
+
+```
+ server                                  device
+ ──────                                  ──────
+ snakey device pair                      snakey setup client
+   waits up to 10 min,                     (name, then press Enter)
+   listed on the local network ◀──────── picks the server from the list,
+   (or type its address / scan             or types its address
+    its QR code)
+        both screens show the same 7 icons, for example
+        Key · Router · Globe · Fork · Bell · Anchor · Pulse
+ "same icons?" y                         "same icons?" y
+   → device added                          → client.json, ready to connect
+```
+
+How it stays safe: the two sides make a one-time key together, and the device
+locks in its half before it sees the server's (a hash commitment, as in ZRTP,
+RFC 6189 section 4.4.1.1, and Matrix's emoji verification). Someone in between
+gets one blind guess: it shows the same icons on both screens 1 time in 2^42
+(7 icons out of 64), and otherwise the icons differ. Say n on either side if
+they differ: nothing is added and nothing secret is sent. Nothing secret
+crosses before the person says y on that side: the device sends its public
+keys after its y, the server sends the invite after its y and the device's.
+
+The nearby list uses multicast DNS (service `_snakey-pair._tcp`, as Bonjour
+does); the server waits on TCP port 7445. From away, that port must reach the
+server. The 64 icons and their order are in `snakey/pair/icons/`.
+
+The other way, by copying two lines:
+
 ```
  server                                  device
  ──────                                  ──────
@@ -129,10 +162,12 @@ On each device:
 snakey setup client
 ```
 
-It asks for a name and the invite, makes the device's key on the device, writes
+It asks for a name, then press Enter to pair by icons (above), or paste the
+invite, or type `manual` to give the server's details one by one. With an
+invite it makes the device's key on the device, writes
 a `snakey-client` folder and prints a **device code**: one line,
 `snakey-device:…`, holding the device's pin and its Mamba public key. Nothing in
-it is secret. Without an invite it asks for the server's details one by one.
+it is secret.
 
 A snake router or the snake app works the same way: paste the invite there
 first, and it then shows its device code.

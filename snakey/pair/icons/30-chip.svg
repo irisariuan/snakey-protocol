@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Chip</title>
+  <g fill="#153f35">
+    <path fill-rule="evenodd" d="M5 5H27V27H5ZM11 11H21V21H11Z"/>
+    <path d="M11 3V6M21 3V6M11 26V29M21 26V29M3 11H6M3 21H6M26 11H29M26 21H29" fill="none" stroke="#153f35" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

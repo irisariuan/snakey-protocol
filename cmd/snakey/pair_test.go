@@ -1,0 +1,150 @@
+package main
+
+import (
+	"bytes"
+	"net"
+	"net/netip"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/irisariuan/snakey-protocol/snakey/pair"
+)
+
+// setupTestServer makes a server with Mamba, Viper and Boa and no devices.
+func setupTestServer(t *testing.T) string {
+	t.Helper()
+	sdir := filepath.Join(t.TempDir(), "srv")
+	var out bytes.Buffer
+	err := runSetup(answers(
+		"", "", "home.example.com", "", "", "", "", "", "", "tunnel.example.com",
+		"", "", "", "192.168.1.0/24", "192.168.1.1",
+		"", // no device made on the server
+	), &out, sdir)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	return sdir
+}
+
+var iconsRE = regexp.MustCompile(`(?m)^    (\S.* · .*)$`)
+
+func freePort(t *testing.T) string {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().String()
+}
+
+func TestPairByIcons(t *testing.T) {
+	sdir := setupTestServer(t)
+	addr := freePort(t)
+	old, oldBrowse := pairListen, nearbyBrowse
+	pairListen = addr
+	nearbyBrowse = func() []pair.Found {
+		return []pair.Found{{Name: "test server", Addr: netip.MustParseAddrPort(addr)}}
+	}
+	defer func() { pairListen, nearbyBrowse = old, oldBrowse }()
+
+	var sout, cout bytes.Buffer
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- runDevice(answers("y"), &sout, "pair", sdir, "") }()
+	waitListen(t, addr)
+
+	cdir := filepath.Join(t.TempDir(), "cli")
+	err := runClientSetup(answers(
+		"tv",
+		"",  // match icons
+		"1", // the server found nearby
+		"y", // icons match
+		"",  // all protocols
+		"",  // routes
+		"",  // kill switch
+	), &cout, cdir)
+	srvErr := <-srvDone
+	if err != nil || srvErr != nil {
+		t.Fatalf("device: %v\n%s\nserver: %v\n%s", err, cout.String(), srvErr, sout.String())
+	}
+	si, ci := iconsRE.FindStringSubmatch(sout.String()), iconsRE.FindStringSubmatch(cout.String())
+	if si == nil || ci == nil || si[1] != ci[1] || strings.Count(si[1], "·") != pair.IconCount-1 {
+		t.Fatalf("icons: server %q device %q", si, ci)
+	}
+	sc := loadServer(t, sdir)
+	if len(sc.Devices) != 1 || sc.Devices[0].Name != "tv" || sc.Devices[0].MambaKey == "" {
+		t.Fatalf("server devices: %+v", sc.Devices)
+	}
+	cc, pin := loadClient(t, filepath.Join(cdir, "client.json"))
+	if sc.Devices[0].Pin != pin {
+		t.Fatalf("server has pin %s, device key is %s", sc.Devices[0].Pin, pin)
+	}
+	if cc.Mamba == nil || cc.QUIC == nil || cc.WS == nil || cc.QUIC.KnockKey != sc.KnockKey {
+		t.Fatalf("device config: %+v", cc)
+	}
+	if !strings.Contains(cout.String(), `allows this device as "tv"`) {
+		t.Fatalf("device output:\n%s", cout.String())
+	}
+}
+
+func TestPairRefusedWhenServerSaysNo(t *testing.T) {
+	sdir := setupTestServer(t)
+	addr := freePort(t)
+	old, oldBrowse := pairListen, nearbyBrowse
+	pairListen = addr
+	nearbyBrowse = func() []pair.Found { return nil }
+	defer func() { pairListen, nearbyBrowse = old, oldBrowse }()
+
+	var sout, cout bytes.Buffer
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- runDevice(answers("n"), &sout, "pair", sdir, "") }()
+	waitListen(t, addr)
+	cdir := filepath.Join(t.TempDir(), "cli")
+	err := runClientSetup(answers("tv", "", pairPrefix+addr, "y"), &cout, cdir)
+	srvErr := <-srvDone
+	if err == nil || srvErr == nil {
+		t.Fatalf("pairing went through after a no: device %v server %v", err, srvErr)
+	}
+	if len(loadServer(t, sdir).Devices) != 0 {
+		t.Fatal("the server added the device after a no")
+	}
+}
+
+func waitListen(t *testing.T, addr string) {
+	t.Helper()
+	for i := 0; i < 500; i++ {
+		if ln, err := net.Listen("tcp", addr); err == nil {
+			ln.Close() // not yet taken by the server
+		} else {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the server never listened")
+}
+
+func TestPairTargets(t *testing.T) {
+	got, err := pairTargets("snakey-pair:192.168.1.2:7445,home.example.com:7445")
+	if err != nil || len(got) != 2 || got[1] != "home.example.com:7445" {
+		t.Fatalf("%v %v", got, err)
+	}
+	got, _ = pairTargets("192.168.1.2")
+	if got[0] != "192.168.1.2:7445" {
+		t.Fatal(got)
+	}
+	if _, err := pairTargets(""); err == nil {
+		t.Fatal("empty accepted")
+	}
+}
+
+func TestFreeDeviceName(t *testing.T) {
+	c := &serverConfig{Devices: []deviceConfig{{Name: "tv"}, {Name: "tv-2"}}}
+	if n := freeDeviceName(c, "tv"); n != "tv-3" {
+		t.Fatal(n)
+	}
+	if n := freeDeviceName(c, "bad name!"); n != "device" {
+		t.Fatal(n)
+	}
+}

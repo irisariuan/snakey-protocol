@@ -1,0 +1,374 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"rsc.io/qr"
+
+	"github.com/irisariuan/snakey-protocol/snakey/pair"
+)
+
+// Pairing by matching icons: the server waits ("snakey device pair"), the
+// device finds it (nearby list, address or the snakey-pair: line of the QR
+// code) during "snakey setup client", both show 7 icons, and once the
+// person confirms on both the invite and the device's keys cross over.
+
+// pairPrefix starts the text of the server's QR code: where it waits, as
+// host:port, comma-separated.
+const pairPrefix = "snakey-pair:"
+
+const (
+	pairWait     = 10 * time.Minute // how long a server waits for a device
+	pairConfirm  = 5 * time.Minute  // how long one pairing may take once connected
+	pairDialWait = 10 * time.Second
+)
+
+func iconLine(icons [pair.IconCount]int) string {
+	names := make([]string, len(icons))
+	for i, n := range icons {
+		names[i] = pair.IconName(n)
+	}
+	return strings.Join(names, " · ")
+}
+
+func sayIcons(w *wizard, icons [pair.IconCount]int) {
+	w.say("")
+	w.say("    %s", iconLine(icons))
+	w.say("")
+}
+
+// pairListen is where "snakey device pair" listens; tests change it.
+var pairListen = ":" + strconv.Itoa(pair.Port)
+
+// pair runs "snakey device pair": wait for one device, show the icons, and
+// on a match on both sides add it and hand it the invite.
+func (d *deviceCmd) pair(name string) error {
+	if name != "" {
+		c, err := d.load()
+		if err != nil {
+			return err
+		}
+		if err := checkDeviceName(c, name); err != nil {
+			return err
+		}
+	}
+	ln, err := net.Listen("tcp", pairListen)
+	if err != nil {
+		return fmt.Errorf("cannot wait for a device on %s: %w", pairListen, err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	host, _ := os.Hostname()
+	host, _, _ = strings.Cut(host, ".")
+	if host == "" {
+		host = "snakey server"
+	}
+	if a, err := pair.Announce(host, port); err == nil {
+		defer a.Close()
+	} else {
+		d.w.say("(Devices on this network cannot list this server: %v. They can still type an address.)", err)
+	}
+
+	addrs := pairAddresses(d, port)
+	d.w.say("Waiting for a device (up to %d minutes).", int(pairWait/time.Minute))
+	d.w.say("On the device run snakey setup client and press Enter at the invite question.")
+	d.w.say("Nearby devices list this server as %q. Otherwise type one of:", host)
+	for _, a := range addrs {
+		d.w.say("  %s", a)
+	}
+	if len(addrs) > 0 {
+		text := pairPrefix + strings.Join(addrs, ",")
+		d.w.say("or scan this with a phone (it reads %s):", text)
+		if err := sayQR(d.w, text); err != nil {
+			d.w.say("  (no QR code: %v)", err)
+		}
+	}
+	d.w.say("From away, TCP port %d must reach this machine.", port)
+
+	ln.(*net.TCPListener).SetDeadline(time.Now().Add(pairWait))
+	conn, err := ln.Accept()
+	if err != nil {
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return errors.New("no device came; run snakey device pair again when the device is ready")
+		}
+		return err
+	}
+	ln.Close() // one device per run
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(pairConfirm))
+	s, err := pair.Accept(conn)
+	if err != nil {
+		return err
+	}
+	d.w.say("")
+	d.w.say("A device connected from %s. It shows these icons:", conn.RemoteAddr())
+	sayIcons(d.w, s.Icons)
+	ok, err := d.w.yesNo("Does the device show the same 7 icons, in the same order?", false)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		s.Send(pair.Message{Type: pair.NoMatch, Error: "the server's owner said the icons differ"})
+		return errors.New("not added: the icons differ, so someone may be in between; try again, and if it happens again, pair on a network you trust")
+	}
+	d.w.say("Now waiting for the device to confirm too…")
+	m, err := s.Recv()
+	if err != nil {
+		return fmt.Errorf("the device went away before confirming: %w", err)
+	}
+	if m.Type != pair.Match || m.Device == nil {
+		return errors.New("not added: the device said the icons differ")
+	}
+	code := deviceCode{Version: 1, Name: m.Device.Name, Pin: m.Device.Pin, MambaKey: m.Device.MambaKey}
+	if c, err := d.load(); err == nil && c.MambaKey == "" {
+		code.MambaKey = "" // devices always send one; this server has no Mamba
+	}
+	if _, err := parseDeviceCode(code.String()); err != nil {
+		s.Send(pair.Message{Type: pair.NoMatch, Error: err.Error()})
+		return err
+	}
+	return d.change(func(c *serverConfig) error {
+		n := name
+		if n == "" {
+			n = freeDeviceName(c, m.Device.Name)
+		}
+		d.o.pin, d.o.mambaKey = code.String(), ""
+		defer func() { d.o.pin = "" }()
+		if err := d.add(c, n); err != nil {
+			s.Send(pair.Message{Type: pair.NoMatch, Error: err.Error()})
+			return err
+		}
+		if _, _, _, _, err := c.build(); err != nil {
+			s.Send(pair.Message{Type: pair.NoMatch, Error: "the server could not add the device"})
+			return err
+		}
+		ep, serverPin, err := d.endpoints(c)
+		if err != nil {
+			return err
+		}
+		if err := s.Send(pair.Message{Type: pair.Match, Name: n, Invite: newInvite(c, serverPin, ep).String()}); err != nil {
+			return fmt.Errorf("the device went away before it got the invite: %w", err)
+		}
+		d.w.say("Paired: %s has the invite.", n)
+		return nil
+	})
+}
+
+// freeDeviceName is the device's own name, or the first of name-2,
+// name-3, … that is free; "device" if it sent none that fits.
+func freeDeviceName(c *serverConfig, name string) string {
+	if checkName(name) != nil {
+		name = "device"
+	}
+	if checkDeviceName(c, name) == nil {
+		return name
+	}
+	for i := 2; ; i++ {
+		n := fmt.Sprintf("%s-%d", name, i)
+		if len(n) > 40 {
+			n = fmt.Sprintf("device-%d", i)
+		}
+		if checkDeviceName(c, n) == nil {
+			return n
+		}
+	}
+}
+
+// pairAddresses lists where devices can reach this server: its LAN
+// addresses, then the public host of its endpoints.
+func pairAddresses(d *deviceCmd, port int) []string {
+	p := strconv.Itoa(port)
+	var out []string
+	ifaddrs, _ := net.InterfaceAddrs()
+	for _, a := range ifaddrs {
+		pfx, err := netip.ParsePrefix(a.String())
+		if err != nil {
+			continue
+		}
+		ip := pfx.Addr()
+		if ip.Is4() && ip.IsPrivate() {
+			out = append(out, net.JoinHostPort(ip.String(), p))
+		}
+	}
+	var ep endpoints
+	if _, err := loadConfig(filepath.Join(d.o.dir, endpointsFile), &ep); err == nil {
+		for _, a := range []string{ep.QUICAddr, ep.MambaAddr, ep.CobraAddr} {
+			if h, _, err := net.SplitHostPort(a); err == nil && h != "" {
+				hp := net.JoinHostPort(h, p)
+				if !strings.Contains(strings.Join(out, ","), hp) {
+					out = append(out, hp)
+				}
+				break
+			}
+		}
+	}
+	return out
+}
+
+// sayQR prints text as a QR code with half-block characters (two modules
+// per character cell), with the 4-module quiet zone around it.
+func sayQR(w *wizard, text string) error {
+	c, err := qr.Encode(text, qr.M)
+	if err != nil {
+		return err
+	}
+	const quiet = 4
+	black := func(x, y int) bool { return c.Black(x-quiet, y-quiet) }
+	n := c.Size + 2*quiet
+	for y := 0; y < n; y += 2 {
+		var b strings.Builder
+		b.WriteString("  ")
+		for x := 0; x < n; x++ {
+			top, bottom := black(x, y), y+1 < n && black(x, y+1)
+			// Light terminal cells are the code's black modules, so the
+			// code reads on dark terminals: print light where it is white.
+			switch {
+			case !top && !bottom:
+				b.WriteString("█")
+			case !top && bottom:
+				b.WriteString("▀")
+			case top && !bottom:
+				b.WriteString("▄")
+			default:
+				b.WriteString(" ")
+			}
+		}
+		w.say("%s", b.String())
+	}
+	return nil
+}
+
+// pairTargets turns what the person typed (an address, host:port, or a
+// snakey-pair: line) into addresses to try, in order.
+func pairTargets(s string) ([]string, error) {
+	s = strings.TrimSpace(s)
+	if rest, ok := strings.CutPrefix(s, pairPrefix); ok {
+		s = rest
+	}
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(part); err != nil {
+			part = net.JoinHostPort(strings.Trim(part, "[]"), strconv.Itoa(pair.Port))
+		}
+		out = append(out, part)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("type the server's address, or paste its snakey-pair: line")
+	}
+	return out, nil
+}
+
+// pairedServer is what the device gets from a pairing.
+type pairedServer struct {
+	inv  invite
+	name string // the name the server listed this device under
+}
+
+// pairWithServer is the device side, inside snakey setup client: find the
+// server, show the icons, and on a match on both sides return its invite.
+func pairWithServer(w *wizard, me pair.Device, browse func() []pair.Found) (pairedServer, error) {
+	var res pairedServer
+	w.say("")
+	w.say("Looking for servers on this network…")
+	found := browse()
+	var targets []string
+	if len(found) > 0 {
+		opts := make([]string, 0, len(found)+1)
+		for _, f := range found {
+			opts = append(opts, fmt.Sprintf("%s (%s)", f.Name, f.Addr))
+		}
+		opts = append(opts, "Another server: type its address")
+		i, err := w.choose("Which server?", opts, 0)
+		if err != nil {
+			return res, err
+		}
+		if i < len(found) {
+			targets = []string{found[i].Addr.String()}
+		}
+	} else {
+		w.say("None found nearby.")
+	}
+	if targets == nil {
+		if _, err := w.askValid("The server's address, or its snakey-pair: line", "", func(s string) error {
+			var err error
+			targets, err = pairTargets(s)
+			return err
+		}); err != nil {
+			return res, err
+		}
+	}
+	var conn net.Conn
+	var lastErr error
+	for _, t := range targets {
+		conn, lastErr = net.DialTimeout("tcp", t, pairDialWait)
+		if lastErr == nil {
+			break
+		}
+	}
+	if conn == nil {
+		return res, fmt.Errorf("cannot reach the server (is snakey device pair running there?): %w", lastErr)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(pairConfirm))
+	s, err := pair.Dial(conn)
+	if err != nil {
+		return res, err
+	}
+	w.say("")
+	w.say("Connected. The server shows icons too; check they are the same:")
+	sayIcons(w, s.Icons)
+	ok, err := w.yesNo("Does the server show the same 7 icons, in the same order?", false)
+	if err != nil {
+		return res, err
+	}
+	if !ok {
+		s.Send(pair.Message{Type: pair.NoMatch, Error: "the device's owner said the icons differ"})
+		return res, errors.New("stopped: the icons differ, so someone may be in between; try again, and if it happens again, pair on a network you trust")
+	}
+	if err := s.Send(pair.Message{Type: pair.Match, Device: &me}); err != nil {
+		return res, err
+	}
+	w.say("Now confirm on the server…")
+	m, err := s.Recv()
+	if err != nil {
+		return res, fmt.Errorf("the server went away before confirming: %w", err)
+	}
+	if m.Type != pair.Match {
+		if m.Error != "" {
+			return res, fmt.Errorf("the server did not add this device: %s", m.Error)
+		}
+		return res, errors.New("the server did not add this device")
+	}
+	if res.inv, err = parseInvite(m.Invite); err != nil {
+		return res, fmt.Errorf("the server sent a bad invite: %w", err)
+	}
+	res.name = m.Name
+	w.say("Paired.")
+	return res, nil
+}
+
+// nearbyBrowse finds waiting servers; tests replace it.
+var nearbyBrowse = browseNearby
+
+// browseNearby lists waiting servers for 3 seconds.
+func browseNearby() []pair.Found {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	found, _ := pair.Browse(ctx, 3*time.Second)
+	return found
+}

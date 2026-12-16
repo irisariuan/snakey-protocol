@@ -275,7 +275,7 @@ func TestSetupVariants(t *testing.T) {
 	spin, _ := auth.IdentityPin(sid)
 	cdir := filepath.Join(t.TempDir(), "c")
 	out.Reset()
-	if err := runClientSetup(answers("box", "", "nonsense", spin, "y", "home.example.com", "home.example.com:4433", sc.KnockKey, "n", "n"), &out, cdir); err != nil {
+	if err := runClientSetup(answers("box", "manual", "nonsense", spin, "y", "home.example.com", "home.example.com:4433", sc.KnockKey, "n", "n"), &out, cdir); err != nil {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
 	cc, _ = loadClient(t, filepath.Join(cdir, "client.json"))

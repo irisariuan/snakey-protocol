@@ -61,9 +61,11 @@ Get the program from [releases](https://github.com/irisariuan/snakey-protocol/re
 (Linux amd64/arm64/armv7, macOS). Later: `sudo snakey upgrade`.
 
 ```
-snakey setup server      # on the server: asks a few questions, prints an invite
-snakey setup client      # on each device: paste the invite, get a device code
-snakey device add phone          # on the server: shows the invite, paste the device code
+snakey setup server      # on the server: asks a few questions
+snakey device pair       # on the server: waits for a device
+snakey setup client      # on the device: press Enter, pick the server, check
+                         # both show the same 7 icons, say y on both: paired
+snakey device add phone          # other way: paste invite and device code by hand
 snakey device                    # on the server: menu to list, add, remove, rename devices
 sudo snakey service install server   # start at boot (systemd, launchd)
 ```

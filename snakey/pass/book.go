@@ -183,6 +183,10 @@ func NewBook(cfg Config) *Book {
 // Lease returns how long a pass lives without renewal.
 func (b *Book) Lease() time.Duration { return b.cfg.Lease }
 
+// Grace returns how long a used pass stays good after its guest's session
+// ended.
+func (b *Book) Grace() time.Duration { return b.cfg.Grace }
+
 // SetNetworks replaces the networks guests get addresses from. Existing
 // passes keep their addresses.
 func (b *Book) SetNetworks(n []netip.Prefix) {

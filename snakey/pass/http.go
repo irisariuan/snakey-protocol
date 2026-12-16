@@ -35,6 +35,10 @@ type Issued struct {
 	UseBy     time.Time      `json:"use_by"`
 	// LeaseSeconds is how long the pass lives without renewal.
 	LeaseSeconds int `json:"lease_seconds"`
+	// GraceSeconds is how long the pass stays good after the guest's
+	// session ended, for it to connect again (0 from a server that ends
+	// the pass with the session).
+	GraceSeconds int `json:"grace_seconds,omitempty"`
 }
 
 type renewBody struct {
@@ -110,7 +114,7 @@ func Handler(b *Book, who Caller, ended func(Grant)) http.Handler {
 			writeErr(w, code, err.Error())
 			return
 		}
-		writeJSON(w, Issued{ID: g.ID, Addresses: g.Addresses, UseBy: g.UseBy, LeaseSeconds: int(b.Lease() / time.Second)})
+		writeJSON(w, Issued{ID: g.ID, Addresses: g.Addresses, UseBy: g.UseBy, LeaseSeconds: int(b.Lease() / time.Second), GraceSeconds: int(b.Grace() / time.Second)})
 	})
 	mux.HandleFunc("POST "+PathRenew, func(w http.ResponseWriter, r *http.Request) {
 		dev, _, ok := issuer(w, r)

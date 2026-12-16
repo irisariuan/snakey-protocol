@@ -36,8 +36,10 @@ func (c *serverConfig) passBook(now func() *serverConfig) (*pass.Book, error) {
 	if _, err := c.mambaDevices(); err != nil {
 		return nil, err
 	}
+	grace := time.Duration(c.PassGrace) * time.Second
 	return pass.NewBook(pass.Config{
 		Networks: c.Addresses,
+		Grace:    grace,
 		Taken: func(a netip.Addr) bool {
 			for _, d := range now().Devices {
 				if slices.Contains(d.Addresses, a) {

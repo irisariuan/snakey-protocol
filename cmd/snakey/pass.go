@@ -159,8 +159,9 @@ func passIssue(args []string) error {
 }
 
 // tokenFor builds a guest's token from the issuing device's own way of
-// reaching the server. Mamba is in it only when the pass was booked with
-// a Mamba key (mamba): the server knows no other key of the guest's.
+// reaching the server. Mamba and Cobra are in it only when the pass was
+// booked with a Mamba key (mamba): the server knows no other key of the
+// guest's, and Cobra uses the same key.
 func tokenFor(c *clientConfig, is pass.Issued, mamba bool) pass.Token {
 	t := pass.Token{Version: 1, ID: is.ID, ServerPin: c.ServerPin, UseBy: is.UseBy.Unix()}
 	if c.QUIC != nil {
@@ -169,11 +170,20 @@ func tokenFor(c *clientConfig, is pass.Issued, mamba bool) pass.Token {
 	if c.Mamba != nil && mamba {
 		t.MambaAddr, t.MambaKey = c.Mamba.Addr, c.Mamba.ServerKey
 	}
+	if c.Cobra != nil && mamba {
+		t.CobraAddr = c.Cobra.Addr
+		if c.Cobra.ServerKey != "" {
+			t.MambaKey = c.Cobra.ServerKey
+		}
+		if t.MambaKey == "" {
+			t.CobraAddr = ""
+		}
+	}
 	if c.WS != nil {
 		t.WSURL, t.PinOuter = c.WS.URL, c.WS.PinOuter
 	}
 	for _, n := range c.Transports {
-		if n := transportName(n); n != "mamba" || t.MambaAddr != "" {
+		if n := transportName(n); (n != "mamba" || t.MambaAddr != "") && (n != "cobra" || t.CobraAddr != "") {
 			t.Order = append(t.Order, n)
 		}
 	}
@@ -208,15 +218,22 @@ func clientFromToken(t pass.Token, cert, key, mambaKey string) clientConfig {
 	if t.MambaAddr != "" && mambaKey != "" {
 		c.Mamba = &mambaClientConfig{Addr: t.MambaAddr, ServerKey: t.MambaKey, Key: mambaKey}
 	}
+	if t.CobraAddr != "" && mambaKey != "" {
+		c.Cobra = &cobraClientConfig{Addr: t.CobraAddr}
+		if c.Mamba == nil {
+			c.Cobra.ServerKey, c.Cobra.Key = t.MambaKey, mambaKey
+		}
+	}
 	if t.WSURL != "" {
 		c.WS = &wsClientConfig{URL: t.WSURL, PinOuter: t.PinOuter}
 	}
-	if c.Mamba == nil && len(c.Transports) > 0 {
+	if len(c.Transports) > 0 {
 		var keep []string
 		for _, n := range c.Transports {
-			if n != "mamba" {
-				keep = append(keep, n)
+			if n := transportName(n); n == "mamba" && c.Mamba == nil || n == "cobra" && c.Cobra == nil {
+				continue
 			}
+			keep = append(keep, n)
 		}
 		c.Transports = keep
 	}

@@ -208,7 +208,12 @@ func TestToken(t *testing.T) {
 	if !got.Expired(time.Unix(10, 0)) || got.Expired(time.Unix(9, 0)) {
 		t.Fatal("Expired")
 	}
-	for _, bad := range []string{"x", TokenPrefix + "!!", Token{ID: "a", ServerPin: "x", MambaAddr: "h:2"}.String(), Token{ID: "a", ServerPin: tok.ServerPin, QUICAddr: "h:1"}.String()} {
+	// Cobra alone is a way to reach the server; it needs the Mamba key.
+	if got, err := ParseToken(Token{ID: "a", ServerPin: tok.ServerPin, CobraAddr: "h:3", MambaKey: tok.MambaKey}.String()); err != nil || got.CobraAddr != "h:3" {
+		t.Fatalf("cobra only: %+v %v", got, err)
+	}
+	for _, bad := range []string{"x", TokenPrefix + "!!", Token{ID: "a", ServerPin: "x", MambaAddr: "h:2"}.String(), Token{ID: "a", ServerPin: tok.ServerPin, QUICAddr: "h:1"}.String(),
+		Token{ID: "a", ServerPin: tok.ServerPin, CobraAddr: "h:3"}.String()} {
 		if _, err := ParseToken(bad); err == nil {
 			t.Errorf("accepted %q", bad)
 		}

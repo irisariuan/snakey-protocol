@@ -33,11 +33,13 @@ type Token struct {
 	KnockKey       string `json:"knock_key,omitempty"`
 	// Mamba.
 	MambaAddr string `json:"mamba_addr,omitempty"`
-	MambaKey  string `json:"mamba_key,omitempty"` // server's public key
+	MambaKey  string `json:"mamba_key,omitempty"` // server's public key (Mamba and Cobra)
+	// Cobra (TCP). It uses the server's Mamba key, MambaKey.
+	CobraAddr string `json:"cobra_addr,omitempty"`
 	// Boa (WebSocket).
 	WSURL    string `json:"ws_url,omitempty"`
 	PinOuter bool   `json:"pin_outer,omitempty"`
-	// Order is the transport order to try ("mamba", "quic", "ws").
+	// Order is the transport order to try ("mamba", "cobra", "quic", "ws").
 	Order []string `json:"order,omitempty"`
 }
 
@@ -75,7 +77,7 @@ func ParseToken(s string) (Token, error) {
 	if !auth.ValidPin(t.ServerPin) {
 		return t, errors.New("pass: the token has no valid server pin")
 	}
-	if t.QUICAddr == "" && t.MambaAddr == "" && t.WSURL == "" {
+	if t.QUICAddr == "" && t.MambaAddr == "" && t.CobraAddr == "" && t.WSURL == "" {
 		return t, errors.New("pass: the token names no way to reach the server")
 	}
 	if t.QUICAddr != "" {
@@ -86,6 +88,11 @@ func ParseToken(s string) (Token, error) {
 	if t.MambaAddr != "" {
 		if _, err := mamba.ParseKey(t.MambaKey); err != nil {
 			return t, errors.New("pass: the token has a Mamba address but no valid server key")
+		}
+	}
+	if t.CobraAddr != "" {
+		if _, err := mamba.ParseKey(t.MambaKey); err != nil {
+			return t, errors.New("pass: the token has a Cobra address but no valid server key")
 		}
 	}
 	return t, nil

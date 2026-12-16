@@ -140,6 +140,11 @@ type serverConfig struct {
 	// tunnel addresses (0 = 7444). The service runs only when a device
 	// has may_issue.
 	PassPort int `json:"pass_port,omitempty"`
+	// PassGrace is how many seconds a pass stays good after its guest's
+	// session ended, so the guest can connect again after a network
+	// change or a short outage (0 = 30; -1 = none: the pass ends with
+	// the session).
+	PassGrace int `json:"pass_grace,omitempty"`
 
 	Devices []deviceConfig `json:"devices"`
 }

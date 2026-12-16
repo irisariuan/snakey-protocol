@@ -478,12 +478,13 @@ key. Package `snakey/pass`.
    JSON: pass id, server pin, endpoints, knock key, Mamba server key). The
    token holds no private key and is useless with any other key pair.
 5. The guest connects normally with its own keys, within **5 minutes** of
-   issue. A pass serves **one session**: it ends the moment that session
-   ends (the guest disconnects, or a second session replaces it), so a
-   reconnect needs a new pass. (A Mamba re-handshake or address change
-   inside the running session is not a new session, and an attempt that
-   fails before its session starts does not use the pass.) While the session
-   runs, the pass lives only while the issuer **renews** it at least every
+   issue. A pass serves one device. When its session ends (the guest
+   disconnected, or its network changed), the pass stays good for a **grace
+   time of 30 seconds** (`pass_grace` in the server config, in seconds; `-1`
+   for none), so the guest can connect again with the same keys; after that
+   it ends, and a reconnect needs a new pass. (An attempt that fails before
+   its session starts does not use the pass.) All along, the pass lives only
+   while the issuer **renews** it at least every
    **2 minutes**. When renewal stops, or the issuer cancels it, the server ends
    the guest's session (`tunnel.Router.Kick`) and refuses it from then on.
 
@@ -766,7 +767,7 @@ Built in this repository (Go 1.26, `quic-go` v0.66.0, `connect-ip-go` v0.8.0,
 | Mamba (Noise IK over UDP, data in the first packet), `snakey mambakey`; batched send/receive (sendmmsg/recvmmsg), encryption on several cores, UDP GSO/GRO (`mamba_no_offload` / `no_offload` to turn off), new handshake after 3 s unanswered | `snakey/mamba`, `snakey/tunnel/batch.go`, `cmd/snakey` | unit tests: both directions, first packet in the handshake, silence to garbage / unknown keys / wrong server key, replayed message 1, stale timestamp, rekey, roaming, spoofed source, counter rebuilding, replay window, batches keep order with offload on and off, recovery from a server restart, padded batches do not shrink the router's buffers; `scripts/e2e.sh` (ping, full MTU, iperf3, wizard files, random probes get no answer); `bench/run.sh` (`mamba`) |
 | Cobra (Noise IK over TCP, parallel lanes, data in message 1), `cobra_listen` / `cobra` block, invite `cobra_addr`, wizards | `snakey/cobra`, `cmd/snakey` | unit tests: both directions on all lanes, flow hash symmetric and spread, first packet in the handshake, frames reject any flipped bit and other lanes' keys, silence to strangers and junk, broken lanes rejoin with a new generation, join tokens single use, server restart noticed, goodbye, a second handshake replaces the session, lane limit; `scripts/e2e.sh`; `bench/run.sh` (`cobra`, `cobra_bbr`, `STREAMS`) |
 | Passthrough, opt-in (`passthrough`): header-only encryption of TLS-after-handshake and QUIC short-header packets, Mamba and Cobra | `snakey/passthru`, `snakey/mamba`, `snakey/cobra` | unit tests: TLS state per connection (ClientHello never passes, earlier sequence numbers never pass, SYN resets, wrap), QUIC long headers / other ports / fragments / IPv6 extension headers stay whole; header and split authenticated; both protocols end to end with packets counted on the wire |
-| Passes: short-lived access issued by an allowed device (`may_issue`, `pass_port`, `snakey pass issue|client`) | `snakey/pass`, `cmd/snakey` | unit tests (address pool, use window, lease, renew, cancel, keys of fixed devices, HTTP service); `scripts/pass-e2e.sh`: three namespaces, refused without `may_issue`, guest connects on each transport with a token, the token is dead once the guest disconnects, cancel cuts it off, another key with the same token is refused |
+| Passes: short-lived access issued by an allowed device (`may_issue`, `pass_port`, `snakey pass issue|client`) | `snakey/pass`, `cmd/snakey` | unit tests (address pool, use window, lease, renew, cancel, keys of fixed devices, HTTP service); `scripts/pass-e2e.sh`: three namespaces, refused without `may_issue`, guest connects on each transport with a token, the guest reconnects with the same token inside the grace time, the token is dead once the guest is gone for longer, cancel cuts it off, another key with the same token is refused |
 
 Not built: the HTTP/2 reach path (§4.3), racing and re-probing (§4.5), stream
 mode (§5), 0-RTT on Viper (off by design, §6.6; Mamba has its own zero-RTT

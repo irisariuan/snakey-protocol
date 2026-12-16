@@ -68,6 +68,7 @@ server_config() { # $1 = may_issue
   "ws_tls": true,
   "addresses": ["10.98.0.1/24"],
   "routes": ["10.98.0.0/24", "192.168.78.0/24"],
+  "pass_grace": 6,
   "devices": [{"name": "router", "pin": "$IPIN", "mamba_key": "$(key router public)", "addresses": ["10.98.0.2"], "may_issue": $1}]
 }
 EOF
@@ -147,18 +148,28 @@ for T in mamba cobra quic ws; do
 	GADDR=$(ip -n $G -4 addr show dev snakey0 | sed -n 's/.*inet \([0-9.]*\).*/\1/p')
 	[ "$GADDR" != "10.98.0.2" ] && [ -n "$GADDR" ] || fail "$T: guest got address '$GADDR'"
 	echo "   guest connected as $GADDR, ping ok"
-	# One session per pass: once the guest disconnects, the same token
-	# must not connect again.
+	# The pass outlives its session for the grace time (6 s here): the
+	# guest connects again with the same token, as after a network change.
 	stop $GPID
-	wait_log server.log "pass ended" 50 || fail "$T: pass did not end with the guest's session"
+	: > guest.log
+	ip netns exec $G "$BIN" client -config guest.json 2>> guest.log &
+	GPID=$!
+	PIDS="$PIDS $GPID"
+	wait_log guest.log "tunnel up" 50 || fail "$T: the guest could not connect again inside the grace time"
+	grep -q "pass ended" server.log && fail "$T: the pass ended although the guest came back"
+	echo "   reconnected inside the grace time"
+	# Gone for longer than the grace time: the pass ends, and the same
+	# token must not connect again.
+	stop $GPID
+	wait_log server.log "pass ended" 150 || fail "$T: pass did not end after the grace time"
 	: > guest.log
 	ip netns exec $G "$BIN" client -config guest.json 2>> guest.log &
 	GPID=$!
 	PIDS="$PIDS $GPID"
 	sleep 4
-	grep -q "tunnel up" guest.log && fail "$T: the token connected a second time"
+	grep -q "tunnel up" guest.log && fail "$T: the token connected after the grace time"
 	stop $GPID
-	echo "   disconnected: the same token is refused"
+	echo "   gone past the grace time: the same token is refused"
 	grep -v "pass ended" server.log > server.log.tmp || true; cat server.log.tmp > server.log
 	# A new pass, then cancel while connected.
 	kill -INT $HPID; wait $HPID 2>/dev/null || true

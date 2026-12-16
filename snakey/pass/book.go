@@ -15,9 +15,10 @@
 //     the guest's private key, because the server only accepts the keys
 //     named in the request.
 //  4. The guest connects with its own keys. The pass must be used within
-//     UseWindow and serves exactly one session: when that session ends
-//     (the guest disconnects, or a second session replaces it), the pass
-//     ends and a reconnect needs a new pass. While the session runs, the
+//     UseWindow and serves one device: when its session ends (the guest
+//     disconnected, or its network changed), the pass stays good for
+//     Grace, so the guest can connect again with the same keys, and ends
+//     after that; a later reconnect needs a new pass. All along, the
 //     pass lives only as long as the issuing device renews it
 //     (Client.Renew) at least every Lease. When renewal stops, or the
 //     issuing device cancels it, the pass ends and the server closes the
@@ -46,6 +47,7 @@ import (
 const (
 	DefaultUseWindow    = 5 * time.Minute
 	DefaultLease        = 2 * time.Minute
+	DefaultGrace        = 30 * time.Second
 	DefaultMaxPerIssuer = 32
 )
 
@@ -84,11 +86,16 @@ type Grant struct {
 	UseBy time.Time `json:"use_by"`
 	// LeaseUntil is when the pass ends unless renewed.
 	LeaseUntil time.Time `json:"lease_until"`
-	// Used is set once the guest has connected. A pass is good for one
-	// session: when that session ends, the pass ends.
+	// Used is set once the guest has connected.
 	Used bool `json:"used"`
-	// Live is set while the guest's session runs.
+	// Live is set while a session of the guest runs.
 	Live bool `json:"live"`
+	// GoneAt is when the guest's last session ended (zero while Live or
+	// unused). The pass ends Grace after it unless the guest is back.
+	GoneAt time.Time `json:"gone_at,omitzero"`
+
+	sessions int
+	grace    time.Duration
 
 	params tunnel.Params
 	mamba  mamba.Key
@@ -96,7 +103,13 @@ type Grant struct {
 
 // valid reports whether the grant may still be used at now.
 func (g *Grant) valid(now time.Time) bool {
-	return now.Before(g.LeaseUntil) && (g.Used || now.Before(g.UseBy))
+	if !now.Before(g.LeaseUntil) {
+		return false
+	}
+	if !g.Used {
+		return now.Before(g.UseBy)
+	}
+	return g.Live || now.Before(g.GoneAt.Add(g.grace))
 }
 
 // Device returns the guest as an allowed device. The name is unique per
@@ -122,6 +135,11 @@ type Config struct {
 	UseWindow    time.Duration
 	Lease        time.Duration
 	MaxPerIssuer int
+	// Grace is how long a used pass stays good after its guest's session
+	// ended, so that the guest can connect again (a network change, a
+	// short outage). Zero means DefaultGrace; negative means none: the
+	// pass ends with the session.
+	Grace time.Duration
 	// Now replaces time.Now in tests.
 	Now func() time.Time
 }
@@ -148,6 +166,11 @@ func NewBook(cfg Config) *Book {
 	if cfg.Lease <= 0 {
 		cfg.Lease = DefaultLease
 	}
+	if cfg.Grace == 0 {
+		cfg.Grace = DefaultGrace
+	} else if cfg.Grace < 0 {
+		cfg.Grace = 0
+	}
 	if cfg.MaxPerIssuer <= 0 {
 		cfg.MaxPerIssuer = DefaultMaxPerIssuer
 	}
@@ -159,6 +182,10 @@ func NewBook(cfg Config) *Book {
 
 // Lease returns how long a pass lives without renewal.
 func (b *Book) Lease() time.Duration { return b.cfg.Lease }
+
+// Grace returns how long a used pass stays good after its guest's session
+// ended.
+func (b *Book) Grace() time.Duration { return b.cfg.Grace }
 
 // SetNetworks replaces the networks guests get addresses from. Existing
 // passes keep their addresses.
@@ -256,6 +283,7 @@ func (b *Book) Issue(issuer auth.Device, params tunnel.Params, req Request) (Gra
 		LeaseUntil: now.Add(b.cfg.Lease),
 		params:     tunnel.Params{Addresses: addrs, Routes: slices.Clone(params.Routes), DNS: slices.Clone(params.DNS)},
 		mamba:      mk,
+		grace:      b.cfg.Grace,
 	}
 	b.byID[id] = g
 	b.byPin[g.Pin] = g
@@ -397,16 +425,16 @@ func (b *Book) MambaDevice(k mamba.Key) (auth.Device, bool) {
 // is used once its session starts (Serve), so a setup that fails before
 // that does not use it up.
 //
-// A pass serves one session. Once used, Params answers again only while
-// that session is live (Mamba asks again when the guest re-handshakes or
-// moves to a new address inside the same session); a new session after
-// the first one ended is refused, because the pass ended with it (Serve).
+// Once used, Params answers while a session is live (Mamba asks again
+// when the guest re-handshakes or moves to a new address) and for Grace
+// after the last one ended, so the guest can connect again; after that
+// the pass has ended (Serve, Sweep).
 func (b *Book) Params(dev auth.Device) (tunnel.Params, bool) {
 	now := b.cfg.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	g, ok := b.byPin[dev.Pin]
-	if !ok || !g.valid(now) || dev != g.Device() || (g.Used && !g.Live) {
+	if !ok || !g.valid(now) || dev != g.Device() {
 		return tunnel.Params{}, false
 	}
 	p := g.params
@@ -414,12 +442,13 @@ func (b *Book) Params(dev auth.Device) (tunnel.Params, bool) {
 	return p, true
 }
 
-// Serve wraps an endpoint's Serve function. A guest's pass ends the moment
-// its session ends, however it ends: the guest disconnected, its session
-// was replaced by a second one, or the server closed it. ended is called
-// with the pass; close whatever else the guest holds there (a replacing
-// session: tunnel.Router.Kick(g.Addresses)). Sessions of fixed devices
-// pass through untouched.
+// Serve wraps an endpoint's Serve function. When a guest's last session
+// ends, however it ends, its pass stays good for Grace and ends then,
+// unless the guest connected again meanwhile (Sweep and Run report it
+// with the other ended passes). With no grace the pass ends at once and
+// ended is called with it; close whatever else the guest holds there
+// (tunnel.Router.Kick(g.Addresses)). Sessions of fixed devices pass
+// through untouched.
 func (b *Book) Serve(serve func(tunnel.Session) error, ended func(Grant)) func(tunnel.Session) error {
 	return func(s tunnel.Session) error {
 		id := b.begin(s.Params().Addresses)
@@ -429,11 +458,18 @@ func (b *Book) Serve(serve func(tunnel.Session) error, ended func(Grant)) func(t
 		err := serve(s)
 		b.mu.Lock()
 		g, ok := b.byID[id]
+		gone := false
 		if ok {
-			b.removeLocked(g)
+			// A session that replaced this one keeps the pass live.
+			if g.sessions--; g.sessions <= 0 {
+				g.sessions, g.Live, g.GoneAt = 0, false, b.cfg.Now()
+				if gone = g.grace <= 0; gone {
+					b.removeLocked(g)
+				}
+			}
 		}
 		b.mu.Unlock()
-		if ok && ended != nil {
+		if gone && ended != nil {
 			ended(g.copy())
 		}
 		return err
@@ -449,7 +485,8 @@ func (b *Book) begin(addrs []netip.Prefix) string {
 		for _, a := range g.Addresses {
 			for _, x := range addrs {
 				if a.Addr() == x.Addr().Unmap() {
-					g.Used, g.Live = true, true
+					g.Used, g.Live, g.GoneAt = true, true, time.Time{}
+					g.sessions++
 					return g.ID
 				}
 			}

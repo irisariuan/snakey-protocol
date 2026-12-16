@@ -306,7 +306,7 @@ type fakeSession struct {
 
 func (f fakeSession) Params() tunnel.Params { return f.p }
 
-func TestOneSessionPerPass(t *testing.T) {
+func TestPassGraceAfterSession(t *testing.T) {
 	c := &clock{t: time.Unix(1_800_000_000, 0)}
 	b := newBook(c)
 	guest := pin(t)
@@ -336,14 +336,41 @@ func TestOneSessionPerPass(t *testing.T) {
 	<-inside
 	close(release)
 	<-done
-	if len(ended) != 1 || ended[0] != g.ID {
-		t.Fatalf("ended %v", ended)
+	// The session ended: the pass stays good for the grace time, so the
+	// guest can connect again with the same keys.
+	if len(ended) != 0 {
+		t.Fatalf("ended at once: %v", ended)
 	}
+	c.add(DefaultGrace - time.Second)
+	if _, ok := b.Params(dev); !ok {
+		t.Fatal("a reconnect inside the grace time was refused")
+	}
+	// It connects again and stays: the grace time no longer counts.
+	inside2 := make(chan struct{})
+	release2 := make(chan struct{})
+	serve2 := b.Serve(func(tunnel.Session) error { close(inside2); <-release2; return nil }, nil)
+	done2 := make(chan struct{})
+	go func() { serve2(fakeSession{p: p}); close(done2) }()
+	<-inside2
+	c.add(DefaultGrace + time.Second)
+	b.Renew("router", []string{g.ID})
+	if _, ok := b.Device(guest); !ok {
+		t.Fatal("the pass ended while its second session ran")
+	}
+	close(release2)
+	<-done2
+	// Gone for longer than the grace time: the pass ends, and Sweep
+	// reports it so the server can close what is left.
+	c.add(DefaultGrace)
+	b.Renew("router", []string{g.ID})
 	if _, ok := b.Device(guest); ok {
-		t.Fatal("pass outlived its session")
+		t.Fatal("pass outlived the grace time")
 	}
 	if _, ok := b.Params(dev); ok {
-		t.Fatal("second session allowed")
+		t.Fatal("a session after the grace time was allowed")
+	}
+	if got := b.Sweep(); len(got) != 1 || got[0].ID != g.ID {
+		t.Fatalf("sweep after the grace time: %v", got)
 	}
 	// A lookup whose setup failed before the session started (Viper
 	// proxy setup, Boa params frame) does not use the pass up.
@@ -411,5 +438,26 @@ func TestGateways(t *testing.T) {
 	p.Gateways = []netip.Addr{netip.MustParseAddr("10.98.0.254")}
 	if got := fmt.Sprint(Gateways(p)); got != "[10.98.0.254 10.98.0.53 10.98.0.1]" {
 		t.Fatalf("with gateway %s", got)
+	}
+}
+
+// With no grace a pass ends with its session, at once.
+func TestPassNoGrace(t *testing.T) {
+	c := &clock{t: time.Unix(1_800_000_000, 0)}
+	b := NewBook(Config{Networks: []netip.Prefix{netip.MustParsePrefix("10.99.0.1/24")}, Now: c.now, Grace: -1})
+	guest := pin(t)
+	g, err := b.Issue(router, routerParams, Request{Pin: guest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, _ := b.Device(guest)
+	p, _ := b.Params(dev)
+	var ended []string
+	b.Serve(func(tunnel.Session) error { return nil }, func(g Grant) { ended = append(ended, g.ID) })(fakeSession{p: p})
+	if len(ended) != 1 || ended[0] != g.ID {
+		t.Fatalf("ended %v", ended)
+	}
+	if _, ok := b.Params(dev); ok {
+		t.Fatal("second session allowed")
 	}
 }

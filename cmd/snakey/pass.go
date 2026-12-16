@@ -36,8 +36,10 @@ func (c *serverConfig) passBook(now func() *serverConfig) (*pass.Book, error) {
 	if _, err := c.mambaDevices(); err != nil {
 		return nil, err
 	}
+	grace := time.Duration(c.PassGrace) * time.Second
 	return pass.NewBook(pass.Config{
 		Networks: c.Addresses,
+		Grace:    grace,
 		Taken: func(a netip.Addr) bool {
 			for _, d := range now().Devices {
 				if slices.Contains(d.Addresses, a) {
@@ -168,7 +170,7 @@ func passIssue(args []string) error {
 // booked with a Mamba key (mamba): the server knows no other key of the
 // guest's, and Cobra uses the same key.
 func tokenFor(c *clientConfig, is pass.Issued, mamba bool) pass.Token {
-	t := pass.Token{Version: 1, ID: is.ID, ServerPin: c.ServerPin, UseBy: is.UseBy.Unix()}
+	t := pass.Token{Version: 1, ID: is.ID, ServerPin: c.ServerPin, UseBy: is.UseBy.Unix(), Grace: is.GraceSeconds}
 	if c.QUIC != nil {
 		t.QUICAddr, t.QUICServerName, t.KnockKey = c.QUIC.Addr, c.QUIC.ServerName, c.QUIC.KnockKey
 	}

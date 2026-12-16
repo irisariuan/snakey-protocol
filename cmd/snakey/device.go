@@ -1,10 +1,12 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/irisariuan/snakey-protocol/snakey/pass"
 	"io"
 	"net/netip"
 	"os"
@@ -543,6 +545,8 @@ func (d *deviceCmd) setPasses(c *serverConfig, name, v string) error {
 	case "on":
 		dv.MayIssue = true
 		d.w.say("%s may now hand out passes: short-lived access for other devices, renewed by %s.", name, name)
+		d.w.say("It asks on TCP port %d of the server's tunnel address. If this server has a firewall", cmp.Or(c.PassPort, pass.DefaultPort))
+		d.w.say("that denies incoming connections (ufw, nftables), allow that port, or %s is not answered.", name)
 	case "off":
 		dv.MayIssue = false
 		d.w.say("%s may no longer hand out passes; its passes end when the server restarts.", name)

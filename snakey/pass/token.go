@@ -39,6 +39,10 @@ type Token struct {
 	// Boa (WebSocket).
 	WSURL    string `json:"ws_url,omitempty"`
 	PinOuter bool   `json:"pin_outer,omitempty"`
+	// Grace is how many seconds the pass stays good after the guest's
+	// session ended: within it the guest may connect again with this
+	// token (0: the pass ends with the session).
+	Grace int `json:"grace,omitempty"`
 	// Order is the transport order to try ("mamba", "cobra", "quic", "ws").
 	Order []string `json:"order,omitempty"`
 }

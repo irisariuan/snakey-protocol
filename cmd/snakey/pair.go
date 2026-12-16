@@ -81,7 +81,7 @@ func (d *deviceCmd) pair(name string) error {
 
 	addrs := pairAddresses(d, port)
 	d.w.say("Waiting for a device (up to %d minutes).", int(pairWait/time.Minute))
-	d.w.say("On the device run snakey setup client and choose \"Match icons\".")
+	d.w.say("On the device run snakey setup client and press Enter at the invite question.")
 	d.w.say("Nearby devices list this server as %q. Otherwise type one of:", host)
 	for _, a := range addrs {
 		d.w.say("  %s", a)
@@ -284,7 +284,6 @@ type pairedServer struct {
 func pairWithServer(w *wizard, me pair.Device, browse func() []pair.Found) (pairedServer, error) {
 	var res pairedServer
 	w.say("")
-	w.say("On the server, run: snakey device pair  (or open \"Pair a device\" on the router page).")
 	w.say("Looking for servers on this network…")
 	found := browse()
 	var targets []string

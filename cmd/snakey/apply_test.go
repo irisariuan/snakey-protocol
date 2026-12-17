@@ -45,8 +45,9 @@ func (d *fakeTUN) Close() error {
 	})
 	return nil
 }
-func (d *fakeTUN) Name() string             { return "tun-fake" }
-func (d *fakeTUN) Protect(netip.Addr) error { return nil }
+func (d *fakeTUN) Name() string              { return "tun-fake" }
+func (d *fakeTUN) Protect(netip.Addr) error  { return nil }
+func (d *fakeTUN) DropPinsExcept(netip.Addr) {}
 func (d *fakeTUN) Configure(s tun.Settings) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()

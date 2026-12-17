@@ -1,0 +1,232 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net/netip"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/irisariuan/snakey-protocol/snakey/tun"
+	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
+)
+
+// fakeTUN is a tunnel interface that only records what is done to it.
+type fakeTUN struct {
+	mu        sync.Mutex
+	failNext  bool           // the next Configure fails
+	failAll   bool           // every Configure fails
+	set       []tun.Settings // settings that were put in place
+	closed    bool
+	closeOnce sync.Once
+	done      chan struct{}
+}
+
+func newFakeTUN() *fakeTUN { return &fakeTUN{done: make(chan struct{})} }
+
+func (d *fakeTUN) Read([]byte) (int, error) {
+	<-d.done
+	return 0, io.EOF
+}
+func (d *fakeTUN) Write(b []byte) (int, error) { return len(b), nil }
+func (d *fakeTUN) Close() error {
+	d.closeOnce.Do(func() {
+		d.mu.Lock()
+		d.closed = true
+		d.mu.Unlock()
+		close(d.done)
+	})
+	return nil
+}
+func (d *fakeTUN) Name() string             { return "tun-fake" }
+func (d *fakeTUN) Protect(netip.Addr) error { return nil }
+func (d *fakeTUN) Configure(s tun.Settings) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return errors.New("configured after close")
+	}
+	if d.failNext || d.failAll {
+		d.failNext = false
+		return errors.New("route add failed")
+	}
+	d.set = append(d.set, s)
+	return nil
+}
+
+func (d *fakeTUN) isClosed() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.closed
+}
+
+func (d *fakeTUN) last() tun.Settings {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.set[len(d.set)-1]
+}
+
+// fakeOpener hands out fake interfaces and remembers them.
+type fakeOpener struct {
+	mu   sync.Mutex
+	devs []*fakeTUN
+	next func(*fakeTUN) // prepares each new interface
+}
+
+func (o *fakeOpener) open(string, int) (tunDevice, error) {
+	d := newFakeTUN()
+	if o.next != nil {
+		o.next(d)
+	}
+	o.mu.Lock()
+	o.devs = append(o.devs, d)
+	o.mu.Unlock()
+	return d, nil
+}
+
+func (o *fakeOpener) opened() []*fakeTUN {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return slices.Clone(o.devs)
+}
+
+func pfx(s string) netip.Prefix { return netip.MustParsePrefix(s) }
+
+func killSwitchSettings(routes ...netip.Prefix) tun.Settings {
+	return tun.Settings{MTU: 1280, Addresses: []netip.Prefix{pfx("10.99.0.2/32")}, Routes: routes}
+}
+
+// A change to an interface that is already up (new routes from a new
+// session or from the server during one) that fails must leave the
+// interface, and the kill switch with it, in place. It used to close the
+// interface, so nothing was blocked for the whole retry backoff.
+func TestApplyFailureKeepsTheInterface(t *testing.T) {
+	o := &fakeOpener{}
+	r := &clientRunner{openTUN: o.open, log: slog.New(slog.DiscardHandler)}
+	defer r.close()
+	first := killSwitchSettings(pfx("0.0.0.0/0"))
+	if _, err := r.apply(first); err != nil {
+		t.Fatal(err)
+	}
+	dev := o.opened()[0]
+	dev.mu.Lock()
+	dev.failNext = true
+	dev.mu.Unlock()
+	if _, err := r.apply(killSwitchSettings(pfx("0.0.0.0/0"), pfx("192.168.50.0/24"))); err == nil {
+		t.Fatal("apply reported no error for a change that failed")
+	}
+	if dev.isClosed() {
+		t.Fatal("a failed change closed the interface: the kill switch is gone")
+	}
+	r.mu.Lock()
+	cur, held, applied := r.dev, r.held, r.applied
+	r.mu.Unlock()
+	if cur != tunDevice(dev) || held == nil {
+		t.Fatal("a failed change dropped the interface")
+	}
+	if !sameSettings(applied, first) {
+		t.Fatalf("after a failed change the client thinks %v is in place, want %v", applied, first)
+	}
+	// The same change is tried again, not skipped as done.
+	second := killSwitchSettings(pfx("0.0.0.0/0"), pfx("192.168.50.0/24"))
+	if _, err := r.apply(second); err != nil {
+		t.Fatal(err)
+	}
+	if !sameSettings(dev.last(), second) {
+		t.Fatalf("the retried change was not put in place: %v", dev.last())
+	}
+	if len(o.opened()) != 1 {
+		t.Fatalf("%d interfaces were opened, want 1", len(o.opened()))
+	}
+}
+
+// An interface that apply has only just created and cannot configure is
+// closed again: it was never a working kill switch, and keeping it would
+// leave an interface with no settings behind.
+func TestApplyFailureClosesANewInterface(t *testing.T) {
+	o := &fakeOpener{next: func(d *fakeTUN) { d.failNext = true }}
+	r := &clientRunner{openTUN: o.open, log: slog.New(slog.DiscardHandler)}
+	defer r.close()
+	if _, err := r.apply(killSwitchSettings(pfx("0.0.0.0/0"))); err == nil {
+		t.Fatal("apply reported no error for a change that failed")
+	}
+	if !o.opened()[0].isClosed() {
+		t.Fatal("the interface that could not be configured was left open")
+	}
+	r.mu.Lock()
+	cur, held := r.dev, r.held
+	r.mu.Unlock()
+	if cur != nil || held != nil {
+		t.Fatal("the client still holds an interface it closed")
+	}
+}
+
+// routeSession is a session whose routes the test changes.
+type routeSession struct {
+	*fakeSession
+	mu     sync.Mutex
+	routes []netip.Prefix
+}
+
+func (s *routeSession) Params() tunnel.Params {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.params
+	p.Routes = s.routes
+	return p
+}
+
+// When the server's new routes cannot be put in place during a session,
+// the old ones stay and the new ones are tried again, rather than given up
+// until the server changes them once more.
+func TestFollowRetriesRoutesThatFailed(t *testing.T) {
+	o := &fakeOpener{}
+	r := &clientRunner{openTUN: o.open, log: slog.New(slog.DiscardHandler),
+		dialer: &tunnel.Dialer{}, statePath: filepath.Join(t.TempDir(), "client.state.json")}
+	defer r.close()
+	s := &routeSession{fakeSession: newFakeSession(), routes: []netip.Prefix{pfx("10.0.0.0/8")}}
+	start := s.Params()
+	if _, err := r.apply(r.settings(start, netip.Addr{})); err != nil {
+		t.Fatal(err)
+	}
+	dev := o.opened()[0]
+	dev.mu.Lock()
+	dev.failAll = true
+	dev.mu.Unlock()
+
+	ctx, cancel := contextWithTimeout(t, 10*time.Second)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.follow(ctx, s, start)
+	}()
+	defer func() { cancel(); <-done }()
+
+	s.mu.Lock()
+	s.routes = []netip.Prefix{pfx("10.0.0.0/8"), pfx("172.16.0.0/12")}
+	s.mu.Unlock()
+	time.Sleep(500 * time.Millisecond) // a few failed tries
+	if dev.isClosed() {
+		t.Fatal("routes that could not be applied closed the interface")
+	}
+	dev.mu.Lock()
+	dev.failAll = false
+	dev.mu.Unlock()
+	want := r.settings(s.Params(), netip.Addr{})
+	for deadline := time.Now().Add(5 * time.Second); !sameSettings(dev.last(), want); {
+		if time.Now().After(deadline) {
+			t.Fatalf("the new routes were never put in place once that worked again: %v", dev.last())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func contextWithTimeout(t *testing.T, d time.Duration) (context.Context, context.CancelFunc) {
+	t.Helper()
+	return context.WithTimeout(context.Background(), d)
+}

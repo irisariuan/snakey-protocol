@@ -503,6 +503,89 @@ func TestWSBatchReadDoesNotWait(t *testing.T) {
 	}
 }
 
+// The very first packets of a session are one TLS record each, also
+// at full size with the most padding, from either end: nothing has
+// been written to the inner session before them (a server that takes
+// no updates gets no notice first). Go's TLS would cut the first
+// record at about 1.2 KiB.
+func TestWSFirstPacketsAreOneRecordEach(t *testing.T) {
+	policy := shape.Default
+	s, rec, frames := writerAndOldReader(t, policy)
+	const total = 12
+	for i := range total {
+		if _, err := s.WritePacket(testkit.UDP4(clientAddr, lanHost, tunnel.DefaultMTU, uint32(i+1))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range total {
+		select {
+		case f := <-frames:
+			if f.typ != framePadded || len(f.body) != tunnel.DefaultMTU || testkit.Tag(f.body) != uint32(i+1) {
+				t.Fatalf("frame %d: type %d, %d bytes, tag %d", i, f.typ, len(f.body), testkit.Tag(f.body))
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("frame %d did not arrive", i)
+		}
+	}
+	rec.mu.Lock()
+	sizes := append([]int(nil), rec.sizes...)
+	rec.mu.Unlock()
+	if len(sizes) != total {
+		t.Fatalf("%d packets left as %d TLS records: %v", total, len(sizes), sizes)
+	}
+	const recordOverhead = 5 + 1 + 16
+	lo := recordOverhead + frameHeader + 2 + tunnel.DefaultMTU
+	for i, n := range sizes {
+		if n < lo || n > lo+policy.MaxPad {
+			t.Fatalf("record %d is %d bytes: not one padded packet (%d to %d)", i, n, lo, lo+policy.MaxPad)
+		}
+	}
+}
+
+// The server's configuration cuts nothing either: its first write of
+// 4 KiB is one record.
+func TestWSServerWritesOneRecordPerWrite(t *testing.T) {
+	serverID, serverPin := testkit.Identity(t, "server")
+	clientID, clientPin := testkit.Identity(t, "phone")
+	allow, err := auth.NewAllowList([]auth.Device{{Name: "phone", Pin: clientPin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	conf, err := clientInner(&tunnel.Dialer{Identity: clientID, ServerPin: serverPin}, "snakey")
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := tls.Client(a, conf)
+	got := make(chan int, 1)
+	go func() {
+		buf := make([]byte, 8192)
+		n, _ := io.ReadFull(client, buf[:4096])
+		got <- n
+	}()
+	rec := &writeSizes{Conn: b}
+	server := tls.Server(rec, serverInner(&tunnel.Endpoint{Identity: serverID, Allow: allow}))
+	if err := server.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	rec.mu.Lock()
+	rec.on = true
+	rec.mu.Unlock()
+	if _, err := server.Write(make([]byte, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	if n := <-got; n != 4096 {
+		t.Fatalf("the client read %d bytes", n)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.sizes) != 1 || rec.sizes[0] != 4096+5+1+16 {
+		t.Fatalf("one write of 4096 bytes left as records of %v bytes", rec.sizes)
+	}
+}
+
 // writeSizes notes the size of every write to a connection once on is
 // set: under a tls.Conn that is one TLS record per write.
 type writeSizes struct {
@@ -552,7 +635,7 @@ func writerAndOldReader(t *testing.T, policy shape.Policy) (*session, *writeSize
 			return
 		}
 		defer c.Close()
-		tc := tls.Server(c, auth.ServerTLS(serverID, allow, ALPN))
+		tc := tls.Server(c, serverInner(&tunnel.Endpoint{Identity: serverID, Allow: allow}))
 		buf := make([]byte, maxFrameBody)
 		for {
 			typ, body, err := readFrame(tc, buf)
@@ -566,7 +649,7 @@ func writerAndOldReader(t *testing.T, policy shape.Policy) (*session, *writeSize
 	if err != nil {
 		t.Fatal(err)
 	}
-	conf, err := auth.ClientTLS(clientID, serverPin, "snakey", ALPN)
+	conf, err := clientInner(&tunnel.Dialer{Identity: clientID, ServerPin: serverPin}, "snakey")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -590,9 +673,6 @@ func writerAndOldReader(t *testing.T, policy shape.Policy) (*session, *writeSize
 func TestWSBatchKeepsShapedStart(t *testing.T) {
 	policy := shape.Policy{Packets: 10, MaxPad: 300}
 	s, rec, frames := writerAndOldReader(t, policy)
-	// Packets small enough that a padded one always fits the first
-	// TLS records, which Go keeps to one TCP segment each (crypto/tls
-	// maxPayloadSizeForWrite).
 	const size, total = 300, 64
 	var want [][]byte
 	for i := range total {

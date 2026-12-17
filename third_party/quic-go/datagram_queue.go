@@ -13,7 +13,8 @@ import (
 
 const (
 	maxDatagramSendQueueLen = 32
-	maxDatagramRcvQueueLen  = 128
+	// SNAKEY PATCH: stock quic-go has 128. See SNAKEY-PATCH.md.
+	maxDatagramRcvQueueLen = 512
 )
 
 type datagramQueue struct {
@@ -141,6 +142,7 @@ func (h *datagramQueue) Receive(ctx context.Context) ([]byte, error) {
 		h.rcvMx.Lock()
 		if len(h.rcvQueue) > 0 {
 			data := h.rcvQueue[0]
+			h.rcvQueue[0] = nil // SNAKEY PATCH: the array must not keep a datagram that was handed out
 			h.rcvQueue = h.rcvQueue[1:]
 			h.rcvMx.Unlock()
 			return data, nil

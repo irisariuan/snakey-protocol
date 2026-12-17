@@ -535,15 +535,13 @@ func (s *clientSession) receive(pkt []byte, skip *keys) bool {
 		s.heard(time.Now().UnixNano())
 		if len(pt) > 0 && pt[0] == 0 {
 			s.fromServer(pt)
-		} else if l := ipLen(pt); l > 0 {
-			*bp = pt[:l]
-			select {
-			case s.in <- bp:
-				return true
-			default:
-			}
+			bufs.Put(bp)
+			return true
 		}
-		bufs.Put(bp)
+		// Waits for room like the batch path: a packet under the
+		// previous keys (late, just after a rekey) is not lost to a
+		// full queue while one under the current keys would wait.
+		queueWait(s.in, s.done, bp, pt)
 		return true
 	}
 	return false

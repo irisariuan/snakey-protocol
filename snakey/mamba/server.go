@@ -149,7 +149,8 @@ func (s *Server) Addr() net.Addr { return s.socks[0].conn.LocalAddr() }
 func (s *Server) Offload() (tx, rx bool) { return s.socks[0].offloading() }
 
 // Dropped counts packets the server threw away without answering,
-// including data packets a session had no room for in its queue.
+// including data packets a session had no room for in its queue and
+// those still in its queue when it ended.
 func (s *Server) Dropped() uint64 { return s.dropped.Load() }
 
 // Close stops the server and ends its sessions. The sessions end first,
@@ -1142,8 +1143,31 @@ func (ss *serverSession) Close() error {
 		ss.upMu.Lock()
 		ss.upMu.Unlock() //nolint:staticcheck // a barrier, nothing to guard
 		ss.srv.remove(ss)
+		ss.drain()
 	})
 	return nil
+}
+
+// drain empties the queue of a session that ended: its packets were
+// received but will never be delivered, so they count as dropped. It
+// runs after the session is off the server's lists. A packet can still
+// be queued after it (the rest of a batch that held the session, or a
+// handshake's early packet): such packets are not counted and their
+// buffers go to the garbage collector, not the pool.
+func (ss *serverSession) drain() {
+	var n uint64
+	for {
+		select {
+		case bp := <-ss.in:
+			bufs.Put(bp)
+			n++
+		default:
+			if n > 0 {
+				ss.srv.dropped.Add(n)
+			}
+			return
+		}
+	}
 }
 
 // ack notes that the client has the parameters of update rev.

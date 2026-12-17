@@ -363,6 +363,11 @@ const UpdateTries = 5
 
 var updateRetry = time.Second
 
+// noticeWait is how long after a handshake a server waits for the
+// client's notice that it takes updates before it treats the client as one
+// that does not (see serverSession.Update).
+var noticeWait = 5 * time.Second
+
 func updateMessage(rev uint64, body []byte) []byte {
 	b := make([]byte, 0, 12+len(body))
 	b = append(b, 0, 'u')

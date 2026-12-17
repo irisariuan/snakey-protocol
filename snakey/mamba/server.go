@@ -337,7 +337,8 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	fresh := ss == nil
 	if fresh {
 		ss = &serverSession{srv: s, key: pub, dev: dev, mtu: p.MTU,
-			in: make(chan *[]byte, queueLen), done: make(chan struct{})}
+			in: make(chan *[]byte, queueLen), done: make(chan struct{}),
+			noticed: make(chan struct{})}
 		ss.params.Store(p)
 		if s.cfg.Passthrough {
 			ss.cls = passthru.New()
@@ -352,10 +353,14 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	ss.sock.Store(sock)
 	s.byAddr[from] = ss
 	// The client says again after this handshake whether it understands
-	// passthrough packets and updates. Message 2 carries the current
-	// parameters, so an update still waiting for its answer is done.
+	// passthrough packets. That it takes updates is kept: the session
+	// lives on only for the same key, device and network, and forgetting
+	// it until the client's notice arrives would cut the session if the
+	// server's settings changed in that round trip (see Update). Message
+	// 2 carries the current parameters, so an update still waiting for
+	// its answer is done.
 	ss.peerRx.Store(false)
-	ss.peerUpdates.Store(false)
+	ss.hsAt.Store(time.Now().UnixNano())
 	if !fresh {
 		ss.params.Store(p)
 		ss.acked.Store(ss.rev.Load())
@@ -430,9 +435,15 @@ type serverSession struct {
 	mtu    int // params.MTU, which never changes within a session
 
 	// Updates (see Update): rev numbers them, acked is the newest the
-	// client confirmed, peerUpdates says the client takes them.
+	// client confirmed, peerUpdates says the client takes them (it never
+	// goes back to false), noticed is closed when it turns true, and
+	// hsAt is when the last handshake was answered.
 	rev, acked  atomic.Uint64
 	peerUpdates atomic.Bool
+	noticed     chan struct{}
+	noticeOnce  sync.Once
+	hsAt        atomic.Int64
+	noBye       atomic.Bool // the client said goodbye: none needed back
 
 	to             atomic.Pointer[netip.AddrPort]
 	src            atomic.Pointer[local] // address the client sends to
@@ -673,10 +684,12 @@ func (ss *serverSession) Peer() string          { return ss.dev.Name }
 func (ss *serverSession) Underlay() netip.Addr  { return ss.addr().Addr() }
 func (ss *serverSession) Close() error {
 	ss.closeOnce.Do(func() {
-		if ss.peerUpdates.Load() {
-			// A client that takes updates also understands this: it
-			// connects again at once instead of after its next
-			// unanswered packets.
+		if !ss.noBye.Load() {
+			// A client that takes updates connects again at once
+			// instead of after its next unanswered packets. It is sent
+			// even if the client has not said so yet (its notice may
+			// be lost or still on its way): clients that do not know
+			// it drop it, as it is not an IP packet.
 			ss.sendControl(serverBye)
 			ss.sendControl(serverBye)
 		}
@@ -694,6 +707,10 @@ func (ss *serverSession) control(pt []byte) bool {
 		ss.peerRx.Store(true)
 	case isUpdatesNotice(pt):
 		ss.peerUpdates.Store(true)
+		ss.noticeOnce.Do(func() { close(ss.noticed) })
+	case isBye(pt):
+		ss.noBye.Store(true)
+		return true
 	default:
 		if rev, ok := parseUpdateAck(pt); ok {
 			for {
@@ -704,15 +721,23 @@ func (ss *serverSession) control(pt []byte) bool {
 			}
 		}
 	}
-	return isBye(pt)
+	return false
 }
 
 // Update sends the client new parameters in an update message, sent
 // again every second until the client confirms it. A client that does not
 // confirm within UpdateTries seconds is cut off (it then runs a new
 // handshake, whose message 2 carries the new parameters).
+//
+// Within noticeWait of a handshake, a client that has not yet said it
+// takes updates may still be about to: its notice is one round trip
+// behind message 2. The update then waits for the notice, and the session
+// is cut only if none comes within noticeWait.
 func (ss *serverSession) Update(p tunnel.Params) bool {
-	if !ss.peerUpdates.Load() || !tunnel.SameNetwork(ss.params.Load(), p) {
+	if !tunnel.SameNetwork(ss.params.Load(), p) {
+		return false
+	}
+	if !ss.peerUpdates.Load() && !ss.awaitingNotice() {
 		return false
 	}
 	select {
@@ -729,24 +754,56 @@ func (ss *serverSession) Update(p tunnel.Params) bool {
 	ss.params.Store(p)
 	rev := ss.rev.Add(1)
 	msg := updateMessage(rev, body)
-	go func() {
-		t := time.NewTicker(updateRetry)
-		defer t.Stop()
-		for try := 0; try < UpdateTries; try++ {
-			if ss.acked.Load() >= rev || ss.rev.Load() != rev {
-				return // confirmed, or a newer update took over
-			}
-			ss.sendControl(msg)
-			select {
-			case <-ss.done:
-				return
-			case <-t.C:
-			}
-		}
-		if ss.acked.Load() < rev && ss.rev.Load() == rev {
-			ss.srv.ep.Logger().Info("mamba: client did not confirm an update, cutting it off", "device", ss.dev.Name)
-			ss.Close()
-		}
-	}()
+	go ss.sendUpdate(rev, msg)
 	return true
+}
+
+// awaitingNotice reports whether the last handshake is recent enough that
+// the client's notice that it takes updates may still come.
+func (ss *serverSession) awaitingNotice() bool {
+	return time.Since(time.Unix(0, ss.hsAt.Load())) < noticeWait
+}
+
+// sendUpdate sends update rev until the client confirms it, a newer
+// update or a handshake takes over, or the client is cut off.
+func (ss *serverSession) sendUpdate(rev uint64, msg []byte) {
+	done := func() bool { return ss.acked.Load() >= rev || ss.rev.Load() != rev }
+	if !ss.peerUpdates.Load() {
+		wait := time.NewTimer(noticeWait - time.Since(time.Unix(0, ss.hsAt.Load())))
+		select {
+		case <-ss.noticed:
+			wait.Stop()
+		case <-ss.done:
+			wait.Stop()
+			return
+		case <-wait.C:
+			// A handshake in the meantime may have carried the new
+			// parameters (done), or opened a new wait for the notice.
+			if done() {
+				return
+			}
+			if !ss.peerUpdates.Load() {
+				ss.srv.ep.Logger().Info("mamba: client did not say it takes updates, cutting it off", "device", ss.dev.Name)
+				ss.Close()
+				return
+			}
+		}
+	}
+	t := time.NewTicker(updateRetry)
+	defer t.Stop()
+	for try := 0; try < UpdateTries; try++ {
+		if done() {
+			return // confirmed, or a newer update took over
+		}
+		ss.sendControl(msg)
+		select {
+		case <-ss.done:
+			return
+		case <-t.C:
+		}
+	}
+	if !done() {
+		ss.srv.ep.Logger().Info("mamba: client did not confirm an update, cutting it off", "device", ss.dev.Name)
+		ss.Close()
+	}
 }

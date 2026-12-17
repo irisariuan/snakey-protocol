@@ -105,6 +105,13 @@ type session struct {
 	closeOnce sync.Once
 	closed    chan struct{}
 	closeFn   func()
+	// writeFailed is set by the first write that fails, which starts
+	// the close.
+	writeFailed atomic.Bool
+	// endErr is why the session ended, if it ended itself (fail).
+	// A pointer, not an atomic.Value, which panics when reasons of
+	// different concrete types meet.
+	endErr atomic.Pointer[error]
 }
 
 func newSession(tc *tls.Conn, p tunnel.Params, peer string, policy shape.Policy, closeFn func()) *session {
@@ -266,7 +273,7 @@ func (s *session) next(dst []byte) (int, error) {
 			return 0, nil
 		}
 		if !tunnel.SameNetwork(s.params.Load(), p) {
-			s.Close()
+			s.fail(tunnel.ErrParamsChanged)
 			s.rerr = tunnel.ErrParamsChanged
 			return 0, s.rerr
 		}
@@ -283,7 +290,7 @@ func (s *session) WritePacket(b []byte) ([]byte, error) {
 	}
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	return nil, s.writeOneLocked(b)
+	return nil, s.writeErr(s.writeOneLocked(b))
 }
 
 // writeOneLocked sends one packet as one frame in its own TLS record,
@@ -306,6 +313,10 @@ func (s *session) writeOneLocked(b []byte) error {
 func (s *session) WritePackets(pkts [][]byte) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
+	return s.writeErr(s.writePacketsLocked(pkts))
+}
+
+func (s *session) writePacketsLocked(pkts [][]byte) error {
 	if s.bbuf == nil {
 		s.bbuf = make([]byte, 0, batchBytes+frameHeader+s.mtu)
 	}
@@ -315,8 +326,7 @@ func (s *session) WritePackets(pkts [][]byte) error {
 		if len(buf) == 0 {
 			return nil
 		}
-		s.tls.SetWriteDeadline(time.Now().Add(idleTimeout))
-		_, err := s.tls.Write(buf)
+		err := s.writeBytesLocked(buf)
 		buf = buf[:0]
 		wrote = true
 		return err
@@ -358,11 +368,34 @@ func (s *session) writeLocked(typ byte, body []byte, pad int) error {
 	if err != nil {
 		return err
 	}
-	s.tls.SetWriteDeadline(time.Now().Add(idleTimeout))
-	if _, err := s.tls.Write(buf); err != nil {
+	if err := s.writeBytesLocked(buf); err != nil {
 		return err
 	}
 	s.lastSent.Store(time.Now().UnixNano())
+	return nil
+}
+
+// writeBytesLocked writes to the inner TLS session. A write that fails
+// ends the session at once: TLS refuses every later write after a
+// failed one, while reads would go on for as long as the peer sends,
+// so the session would look alive and lose every packet it is given
+// until the next keepalive found out.
+//
+// The close runs on its own goroutine, because the caller holds the
+// write lock and a close can take seconds: TLS also fails a write when
+// the reader met a bad record, with the WebSocket still open, and
+// closing that waits for the peer's answer.
+func (s *session) writeBytesLocked(buf []byte) error {
+	s.tls.SetWriteDeadline(time.Now().Add(idleTimeout))
+	if _, err := s.tls.Write(buf); err != nil {
+		// Only the first failure starts the close: the router keeps
+		// writing until the reader has ended, and each of those writes
+		// fails too.
+		if s.writeFailed.CompareAndSwap(false, true) {
+			go s.Close()
+		}
+		return err
+	}
 	return nil
 }
 
@@ -386,6 +419,31 @@ func (s *session) keepalive() {
 			return
 		}
 	}
+}
+
+// fail ends the session with err as the reason: writes that fail because
+// of it return err, so a caller that first sees the end on the write side
+// (tunnel.Pump takes whichever side fails first) learns the same reason
+// as the reader, such as tunnel.ErrParamsChanged.
+func (s *session) fail(err error) {
+	s.endErr.CompareAndSwap(nil, &err)
+	s.Close()
+}
+
+// writeErr turns a write error that came from the session ending itself
+// into the reason it ended. Other errors are returned as they are.
+func (s *session) writeErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	select {
+	case <-s.closed:
+		if reason := s.endErr.Load(); reason != nil {
+			return *reason
+		}
+	default:
+	}
+	return err
 }
 
 func (s *session) Close() error {

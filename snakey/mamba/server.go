@@ -1191,7 +1191,11 @@ func (ss *serverSession) ack(rev uint64) {
 func (ss *serverSession) control(k *keys, pt []byte) bool {
 	switch {
 	case isRxNotice(pt):
-		k.peerRx.Store(true)
+		// peerRx sits with what the hot path only reads: write it once,
+		// so a client repeating the notice cannot keep taking that line.
+		if !k.peerRx.Load() {
+			k.peerRx.Store(true)
+		}
 	case isUpdatesNotice(pt):
 		ss.peerUpdates.Store(true)
 		ss.noticeOnce.Do(func() { close(ss.noticed) })

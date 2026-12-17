@@ -369,10 +369,15 @@ func (s *session) writeLocked(typ byte, body []byte, pad int) error {
 // failed one, while reads would go on for as long as the peer sends,
 // so the session would look alive and lose every packet it is given
 // until the next keepalive found out.
+//
+// The close runs on its own goroutine, because the caller holds the
+// write lock and a close can take seconds: TLS also fails a write when
+// the reader met a bad record, with the WebSocket still open, and
+// closing that waits for the peer's answer.
 func (s *session) writeBytesLocked(buf []byte) error {
 	s.tls.SetWriteDeadline(time.Now().Add(idleTimeout))
 	if _, err := s.tls.Write(buf); err != nil {
-		s.Close()
+		go s.Close()
 		return err
 	}
 	return nil

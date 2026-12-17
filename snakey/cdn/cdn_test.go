@@ -503,10 +503,20 @@ func TestWSBatchReadDoesNotWait(t *testing.T) {
 	}
 }
 
-// failingConn refuses every write once broken is set.
+// failingConn refuses every write once broken is set. Its Close waits
+// for release when that is set: a link whose close takes its time, as
+// the close of a WebSocket can.
 type failingConn struct {
 	net.Conn
-	broken atomic.Bool
+	broken  atomic.Bool
+	release chan struct{}
+}
+
+func (c *failingConn) Close() error {
+	if c.release != nil {
+		<-c.release
+	}
+	return c.Conn.Close()
 }
 
 func (c *failingConn) Write(b []byte) (int, error) {
@@ -567,13 +577,15 @@ func writeErrorEndsSession(t *testing.T, write func(*session, func() []byte) err
 	if err != nil {
 		t.Fatal(err)
 	}
-	link := &failingConn{Conn: a}
+	link := &failingConn{Conn: a, release: make(chan struct{})}
+	releaseLink := sync.OnceFunc(func() { close(link.release) })
 	tc := tls.Client(link, conf)
 	if err := tc.Handshake(); err != nil {
 		t.Fatal(err)
 	}
 	s := newSession(tc, tunnel.Params{MTU: tunnel.DefaultMTU}, "test", shape.Off, nil)
 	defer s.Close()
+	defer releaseLink()
 	readErr := make(chan error, 1)
 	go func() {
 		buf := make([]byte, tunnel.MaxMTU)
@@ -594,9 +606,25 @@ func writeErrorEndsSession(t *testing.T, write func(*session, func() []byte) err
 	case <-time.After(50 * time.Millisecond):
 	}
 	link.broken.Store(true)
-	if err := write(s, pkt); err == nil {
-		t.Fatal("a write on a broken link reported no error")
+	// The link's close is held until releaseLink: neither the write
+	// that fails nor a writer after it may wait for it.
+	wrote := make(chan error, 2)
+	go func() { wrote <- write(s, pkt) }()
+	go func() {
+		_, err := s.WritePacket(pkt())
+		wrote <- err
+	}()
+	for range 2 {
+		select {
+		case err := <-wrote:
+			if err == nil {
+				t.Fatal("a write on a broken link reported no error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("a write on a broken link waited for the link to close")
+		}
 	}
+	releaseLink()
 	select {
 	case <-readErr:
 	case <-time.After(2 * time.Second):

@@ -1,6 +1,7 @@
 package mamba
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -224,7 +225,7 @@ func (s *Server) readLoop(sock *udpSock) {
 					if ipLen(sl.pt) > 0 {
 						queue(ss.in, sl.bp, sl.pt)
 					} else {
-						bye := ss.control(sl.pt)
+						bye := ss.control(sl.k, sl.pt)
 						bufs.Put(sl.bp)
 						if bye {
 							ss.Close()
@@ -323,6 +324,13 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		return
 	}
 	s.lastTS[pub] = ts
+	// The newest update the parameters below can carry: read before
+	// them, so an update made in between is not counted as carried.
+	revOf := s.byKey[pub]
+	var rev uint64
+	if revOf != nil {
+		rev = revOf.rev.Load()
+	}
 	s.mu.Unlock()
 	p, ok := s.ep.Params(dev)
 	if !ok {
@@ -385,17 +393,45 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	ss.sock.Store(sock)
 	s.byAddr[from] = ss
 	// The client says again after this handshake whether it understands
-	// passthrough packets. That it takes updates is kept: the session
-	// lives on only for the same key, device and network, and forgetting
-	// it until the client's notice arrives would cut the session if the
-	// server's settings changed in that round trip (see Update). Message
-	// 2 carries the current parameters, so an update still waiting for
-	// its answer is done.
-	ss.peerRx.Store(false)
+	// passthrough packets: that is kept with the new keys (keys.peerRx),
+	// so it starts over only once the client takes them. A message 1
+	// from a try the client already gave up on (it finished with an
+	// earlier one) changes nothing the client relies on. That it takes
+	// updates is kept: the session lives on only for the same key, device
+	// and network, and forgetting it until the client's notice arrives
+	// would cut the session if the server's settings changed in that round
+	// trip (see Update). Message 2 carries the current parameters, so an
+	// update still waiting for its answer is done once the client takes
+	// these keys (see accepted), not before.
 	ss.hsAt.Store(monoNow())
 	if !fresh {
 		ss.params.Store(p)
-		ss.acked.Store(ss.rev.Load())
+		if ss == revOf {
+			k.rev = rev
+		}
+	}
+	// The IP packet in message 1, unless it is old enough to be a replay
+	// from before a restart. Each try of message 1 carries the same
+	// packet, so one equal to the last passed on is a retry's copy.
+	var early []byte
+	if e := payload[msg1Header:]; len(e) > 0 {
+		age := time.Since(time.Unix(0, int64(ts)))
+		if l := ipLen(e); l > 0 && age < s.fresh && age > -s.fresh {
+			early = e[:l]
+		}
+	}
+	if early != nil {
+		// Tries of one dial are retryAfter apart by the client's clock
+		// (their timestamps), allowing one lost try in between; a later
+		// dial may well send the same packet again (an app's
+		// retransmission) and that one is passed on.
+		retry := bytes.Equal(early, ss.lastEarly) && ts-ss.lastEarlyTS < uint64(3*retryAfter)
+		ss.lastEarlyTS = ts
+		if retry {
+			early = nil
+		} else {
+			ss.lastEarly = append(ss.lastEarly[:0], early...)
+		}
 	}
 	// The new keys are used for sending only once the client shows it
 	// has them, so a lost message 2 does not cut the tunnel. The keys of
@@ -419,16 +455,8 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	s.mu.Unlock()
 
 	ss.write([][]byte{out})
-
-	// The IP packet in message 1, unless it is old enough to be a
-	// replay from before a restart.
-	if early := payload[msg1Header:]; len(early) > 0 {
-		age := time.Since(time.Unix(0, int64(ts)))
-		if age < s.fresh && age > -s.fresh {
-			if l := ipLen(early); l > 0 {
-				ss.deliver(early[:l])
-			}
-		}
+	if early != nil {
+		ss.deliver(early)
 	}
 	if fresh {
 		s.ep.Logger().Info("mamba session", "device", dev.Name, "from", from.String())
@@ -507,7 +535,11 @@ type serverSession struct {
 	lastSend  atomic.Int64
 	lastRecv  atomic.Int64
 	cls       *passthru.Classifier // nil unless passthrough is on
-	peerRx    atomic.Bool          // the client understands passthrough
+
+	// The IP packet last passed on from a message 1, and the timestamp
+	// of the last message 1 that carried it; guarded by srv.mu.
+	lastEarly   []byte
+	lastEarlyTS uint64
 
 	in        chan *[]byte
 	done      chan struct{}
@@ -574,7 +606,7 @@ func (ss *serverSession) receive(pkt []byte) bool {
 		if ipLen(pt) > 0 {
 			queue(ss.in, bp, pt)
 		} else {
-			bye := ss.control(pt)
+			bye := ss.control(k, pt)
 			bufs.Put(bp)
 			if bye {
 				ss.Close()
@@ -623,6 +655,8 @@ func (ss *serverSession) promote(p *pendingKeys, k *keys) {
 	}
 	ss.old.Store(ss.cur.Load())
 	ss.cur.Store(k)
+	// The client has the parameters message 2 carried.
+	ss.ack(k.rev)
 	// Fails only if a handshake replaced p since the check above (it
 	// runs under s.mu, not this lock). k stays current, which is right
 	// (the client showed it has k), and the new pend stays as it is.
@@ -658,7 +692,7 @@ func (ss *serverSession) send(pt []byte) error {
 	if len(pt) > 0 {
 		if seq := ss.sent.Add(1) - 1; pol.Active(seq) {
 			pt = append(slices.Clip(pt), make([]byte, pol.PadLen(len(pt), ss.mtu))...)
-		} else if ss.cls != nil && ss.peerRx.Load() {
+		} else if ss.cls != nil && k.peerRx.Load() {
 			split = ss.cls.Split(pt)
 		}
 	}
@@ -744,7 +778,7 @@ func (ss *serverSession) WritePackets(pkts [][]byte) error {
 	}
 	pol := ss.srv.ep.Shape
 	var splits []int
-	if ss.cls != nil && ss.peerRx.Load() {
+	if ss.cls != nil && k.peerRx.Load() {
 		splits = make([]int, len(pkts))
 	}
 	for i, pt := range pkts {
@@ -838,12 +872,22 @@ func (ss *serverSession) Close() error {
 	return nil
 }
 
-// control handles a control message from the client and reports whether
-// it was a goodbye.
-func (ss *serverSession) control(pt []byte) bool {
+// ack notes that the client has the parameters of update rev.
+func (ss *serverSession) ack(rev uint64) {
+	for {
+		cur := ss.acked.Load()
+		if rev <= cur || ss.acked.CompareAndSwap(cur, rev) {
+			return
+		}
+	}
+}
+
+// control handles a control message from the client, which came under
+// keys k, and reports whether it was a goodbye.
+func (ss *serverSession) control(k *keys, pt []byte) bool {
 	switch {
 	case isRxNotice(pt):
-		ss.peerRx.Store(true)
+		k.peerRx.Store(true)
 	case isUpdatesNotice(pt):
 		ss.peerUpdates.Store(true)
 		ss.noticeOnce.Do(func() { close(ss.noticed) })
@@ -852,12 +896,7 @@ func (ss *serverSession) control(pt []byte) bool {
 		return true
 	default:
 		if rev, ok := parseUpdateAck(pt); ok {
-			for {
-				cur := ss.acked.Load()
-				if rev <= cur || ss.acked.CompareAndSwap(cur, rev) {
-					break
-				}
-			}
+			ss.ack(rev)
 		}
 	}
 	return false
@@ -907,25 +946,28 @@ func (ss *serverSession) awaitingNotice() bool {
 // update or a handshake takes over, or the client is cut off.
 func (ss *serverSession) sendUpdate(rev uint64, msg []byte) {
 	done := func() bool { return ss.acked.Load() >= rev || ss.rev.Load() != rev }
-	if !ss.peerUpdates.Load() {
+	for !ss.peerUpdates.Load() {
 		wait := time.NewTimer(noticeWait - sinceMono(ss.hsAt.Load()))
 		select {
 		case <-ss.noticed:
 			wait.Stop()
+			continue
 		case <-ss.done:
 			wait.Stop()
 			return
 		case <-wait.C:
-			// A handshake in the meantime may have carried the new
-			// parameters (done), or opened a new wait for the notice.
-			if done() {
-				return
-			}
-			if !ss.peerUpdates.Load() {
-				ss.srv.ep.Logger().Info("mamba: client did not say it takes updates, cutting it off", "device", ss.dev.Name)
-				ss.Close()
-				return
-			}
+		}
+		// A handshake in the meantime may have carried the new
+		// parameters (done once the client took its keys), or opened a
+		// new wait for the notice: its message 2 is one round trip
+		// from that, so the wait starts over from it.
+		if done() {
+			return
+		}
+		if !ss.peerUpdates.Load() && !ss.awaitingNotice() {
+			ss.srv.ep.Logger().Info("mamba: client did not say it takes updates, cutting it off", "device", ss.dev.Name)
+			ss.Close()
+			return
 		}
 	}
 	t := time.NewTicker(updateRetry)

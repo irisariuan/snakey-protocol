@@ -421,12 +421,15 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		}
 	}
 	if early != nil {
-		now := time.Now().UnixNano()
-		if bytes.Equal(early, ss.lastEarly) && time.Duration(now-ss.lastEarlyAt) < s.fresh {
+		// Tries of one dial are retryAfter apart by the client's clock
+		// (their timestamps); a later dial may well send the same packet
+		// again (an app's retransmission) and that one is passed on.
+		retry := bytes.Equal(early, ss.lastEarly) && ts-ss.lastEarlyTS <= uint64(2*retryAfter)
+		ss.lastEarlyTS = ts
+		if retry {
 			early = nil
 		} else {
 			ss.lastEarly = append(ss.lastEarly[:0], early...)
-			ss.lastEarlyAt = now
 		}
 	}
 	// The new keys are used for sending only once the client shows it
@@ -531,10 +534,10 @@ type serverSession struct {
 	lastRecv atomic.Int64
 	cls      *passthru.Classifier // nil unless passthrough is on
 
-	// The IP packet last passed on from a message 1, and when (unix
-	// nanoseconds); guarded by srv.mu.
+	// The IP packet last passed on from a message 1, and the timestamp
+	// of the last message 1 that carried it; guarded by srv.mu.
 	lastEarly   []byte
-	lastEarlyAt int64
+	lastEarlyTS uint64
 
 	in        chan *[]byte
 	done      chan struct{}
@@ -907,25 +910,28 @@ func (ss *serverSession) awaitingNotice() bool {
 // update or a handshake takes over, or the client is cut off.
 func (ss *serverSession) sendUpdate(rev uint64, msg []byte) {
 	done := func() bool { return ss.acked.Load() >= rev || ss.rev.Load() != rev }
-	if !ss.peerUpdates.Load() {
+	for !ss.peerUpdates.Load() {
 		wait := time.NewTimer(noticeWait - sinceMono(ss.hsAt.Load()))
 		select {
 		case <-ss.noticed:
 			wait.Stop()
+			continue
 		case <-ss.done:
 			wait.Stop()
 			return
 		case <-wait.C:
-			// A handshake in the meantime may have carried the new
-			// parameters (done), or opened a new wait for the notice.
-			if done() {
-				return
-			}
-			if !ss.peerUpdates.Load() {
-				ss.srv.ep.Logger().Info("mamba: client did not say it takes updates, cutting it off", "device", ss.dev.Name)
-				ss.Close()
-				return
-			}
+		}
+		// A handshake in the meantime may have carried the new
+		// parameters (done once the client took its keys), or opened a
+		// new wait for the notice: its message 2 is one round trip
+		// from that, so the wait starts over from it.
+		if done() {
+			return
+		}
+		if !ss.peerUpdates.Load() && !ss.awaitingNotice() {
+			ss.srv.ep.Logger().Info("mamba: client did not say it takes updates, cutting it off", "device", ss.dev.Name)
+			ss.Close()
+			return
 		}
 	}
 	t := time.NewTicker(updateRetry)

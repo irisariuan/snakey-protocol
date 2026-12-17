@@ -51,7 +51,8 @@ server -> client  msg2 = e (32) | payload (params JSON, +16) | mac1 (16)
   the server's clock; an older message 1 still starts a session (a device
   with a wrong clock can still connect) but its packet is dropped. Every
   retry of message 1 carries the same packet, so a packet equal to the last
-  one passed on (within that minute) is a retry's copy and is dropped too.
+  one passed on, in a message 1 at most 2 s newer than the one before, is a
+  retry's copy and is dropped too.
 - A message 1 that arrives after the device already finished with another
   try changes nothing until the device uses its keys: what the device said
   it understands (passthrough) and which updates it confirmed stay as they

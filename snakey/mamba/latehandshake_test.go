@@ -201,3 +201,23 @@ func (ss *serverSession) rxNoticed() bool {
 	k := ss.cur.Load()
 	return k != nil && k.peerRx.Load()
 }
+
+// A later dial that sends the same packet again (an app retransmitting
+// it) has it passed on; only a retry of the same dial is a copy.
+func TestRedialPassesSamePacketAgain(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	early := testkit.UDP4(clientAddr, lanHost, 100, 5)
+	w.dial(t, early)
+	if got := recv(t, w.srvDev.Out); testkit.Tag(got) != 5 {
+		t.Fatalf("tag %d", testkit.Tag(got))
+	}
+	// As if the first dial was more than two retries ago.
+	w.srv.mu.Lock()
+	ss := w.srv.byKey[w.cliPub]
+	ss.lastEarlyTS -= uint64(3 * retryAfter)
+	w.srv.mu.Unlock()
+	w.dial(t, early)
+	if got := recv(t, w.srvDev.Out); testkit.Tag(got) != 5 {
+		t.Fatalf("tag %d", testkit.Tag(got))
+	}
+}

@@ -38,6 +38,7 @@ type Device struct {
 	wlist [][]byte
 
 	cmu     sync.Mutex
+	pmu     sync.Mutex // serializes the routes that keep servers outside the tunnel
 	cleanup map[string]func()
 
 	// What Configure applied last, so the next call can change it in

@@ -10,9 +10,8 @@ import (
 
 const defaultName = "utun"
 
-// Configure applies the settings with ifconfig and route.
-//
-// This file compiles but has not been run on a Mac yet.
+// Configure applies the settings with ifconfig and route. The server pin
+// is tested on a macOS runner (tun_darwin_test.go, CI job tun-macos).
 func (d *Device) Configure(s Settings) error {
 	if err := run("ifconfig", d.name, "mtu", strconv.Itoa(s.MTU), "up"); err != nil {
 		return err
@@ -36,16 +35,12 @@ func (d *Device) Configure(s Settings) error {
 	}
 	routes := splitDefault(append(append([]netip.Prefix(nil), s.Routes...), s.Block...))
 	if covers(routes, s.Keep) {
-		gw, err := currentGateway(s.Keep)
-		if err != nil {
+		// Pin the current route to the server before the tunnel's
+		// routes take over, or the tunnel would try to run inside
+		// itself.
+		if err := d.pin(s.Keep); err != nil {
 			return err
 		}
-		fam := family(s.Keep)
-		if err := run("route", "-n", "add", fam, "-host", s.Keep.String(), gw); err != nil {
-			return err
-		}
-		keep := s.Keep.String()
-		d.addCleanup(keep, func() { run("route", "-n", "delete", fam, "-host", keep) })
 	}
 	for _, r := range routes {
 		if slices.Contains(d.routes, r) {
@@ -62,34 +57,100 @@ func (d *Device) Configure(s Settings) error {
 	}
 	d.addrs = append([]netip.Prefix(nil), s.Addresses...)
 	d.routes = routes
+	if covers(routes, s.Keep) {
+		// A network route the server was left on can be less specific
+		// than one of the tunnel's routes; then it goes into the
+		// tunnel now and needs a host route after all.
+		return d.Protect(s.Keep)
+	}
 	return nil
 }
 
-// Protect makes sure a stays reachable outside the tunnel. See the Linux
-// version; like the rest of this file it has not been run on a Mac yet.
-func (d *Device) Protect(a netip.Addr) error {
+// pin adds a host route for a through the route the system uses for it
+// right now. A route that goes into the tunnel is not used: the system's
+// default route is, as in Protect. Nothing is added when a host route for
+// a is already in place, or when a is on a directly connected network
+// (more specific than the tunnel's split default routes).
+func (d *Device) pin(a netip.Addr) error {
 	a = a.Unmap()
-	out, err := output("route", "-n", "get", family(a), a.String())
+	d.pmu.Lock()
+	defer d.pmu.Unlock()
+	cur, err := routeGet(a, a.String())
 	if err != nil {
 		return err
 	}
-	if !strings.Contains(out, "interface: "+d.name) {
+	if cur.iface == d.name {
+		return d.pinOutsideLocked(a)
+	}
+	if cur.isHost(a) || (cur.gateway == "" && cur.dest != "default") {
 		return nil
 	}
-	gw, err := currentGateway(netip.IPv4Unspecified())
-	if a.Is6() {
-		gw, err = currentGateway(netip.IPv6Unspecified())
-	}
+	return d.addPinLocked(a, cur)
+}
+
+// Protect makes sure a stays reachable outside the tunnel. If the routing
+// table would send it into the tunnel, a host route through the system's
+// own default route is added. It is safe to call often.
+func (d *Device) Protect(a netip.Addr) error {
+	a = a.Unmap()
+	d.pmu.Lock()
+	defer d.pmu.Unlock()
+	cur, err := routeGet(a, a.String())
 	if err != nil {
 		return err
 	}
+	if cur.iface != d.name {
+		return nil
+	}
+	return d.pinOutsideLocked(a)
+}
+
+// pinOutsideLocked pins a to the system's default route. d.pmu is held.
+func (d *Device) pinOutsideLocked(a netip.Addr) error {
+	def, err := d.defaultRoute(a)
+	if err != nil {
+		return err
+	}
+	// A host route for a that leads into the tunnel (left from an older
+	// interface or added by hand) would beat the new one: remove it.
+	run("route", "-n", "delete", family(a), "-host", a.String())
+	return d.addPinLocked(a, def)
+}
+
+// addPinLocked adds the host route for a through r and records how to
+// remove it. d.pmu is held.
+func (d *Device) addPinLocked(a netip.Addr, r routeInfo) error {
 	fam, host := family(a), a.String()
-	run("route", "-n", "delete", fam, "-host", host)
-	if err := run("route", "-n", "add", fam, "-host", host, gw); err != nil {
+	args := []string{"-n", "add", fam, "-host", host}
+	if r.gateway != "" {
+		args = append(args, r.gateway)
+	} else {
+		args = append(args, "-interface", r.iface)
+	}
+	if err := run("route", args...); err != nil {
 		return err
 	}
 	d.addCleanup(host, func() { run("route", "-n", "delete", fam, "-host", host) })
 	return nil
+}
+
+// defaultRoute is the system's own default route for a's family.
+//
+// "route get default" asks for the 0.0.0.0/0 (or ::/0) entry itself: the
+// route program sends the destination with a zero-length netmask, and the
+// kernel then looks up that exact key and mask instead of the longest
+// match (network_cmds route.c getaddr "default"; xnu rtsock.c RTM_GET ->
+// rt_lookup with RTAX_NETMASK -> node_lookup -> rnh_lookup_args). Asking
+// for 0.0.0.0 without the mask would find the tunnel's own 0.0.0.0/1.
+func (d *Device) defaultRoute(a netip.Addr) (routeInfo, error) {
+	r, err := routeGet(a, "default")
+	if err != nil {
+		return routeInfo{}, err
+	}
+	if r.iface == "" || r.iface == d.name {
+		return routeInfo{}, fmt.Errorf("tun: no route to %s outside the tunnel", a)
+	}
+	return r, nil
 }
 
 func family(a netip.Addr) string {
@@ -99,15 +160,53 @@ func family(a netip.Addr) string {
 	return "-inet6"
 }
 
-func currentGateway(a netip.Addr) (string, error) {
-	out, err := output("route", "-n", "get", family(a), a.String())
+// routeInfo is what "route -n get" prints about the route it found.
+type routeInfo struct {
+	dest    string // "default", a network or a host address
+	gateway string // empty when the route has no gateway (RTF_GATEWAY unset)
+	iface   string
+}
+
+// isHost reports whether the route is a host route for a itself.
+func (r routeInfo) isHost(a netip.Addr) bool {
+	host, _, _ := strings.Cut(r.dest, "%")
+	b, err := netip.ParseAddr(host)
+	return err == nil && b.Unmap() == a
+}
+
+// routeGet asks the kernel which route it uses for dst ("default" for the
+// default route itself) in a's family.
+func routeGet(a netip.Addr, dst string) (routeInfo, error) {
+	out, err := output("route", "-n", "get", family(a), dst)
 	if err != nil {
-		return "", err
+		return routeInfo{}, err
 	}
+	r := parseRouteGet(out)
+	if r.iface == "" {
+		return routeInfo{}, fmt.Errorf("tun: no route to %s", dst)
+	}
+	return r, nil
+}
+
+// parseRouteGet reads the lines print_getmsg writes (network_cmds
+// route.c): "destination:", "gateway:" (only for routes with a gateway)
+// and "interface:".
+func parseRouteGet(out string) routeInfo {
+	var r routeInfo
 	for line := range strings.SplitSeq(out, "\n") {
-		if k, v, ok := strings.Cut(strings.TrimSpace(line), ":"); ok && k == "gateway" {
-			return strings.TrimSpace(v), nil
+		k, v, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if !ok {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		switch k {
+		case "destination":
+			r.dest = v
+		case "gateway":
+			r.gateway = v
+		case "interface":
+			r.iface = v
 		}
 	}
-	return "", fmt.Errorf("tun: no gateway to %s", a)
+	return r
 }

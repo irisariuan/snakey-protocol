@@ -67,7 +67,7 @@ func testKeys(t *testing.T) (*keys, *keys) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("no server session")
 	}
-	return &keys{send: k.send}, &keys{recv: ss.sendKeys().recv}
+	return &keys{send: k.send}, &keys{recv: ss.recvKeys().recv}
 }
 
 // relay forwards UDP between a client and a server and counts the

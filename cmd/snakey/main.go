@@ -591,9 +591,15 @@ func withRoutes(p tunnel.Params, routes []netip.Prefix) tunnel.Params {
 	return p
 }
 
+// sameSettings reports whether b changes nothing on an interface that
+// has a. Keep counts: a session over a new underlay address with the same
+// routes still needs Configure to pin that address outside the tunnel
+// (Protect at the dial does it too, but only when its check sees the
+// address going into the tunnel).
 func sameSettings(a, b tun.Settings) bool {
 	return a.MTU == b.MTU && slices.Equal(a.Addresses, b.Addresses) &&
-		slices.Equal(a.Routes, b.Routes) && slices.Equal(a.Block, b.Block)
+		slices.Equal(a.Routes, b.Routes) && slices.Equal(a.Block, b.Block) &&
+		a.Keep == b.Keep
 }
 
 // apply puts settings on the interface, creating it if needed. An

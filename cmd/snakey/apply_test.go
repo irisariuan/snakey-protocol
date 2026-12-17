@@ -324,3 +324,32 @@ func TestFollowCleansUpWhenRoutesGoBack(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// A new session over another server address with the same routes still
+// configures the interface, so that the new address is pinned outside the
+// tunnel.
+func TestApplyNewUnderlaySameRoutes(t *testing.T) {
+	o := &fakeOpener{}
+	r := &clientRunner{openTUN: o.open, log: slog.New(slog.DiscardHandler)}
+	defer r.close()
+	first := killSwitchSettings(pfx("0.0.0.0/0"))
+	first.Keep = netip.MustParseAddr("203.0.113.7")
+	if _, err := r.apply(first); err != nil {
+		t.Fatal(err)
+	}
+	second := first
+	second.Keep = netip.MustParseAddr("198.51.100.9")
+	if _, err := r.apply(second); err != nil {
+		t.Fatal(err)
+	}
+	dev := o.opened()[0]
+	if dev.configured() != 2 || dev.last().Keep != second.Keep {
+		t.Fatalf("the new server address was not put in place: %d configures, last keep %v", dev.configured(), dev.last().Keep)
+	}
+	if _, err := r.apply(second); err != nil {
+		t.Fatal(err)
+	}
+	if dev.configured() != 2 {
+		t.Fatal("the same settings were applied again")
+	}
+}

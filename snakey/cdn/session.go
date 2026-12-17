@@ -34,9 +34,9 @@ const (
 	// batchBytes bounds the frames joined in one write: at most one full
 	// TLS record (2^14 bytes, RFC 8446 section 5.1). TLS cuts a longer
 	// write into records anyway, and each record is one WebSocket
-	// message and one write to the network. Early in a connection Go
-	// keeps records to one TCP segment (about 1.2 KiB), so the first
-	// batches still leave as several records.
+	// message and one write to the network. A batch is one record from
+	// the first write on: the inner TLS session does not start with
+	// small records (see clientInner).
 	batchBytes = 16384
 )
 

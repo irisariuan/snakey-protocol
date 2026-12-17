@@ -28,6 +28,11 @@ jobs:
         env:
           SNAKEY_LIVE_MDNS: "1"
         run: go test -race ./...
+      - name: Test the patches in the copy of quic-go
+        # A module of its own (third_party/quic-go/go.mod), which
+        # "./..." above does not reach into.
+        working-directory: third_party/quic-go
+        run: go test -race .
       - name: Cross-compile
         run: |
           GOOS=linux GOARCH=arm64 go build ./...
@@ -75,6 +80,21 @@ jobs:
       - name: Test the program
         if: runner.os == 'macOS'
         run: go test ./cmd/snakey/
+
+  # Makes a real utun interface on macOS and checks its routes (the
+  # server pin, address changes). Needs root; the hosted runner allows sudo.
+  tun-macos:
+    runs-on: macos-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: utun routes and addresses
+        run: |
+          go test -c -o "$RUNNER_TEMP/tun.test" ./snakey/tun/
+          sudo SNAKEY_TUN_ROOT=1 "$RUNNER_TEMP/tun.test" -test.v -test.count=1
 
   # Installs a server as a real systemd (Linux) or launchd (macOS) service,
   # restarts it, kills it, and uninstalls it. The hosted runners run

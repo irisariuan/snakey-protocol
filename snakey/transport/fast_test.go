@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -410,6 +411,293 @@ func TestFastPathKeepsBurstForBusyReader(t *testing.T) {
 // probeTag marks packets a test sends only to see that the tunnel is up.
 const probeTag = 0xfffffff0
 
+// patterned returns a packet of the given size and tag whose every
+// payload byte depends on both, so that a mix-up of packets shows.
+func patterned(src, dst netip.Addr, size int, tag uint32) []byte {
+	p := testkit.UDP4(src, dst, size, tag)
+	for j := 32; j < len(p); j++ {
+		p[j] = byte(int(tag) + j)
+	}
+	return p
+}
+
+func isPatterned(p []byte) bool {
+	if len(p) < 32 || int(p[2])<<8|int(p[3]) != len(p) {
+		return false
+	}
+	tag := testkit.Tag(p)
+	for j := 32; j < len(p); j++ {
+		if p[j] != byte(int(tag)+j) {
+			return false
+		}
+	}
+	return true
+}
+
+// Bursts of packets of mixed sizes arrive whole, unchanged and once,
+// both ways. Packets of one size leave joined in one send, and a
+// packet of another size in a burst starts the next one: no packet
+// may be cut at the wrong place or carry another one's bytes.
+func TestFastPathBurstsOfMixedSizes(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	s := w.dial(t, shape.Off)
+	cliDev := testkit.NewBatchDevice(8192)
+	go tunnel.Pump(context.Background(), cliDev, s)
+	defer cliDev.Close()
+	deadline := time.After(setupTimeout)
+	for up := false; !up; {
+		w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, 100, probeTag)
+		select {
+		case <-cliDev.Out:
+			up = true
+		case <-time.After(20 * time.Millisecond):
+		case <-deadline:
+			t.Fatal("the tunnel never carried a packet")
+		}
+	}
+
+	const total = 3000
+	size := func(i int) int {
+		switch {
+		case i%97 == 0:
+			return 33 + i%1200 // one of its own size inside a run
+		case i/40%3 == 0:
+			return 64
+		case i/40%3 == 1:
+			return tunnel.DefaultMTU
+		default:
+			return 700
+		}
+	}
+	run := func(dir string, src, dst netip.Addr, in chan<- []byte, out <-chan []byte) {
+		seen := make(map[uint32]bool, total)
+		// A group at a time, and the next one when this one is
+		// through: the queues on the way are short on purpose and
+		// drop what does not fit, so a burst on top of a backlog
+		// would measure the machine and not the tunnel.
+		const group = 64
+		for start := 0; start < total; start += group {
+			end := min(start+group, total)
+			for i := start; i < end; i++ {
+				in <- patterned(src, dst, size(i), uint32(i+1))
+			}
+			lost := time.After(2 * time.Second)
+			for got := 0; got < end-start; {
+				select {
+				case p := <-out:
+					tag := testkit.Tag(p)
+					if tag == probeTag {
+						continue
+					}
+					if tag == 0 || tag > total || !isPatterned(p) || len(p) != size(int(tag-1)) {
+						t.Fatalf("%s: a packet of %d bytes with tag %d arrived damaged", dir, len(p), tag)
+					}
+					if seen[tag] {
+						t.Fatalf("%s: packet %d arrived twice", dir, tag)
+					}
+					seen[tag] = true
+					got++
+				case <-lost:
+					got = end - start
+				}
+			}
+		}
+		if len(seen) < total*95/100 {
+			t.Fatalf("%s: %d of %d packets arrived", dir, len(seen), total)
+		}
+	}
+	run("up", clientAddr, lanHost, cliDev.In, w.srvDev.Out)
+	run("down", lanHost, clientAddr, w.srvDev.In, cliDev.Out)
+}
+
+// A flood of small packets of one size from several writers does not
+// end the session. (That a joined send never holds more packets than
+// the kernel takes is tested where it is decided, in
+// third_party/quic-go/snakey_gso_test.go: this test cannot force that
+// many packets into one send.)
+func TestFastPathSurvivesSmallPacketFlood(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	s := w.dial(t, shape.Off)
+	bs, ok := s.(tunnel.BatchSession)
+	if !ok {
+		t.Fatal("the session takes no batches")
+	}
+	probe := make(chan struct{}, 1)
+	stop := make(chan struct{})
+	defer close(stop)
+	var arrived atomic.Int64
+	go func() {
+		for {
+			select {
+			case p := <-w.srvDev.Out:
+				if testkit.Tag(p) == probeTag {
+					select {
+					case probe <- struct{}{}:
+					default:
+					}
+					continue
+				}
+				arrived.Add(1)
+			case <-stop:
+				return
+			}
+		}
+	}()
+	const writers, calls, batch = 4, 150, 64
+	errs := make(chan error, writers)
+	for range writers {
+		go func() {
+			pkts := make([][]byte, batch)
+			for range calls {
+				// New packets for every call: sending one lowers
+				// its hop count in place.
+				for i := range pkts {
+					pkts[i] = testkit.UDP4(clientAddr, lanHost, 32, uint32(i+1))
+				}
+				if err := bs.WritePackets(pkts); err != nil {
+					errs <- err
+					return
+				}
+			}
+			errs <- nil
+		}()
+	}
+	for range writers {
+		select {
+		case err := <-errs:
+			if err != nil {
+				t.Fatalf("the session ended in the flood: %v", err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("the flood did not get through the session")
+		}
+	}
+	// A send the kernel refuses ends the connection a moment later:
+	// the session must still carry a packet after the flood is out.
+	time.Sleep(200 * time.Millisecond)
+	deadline := time.After(5 * time.Second)
+	for alive := false; !alive; {
+		if _, err := s.WritePacket(testkit.UDP4(clientAddr, lanHost, 100, probeTag)); err != nil {
+			t.Fatalf("the session ended after the flood: %v", err)
+		}
+		select {
+		case <-probe:
+			alive = true
+		case <-time.After(20 * time.Millisecond):
+		case <-deadline:
+			t.Fatal("no packet got through after the flood")
+		}
+	}
+	// How much of a flood arrives is up to the machine: the queues on
+	// the way drop what the reader does not take in time.
+	if arrived.Load() == 0 {
+		t.Fatal("no packet of the flood arrived")
+	}
+}
+
+// A batch read hands out every packet that waits, in the caller's own
+// buffers, and never chaff: where chaff was in the batch, the buffers
+// behind it move up and none is lost or handed out twice.
+func TestFastPathReadsBatchesWithoutChaff(t *testing.T) {
+	w := newWorld(t, shape.Default)
+	s := w.dial(t, shape.Default)
+	bs, ok := s.(tunnel.BatchSession)
+	if !ok {
+		t.Fatal("the session gives no batches")
+	}
+	const slots = 16
+	bufs := make([][]byte, slots)
+	sizes := make([]int, slots)
+	own := make(map[*byte]bool, slots)
+	for i := range bufs {
+		bufs[i] = make([]byte, tunnel.MaxMTU)
+		own[&bufs[i][0]] = true
+	}
+	// The first packets of a session are the shaped ones, with chaff
+	// between them: send those while nothing reads, so that they wait
+	// together.
+	const total = 200
+	sent := 0
+	seen := make(map[uint32]bool, total)
+	largest := 0
+	type result struct {
+		n   int
+		err error
+	}
+	read := make(chan result, 1)
+	for quiet := 0; quiet < 3 && len(seen) < total; {
+		for range min(40, total-sent) {
+			sent++
+			w.srvDev.In <- patterned(lanHost, clientAddr, 200+sent, uint32(sent))
+		}
+		// Let the group and its chaff arrive before the read.
+		time.Sleep(50 * time.Millisecond)
+		go func() {
+			n, err := bs.ReadPackets(bufs, sizes)
+			read <- result{n, err}
+		}()
+		var r result
+		deadline := time.After(setupTimeout)
+		for done := false; !done; {
+			select {
+			case r = <-read:
+				done = true
+			case <-time.After(200 * time.Millisecond):
+				// Nothing waits: the server was not ready for
+				// the group, or it was lost. A probe ends the read.
+				w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, 100, probeTag)
+			case <-deadline:
+				t.Fatal("the tunnel never carried a packet")
+			}
+		}
+		before := len(seen)
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		if r.n < 1 || r.n > slots {
+			t.Fatalf("a read returned %d packets", r.n)
+		}
+		largest = max(largest, r.n)
+		for i := range r.n {
+			p := bufs[i][:sizes[i]]
+			if shape.IsChaff(p) {
+				t.Fatal("a read handed out chaff")
+			}
+			tag := testkit.Tag(p)
+			if tag == probeTag {
+				continue
+			}
+			if tag == 0 || tag > total || len(p) != 200+int(tag) || !isPatterned(p) {
+				t.Fatalf("a packet of %d bytes with tag %d arrived damaged", len(p), tag)
+			}
+			if seen[tag] {
+				t.Fatalf("packet %d arrived twice", tag)
+			}
+			seen[tag] = true
+		}
+		// Every buffer is still the caller's, each one once.
+		still := make(map[*byte]bool, slots)
+		for i := range bufs {
+			if len(bufs[i]) != tunnel.MaxMTU || !own[&bufs[i][0]] || still[&bufs[i][0]] {
+				t.Fatalf("buffer %d is not one of the caller's own any more", i)
+			}
+			still[&bufs[i][0]] = true
+		}
+		// Once everything is sent, reads that bring nothing new mean
+		// the rest was lost on the way, which is not this test's
+		// business.
+		if sent == total && len(seen) == before {
+			quiet++
+		}
+	}
+	if len(seen) < total/2 {
+		t.Fatalf("%d of %d packets arrived", len(seen), total)
+	}
+	if largest < 2 {
+		t.Fatal("no read returned more than one packet")
+	}
+}
+
 // One connection gets a handful of request streams, not quic-go's
 // hundred: each stream a peer opens can make this side hold a queue of
 // datagrams, from before its request is read.
@@ -454,5 +742,60 @@ func TestFastPathLimitsStreams(t *testing.T) {
 	}
 	if got := recv(t, w.srvDev.Out); testkit.Tag(got) != 7 {
 		t.Fatalf("tag %d", testkit.Tag(got))
+	}
+}
+
+// A packet too large for the tunnel gets an ICMP "too large" answer
+// from a batch write too, addressed to its sender, and a batch of such
+// packets gets a handful of answers, not one each.
+func TestFastPathAnswersTooLargePacketsInBatches(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	s := w.dial(t, shape.Off)
+	bs, ok := s.(tunnel.BatchSession)
+	if !ok {
+		t.Fatal("the session takes no batches")
+	}
+	as, ok := s.(tunnel.Answerer)
+	if !ok {
+		t.Fatal("the session gives no answers")
+	}
+	pkts := [][]byte{
+		testkit.UDP4(clientAddr, lanHost, 200, 1),
+		testkit.UDP4(clientAddr, lanHost, tunnel.MaxMTU, 2),
+		testkit.UDP4(clientAddr, lanHost, 200, 3),
+	}
+	if err := bs.WritePackets(pkts); err != nil {
+		t.Fatal(err)
+	}
+	answers := as.Answers()
+	if len(answers) != 1 {
+		t.Fatalf("%d answers, want 1", len(answers))
+	}
+	a := answers[0]
+	if len(a) < 28 || a[9] != 1 || a[20] != 3 || a[21] != 4 {
+		t.Fatalf("the answer is not ICMP \"fragmentation needed\": % x", a[:min(len(a), 28)])
+	}
+	if src, dst := netip.AddrFrom4([4]byte(a[12:16])), netip.AddrFrom4([4]byte(a[16:20])); src != lanHost || dst != clientAddr {
+		t.Fatalf("the answer goes from %s to %s, want %s to %s", src, dst, lanHost, clientAddr)
+	}
+	// The packets around the large one were sent.
+	for _, want := range []uint32{1, 3} {
+		if got := testkit.Tag(recv(t, w.srvDev.Out)); got != want {
+			t.Fatalf("packet %d arrived, want %d", got, want)
+		}
+	}
+	if more := as.Answers(); len(more) != 0 {
+		t.Fatalf("%d answers were handed out twice", len(more))
+	}
+	// Many packets that are too large: a few answers.
+	pkts = pkts[:0]
+	for i := range 50 {
+		pkts = append(pkts, testkit.UDP4(clientAddr, lanHost, tunnel.MaxMTU, uint32(i)))
+	}
+	if err := bs.WritePackets(pkts); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(as.Answers()); n != maxAnswers {
+		t.Fatalf("%d answers to 50 packets, want %d", n, maxAnswers)
 	}
 }

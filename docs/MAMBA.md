@@ -49,13 +49,27 @@ server -> client  msg2 = e (32) | payload (params JSON, +16) | mac1 (16)
   server runs. A server forgets timestamps when it restarts, so the IP packet
   inside message 1 is passed on only if the timestamp is within a minute of
   the server's clock; an older message 1 still starts a session (a device
-  with a wrong clock can still connect) but its packet is dropped.
+  with a wrong clock can still connect) but its packet is dropped. Every
+  retry of message 1 carries the same packet, so a packet equal to the last
+  one passed on, in a message 1 less than 3 s newer than the one before (one
+  lost try allowed), is a retry's copy and is dropped too.
+- A message 1 that arrives after the device already finished with another
+  try changes nothing until the device uses its keys: what the device said
+  it understands (passthrough) and which updates it confirmed stay as they
+  were.
 - **What zero-RTT costs** (Noise's own terms): the first packet has no
   forward secrecy against a later theft of the *server's* Mamba private key,
   and it is open to key-compromise impersonation if the *server's* key is
   stolen. Everything after message 2 has full forward secrecy. WireGuard
   avoids this by sending no data in its first message.
-- Message 2 carries the session parameters (addresses, routes, DNS, MTU).
+- Message 2 carries the session parameters (addresses, routes, DNS, MTU),
+  plus `MambaSession` (a random name for the server session's numbering of
+  updates) and `MambaRev` (the newest update those parameters carry). A
+  device that already took a newer update in the same numbering keeps it;
+  updates up to `MambaRev` count as done. A new name (the server restarted
+  or replaced the session) starts the numbering over, and so does a message
+  2 with no name after one with a name (an older server build). Devices from before these fields ignore them, and a
+  server from before them sends none, so either side may be older.
 - The client retries message 1 every second, with a fresh one each time,
   and takes the answer to either of its last two tries. When the round trip
   is longer than that second, the server answers both and cannot know which

@@ -1,7 +1,10 @@
 package mamba
 
 import (
+	"bytes"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -190,6 +193,10 @@ func (s *Server) closing() bool {
 func (s *Server) readLoop(sock *udpSock) {
 	slots := make([]rxSlot, cap(sock.pkts))
 	sess := make([]*serverSession, cap(sock.pkts))
+	// The keys the batch tried for each datagram (openBatch clears
+	// slots[i].k when the counter is out of the window), so the slow
+	// path does not open it with them again.
+	tried := make([]*keys, cap(sock.pkts))
 	for {
 		pkts, from, dst, err := sock.read()
 		if err != nil {
@@ -210,6 +217,7 @@ func (s *Server) readLoop(sock *udpSock) {
 			if ss := sess[i]; ss != nil {
 				slots[i].k = ss.recvKeys()
 			}
+			tried[i] = slots[i].k
 		}
 		openBatch(pkts, slots[:len(pkts)])
 		now := time.Now().UnixNano()
@@ -224,7 +232,7 @@ func (s *Server) readLoop(sock *udpSock) {
 					if ipLen(sl.pt) > 0 {
 						queue(ss.in, sl.bp, sl.pt)
 					} else {
-						bye := ss.control(sl.pt)
+						bye := ss.control(sl.k, sl.pt)
 						bufs.Put(sl.bp)
 						if bye {
 							ss.Close()
@@ -239,15 +247,16 @@ func (s *Server) readLoop(sock *udpSock) {
 			if sock.sticky {
 				d = dst[i]
 			}
-			s.slow(sock, pkt, from[i], d, ss)
+			s.slow(sock, pkt, from[i], d, ss, tried[i])
 		}
 	}
 }
 
 // slow handles a datagram the batch could not: data under the session's
 // other keys, a message 1, or a client that moved to a new address.
-func (s *Server) slow(sock *udpSock, pkt []byte, from netip.AddrPort, dst local, known *serverSession) {
-	if known != nil && known.receive(pkt) {
+// tried are the keys the batch already failed to open it with.
+func (s *Server) slow(sock *udpSock, pkt []byte, from netip.AddrPort, dst local, known *serverSession, tried *keys) {
+	if known != nil && known.receive(pkt, tried) {
 		known.setLocal(dst)
 		return
 	}
@@ -275,7 +284,7 @@ func (s *Server) roam(sock *udpSock, pkt []byte, from netip.AddrPort, dst local,
 	}
 	s.mu.Unlock()
 	for _, ss := range all {
-		if ss.receive(pkt) {
+		if ss.receive(pkt, nil) {
 			s.mu.Lock()
 			if s.byAddr[ss.addr()] == ss {
 				delete(s.byAddr, ss.addr())
@@ -323,6 +332,19 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		return
 	}
 	s.lastTS[pub] = ts
+	// The newest update the parameters below can carry: read before
+	// them, so an update made in between is not counted as carried.
+	// Message 2 also names the session's updates (sid) and the newest
+	// one it carries, so a client that already took a newer update keeps
+	// it (see clientSession.slow).
+	revOf := s.byKey[pub]
+	var rev uint64
+	var sid string
+	if revOf != nil {
+		rev, sid = revOf.rev.Load(), revOf.sid
+	} else {
+		sid = newSID()
+	}
 	s.mu.Unlock()
 	p, ok := s.ep.Params(dev)
 	if !ok {
@@ -330,7 +352,11 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		return
 	}
 	p.Passthrough = true
-	reply, err := json.Marshal(p)
+	m2 := msg2Params{Params: p, MambaSession: sid, MambaRev: &rev}
+	if legacyMsg2.Load() {
+		m2 = msg2Params{Params: p}
+	}
+	reply, err := json.Marshal(m2)
 	if err != nil {
 		return
 	}
@@ -366,11 +392,29 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 			ss = cur
 		}
 	}
+	if ss != nil && ss.sid != sid {
+		// Another handshake of this device made the session after this
+		// one read it, so message 2 names a numbering the session does
+		// not have. The client tries again within a second.
+		s.mu.Unlock()
+		return
+	}
 	fresh := ss == nil
 	if fresh {
-		ss = &serverSession{srv: s, key: pub, dev: dev, mtu: p.MTU,
+		// Message 2 named sid and rev: a session that replaces revOf
+		// carries on its updates' numbering, so the client still takes
+		// the next one.
+		ss = &serverSession{srv: s, key: pub, dev: dev, mtu: p.MTU, sid: sid,
 			in: make(chan *[]byte, queueLen), done: make(chan struct{}),
 			noticed: make(chan struct{})}
+		// Its own updates are numbered above any revOf sent, also
+		// after message 2's rev was read.
+		next := rev
+		if revOf != nil {
+			next = max(next, revOf.rev.Load())
+		}
+		ss.rev.Store(next)
+		ss.acked.Store(rev)
 		ss.params.Store(p)
 		if s.cfg.Passthrough {
 			ss.cls = passthru.New()
@@ -385,17 +429,49 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	ss.sock.Store(sock)
 	s.byAddr[from] = ss
 	// The client says again after this handshake whether it understands
-	// passthrough packets. That it takes updates is kept: the session
-	// lives on only for the same key, device and network, and forgetting
-	// it until the client's notice arrives would cut the session if the
-	// server's settings changed in that round trip (see Update). Message
-	// 2 carries the current parameters, so an update still waiting for
-	// its answer is done.
-	ss.peerRx.Store(false)
+	// passthrough packets: that is kept with the new keys (keys.peerRx),
+	// so it starts over only once the client takes them. A message 1
+	// from a try the client already gave up on (it finished with an
+	// earlier one) changes nothing the client relies on. That it takes
+	// updates is kept: the session lives on only for the same key, device
+	// and network, and forgetting it until the client's notice arrives
+	// would cut the session if the server's settings changed in that round
+	// trip (see Update). Message 2 carries the current parameters, so an
+	// update still waiting for its answer is done once the client takes
+	// these keys (see accepted), not before.
 	ss.hsAt.Store(monoNow())
-	if !fresh {
-		ss.params.Store(p)
-		ss.acked.Store(ss.rev.Load())
+	if !fresh && ss == revOf {
+		k.rev = rev
+		// The session's parameters become the ones message 2 carries,
+		// unless an update stored newer ones after they were read.
+		ss.upMu.Lock()
+		if ss.rev.Load() == rev {
+			ss.params.Store(p)
+		}
+		ss.upMu.Unlock()
+	}
+	// The IP packet in message 1, unless it is old enough to be a replay
+	// from before a restart. Each try of message 1 carries the same
+	// packet, so one equal to the last passed on is a retry's copy.
+	var early []byte
+	if e := payload[msg1Header:]; len(e) > 0 {
+		age := time.Since(time.Unix(0, int64(ts)))
+		if l := ipLen(e); l > 0 && age < s.fresh && age > -s.fresh {
+			early = e[:l]
+		}
+	}
+	if early != nil {
+		// Tries of one dial are retryAfter apart by the client's clock
+		// (their timestamps), allowing one lost try in between; a later
+		// dial may well send the same packet again (an app's
+		// retransmission) and that one is passed on.
+		retry := bytes.Equal(early, ss.lastEarly) && ts-ss.lastEarlyTS < uint64(3*retryAfter)
+		ss.lastEarlyTS = ts
+		if retry {
+			early = nil
+		} else {
+			ss.lastEarly = append(ss.lastEarly[:0], early...)
+		}
 	}
 	// The new keys are used for sending only once the client shows it
 	// has them, so a lost message 2 does not cut the tunnel. The keys of
@@ -419,16 +495,8 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	s.mu.Unlock()
 
 	ss.write([][]byte{out})
-
-	// The IP packet in message 1, unless it is old enough to be a
-	// replay from before a restart.
-	if early := payload[msg1Header:]; len(early) > 0 {
-		age := time.Since(time.Unix(0, int64(ts)))
-		if age < s.fresh && age > -s.fresh {
-			if l := ipLen(early); l > 0 {
-				ss.deliver(early[:l])
-			}
-		}
+	if early != nil {
+		ss.deliver(early)
 	}
 	if fresh {
 		s.ep.Logger().Info("mamba session", "device", dev.Name, "from", from.String())
@@ -475,6 +543,26 @@ func (s *Server) remove(ss *serverSession) {
 	}
 }
 
+// msg2Params is the payload of message 2: the session parameters, the
+// session's updates (MambaSession, random) and the newest update the
+// parameters carry. Clients from before these fields ignore them.
+type msg2Params struct {
+	tunnel.Params
+	MambaSession string  `json:",omitempty"`
+	MambaRev     *uint64 `json:",omitempty"`
+}
+
+// legacyMsg2 makes servers send message 2 as builds from before
+// MambaSession and MambaRev did (for tests).
+var legacyMsg2 atomic.Bool
+
+// newSID returns a random name for a session's updates.
+func newSID() string {
+	var b [8]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
 // pendingKeys are the keys of a handshake the client has not confirmed
 // yet: next from its latest try, alt from the try before.
 type pendingKeys struct{ next, alt *keys }
@@ -490,7 +578,9 @@ type serverSession struct {
 	// client confirmed, peerUpdates says the client takes them (it never
 	// goes back to false), noticed is closed when it turns true, and
 	// hsAt is when the last handshake was answered (monoNow).
+	sid         string // names this numbering of updates in message 2
 	rev, acked  atomic.Uint64
+	upMu        sync.Mutex // orders params with rev (Update, handshake)
 	peerUpdates atomic.Bool
 	noticed     chan struct{}
 	noticeOnce  sync.Once
@@ -507,7 +597,11 @@ type serverSession struct {
 	lastSend  atomic.Int64
 	lastRecv  atomic.Int64
 	cls       *passthru.Classifier // nil unless passthrough is on
-	peerRx    atomic.Bool          // the client understands passthrough
+
+	// The IP packet last passed on from a message 1, and the timestamp
+	// of the last message 1 that carried it; guarded by srv.mu.
+	lastEarly   []byte
+	lastEarlyTS uint64
 
 	in        chan *[]byte
 	done      chan struct{}
@@ -553,14 +647,16 @@ func (ss *serverSession) write(pkts [][]byte) error {
 }
 
 // receive decrypts a data packet if it belongs to this session. It runs
-// only on the server's read goroutine.
-func (ss *serverSession) receive(pkt []byte) bool {
+// only on the server's read goroutine. skip, if not nil, are keys the
+// caller already failed to open pkt with: opening it again would fail
+// too (the replay window only moves on this goroutine).
+func (ss *serverSession) receive(pkt []byte, skip *keys) bool {
 	var next, alt *keys
 	if p := ss.pend.Load(); p != nil {
 		next, alt = p.next, p.alt
 	}
 	for _, k := range [...]*keys{next, alt, ss.cur.Load(), ss.old.Load()} {
-		if k == nil {
+		if k == nil || k == skip {
 			continue
 		}
 		bp := bufs.Get().(*[]byte)
@@ -574,7 +670,7 @@ func (ss *serverSession) receive(pkt []byte) bool {
 		if ipLen(pt) > 0 {
 			queue(ss.in, bp, pt)
 		} else {
-			bye := ss.control(pt)
+			bye := ss.control(k, pt)
 			bufs.Put(bp)
 			if bye {
 				ss.Close()
@@ -623,6 +719,8 @@ func (ss *serverSession) promote(p *pendingKeys, k *keys) {
 	}
 	ss.old.Store(ss.cur.Load())
 	ss.cur.Store(k)
+	// The client has the parameters message 2 carried.
+	ss.ack(k.rev)
 	// Fails only if a handshake replaced p since the check above (it
 	// runs under s.mu, not this lock). k stays current, which is right
 	// (the client showed it has k), and the new pend stays as it is.
@@ -658,7 +756,7 @@ func (ss *serverSession) send(pt []byte) error {
 	if len(pt) > 0 {
 		if seq := ss.sent.Add(1) - 1; pol.Active(seq) {
 			pt = append(slices.Clip(pt), make([]byte, pol.PadLen(len(pt), ss.mtu))...)
-		} else if ss.cls != nil && ss.peerRx.Load() {
+		} else if ss.cls != nil && k.peerRx.Load() {
 			split = ss.cls.Split(pt)
 		}
 	}
@@ -744,7 +842,7 @@ func (ss *serverSession) WritePackets(pkts [][]byte) error {
 	}
 	pol := ss.srv.ep.Shape
 	var splits []int
-	if ss.cls != nil && ss.peerRx.Load() {
+	if ss.cls != nil && k.peerRx.Load() {
 		splits = make([]int, len(pkts))
 	}
 	for i, pt := range pkts {
@@ -833,17 +931,32 @@ func (ss *serverSession) Close() error {
 			ss.sendControl(serverBye)
 		}
 		close(ss.done)
+		// No update gets a number once the session is off the list: a
+		// handshake that replaces it numbers its updates above its last
+		// one (Update checks done under upMu).
+		ss.upMu.Lock()
+		ss.upMu.Unlock() //nolint:staticcheck // a barrier, nothing to guard
 		ss.srv.remove(ss)
 	})
 	return nil
 }
 
-// control handles a control message from the client and reports whether
-// it was a goodbye.
-func (ss *serverSession) control(pt []byte) bool {
+// ack notes that the client has the parameters of update rev.
+func (ss *serverSession) ack(rev uint64) {
+	for {
+		cur := ss.acked.Load()
+		if rev <= cur || ss.acked.CompareAndSwap(cur, rev) {
+			return
+		}
+	}
+}
+
+// control handles a control message from the client, which came under
+// keys k, and reports whether it was a goodbye.
+func (ss *serverSession) control(k *keys, pt []byte) bool {
 	switch {
 	case isRxNotice(pt):
-		ss.peerRx.Store(true)
+		k.peerRx.Store(true)
 	case isUpdatesNotice(pt):
 		ss.peerUpdates.Store(true)
 		ss.noticeOnce.Do(func() { close(ss.noticed) })
@@ -852,12 +965,7 @@ func (ss *serverSession) control(pt []byte) bool {
 		return true
 	default:
 		if rev, ok := parseUpdateAck(pt); ok {
-			for {
-				cur := ss.acked.Load()
-				if rev <= cur || ss.acked.CompareAndSwap(cur, rev) {
-					break
-				}
-			}
+			ss.ack(rev)
 		}
 	}
 	return false
@@ -890,8 +998,18 @@ func (ss *serverSession) Update(p tunnel.Params) bool {
 	if err != nil {
 		return false
 	}
+	ss.upMu.Lock()
+	select {
+	case <-ss.done:
+		// Closed meanwhile: a handshake replacing this session may
+		// already have read its last rev (see Close).
+		ss.upMu.Unlock()
+		return false
+	default:
+	}
 	ss.params.Store(p)
 	rev := ss.rev.Add(1)
+	ss.upMu.Unlock()
 	msg := updateMessage(rev, body)
 	go ss.sendUpdate(rev, msg)
 	return true
@@ -907,25 +1025,28 @@ func (ss *serverSession) awaitingNotice() bool {
 // update or a handshake takes over, or the client is cut off.
 func (ss *serverSession) sendUpdate(rev uint64, msg []byte) {
 	done := func() bool { return ss.acked.Load() >= rev || ss.rev.Load() != rev }
-	if !ss.peerUpdates.Load() {
+	for !ss.peerUpdates.Load() {
 		wait := time.NewTimer(noticeWait - sinceMono(ss.hsAt.Load()))
 		select {
 		case <-ss.noticed:
 			wait.Stop()
+			continue
 		case <-ss.done:
 			wait.Stop()
 			return
 		case <-wait.C:
-			// A handshake in the meantime may have carried the new
-			// parameters (done), or opened a new wait for the notice.
-			if done() {
-				return
-			}
-			if !ss.peerUpdates.Load() {
-				ss.srv.ep.Logger().Info("mamba: client did not say it takes updates, cutting it off", "device", ss.dev.Name)
-				ss.Close()
-				return
-			}
+		}
+		// A handshake in the meantime may have carried the new
+		// parameters (done once the client took its keys), or opened a
+		// new wait for the notice: its message 2 is one round trip
+		// from that, so the wait starts over from it.
+		if done() {
+			return
+		}
+		if !ss.peerUpdates.Load() && !ss.awaitingNotice() {
+			ss.srv.ep.Logger().Info("mamba: client did not say it takes updates, cutting it off", "device", ss.dev.Name)
+			ss.Close()
+			return
 		}
 	}
 	t := time.NewTicker(updateRetry)

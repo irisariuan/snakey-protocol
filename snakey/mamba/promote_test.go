@@ -72,3 +72,29 @@ func TestPromoteKeepsNewerHandshake(t *testing.T) {
 		t.Fatal("the client's switch to the newest keys did not promote them")
 	}
 }
+
+// Promoting keys counts the update their message 2 carried as confirmed;
+// a packet under the keys already in use confirms nothing.
+func TestPromoteAcksCarriedUpdate(t *testing.T) {
+	k1, k2 := testKeys(t)
+	k1.rev, k2.rev = 2, 3
+	ss := &serverSession{}
+	ss.pend.Store(&pendingKeys{next: k2, alt: k1})
+	ss.accepted(k1, 1) // the client took the older try
+	if ss.cur.Load() != k1 || ss.acked.Load() != 2 {
+		t.Fatalf("alt promotion: acked %d, want 2", ss.acked.Load())
+	}
+	k3, _ := testKeys(t)
+	k3.rev = 5
+	p := &pendingKeys{next: k3, alt: k1}
+	ss.pend.Store(p)
+	ss.accepted(k1, 2) // a packet under cur
+	ss.promote(p, k1)
+	if ss.acked.Load() != 2 || ss.pend.Load() != p {
+		t.Fatal("a packet under the current keys acked or cleared pend")
+	}
+	ss.accepted(k3, 3)
+	if ss.acked.Load() != 5 {
+		t.Fatalf("next promotion: acked %d, want 5", ss.acked.Load())
+	}
+}

@@ -248,3 +248,124 @@ func TestBatchSessionCannotShrinkBuffers(t *testing.T) {
 		}
 	}
 }
+
+// answerSession is a batch session that carries no packet over 1000
+// bytes and answers each with a packet of its own, as Viper answers a
+// packet too large for a QUIC datagram.
+type answerSession struct {
+	*fakeSession
+	answers [][]byte
+}
+
+func (s *answerSession) ReadPackets(bufs [][]byte, sizes []int) (int, error) {
+	n, err := s.ReadPacket(bufs[0])
+	sizes[0] = n
+	if err != nil {
+		return 0, err
+	}
+	return 1, nil
+}
+
+func (s *answerSession) WritePackets(pkts [][]byte) error {
+	for _, p := range pkts {
+		if len(p) > 1000 {
+			// The answer goes to the sender of the packet.
+			a := ipv4(netip.AddrFrom4([4]byte(p[16:20])).String(), netip.AddrFrom4([4]byte(p[12:16])).String())
+			a[9] = 1
+			s.answers = append(s.answers, a)
+			continue
+		}
+		if _, err := s.WritePacket(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *answerSession) Answers() [][]byte {
+	a := s.answers
+	s.answers = nil
+	return a
+}
+
+// batchChanDevice is a chanDevice that moves batches.
+type batchChanDevice struct{ *chanDevice }
+
+func (d batchChanDevice) ReadBatch(bufs [][]byte, sizes []int) (int, error) {
+	n, err := d.Read(bufs[0])
+	sizes[0] = n
+	if err != nil {
+		return 0, err
+	}
+	return 1, nil
+}
+
+func (d batchChanDevice) WriteBatch(pkts [][]byte) error {
+	for _, p := range pkts {
+		d.Write(p)
+	}
+	return nil
+}
+
+func isAnswer(p []byte, src, dst string) bool {
+	return len(p) >= 20 && p[9] == 1 &&
+		netip.AddrFrom4([4]byte(p[12:16])) == netip.MustParseAddr(src) &&
+		netip.AddrFrom4([4]byte(p[16:20])) == netip.MustParseAddr(dst)
+}
+
+// The answer of a batch session to a packet it cannot carry (ICMP
+// "packet too large") reaches the device the packet came from, on a
+// server and on a client, as it does for a session without batches.
+func TestBatchSessionAnswersReachTheDevice(t *testing.T) {
+	big := func(src, dst string) []byte {
+		p := make([]byte, 1200)
+		copy(p, ipv4(src, dst))
+		return p
+	}
+	wait := func(ch <-chan []byte, what string) []byte {
+		t.Helper()
+		select {
+		case p := <-ch:
+			return p
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not arrive", what)
+			return nil
+		}
+	}
+
+	t.Run("router", func(t *testing.T) {
+		fs := newFakeSession("10.99.0.2/32", false)
+		dev := batchChanDevice{newChanDevice()}
+		r := NewRouter(dev, nil)
+		go r.Run()
+		go r.Serve(&answerSession{fakeSession: fs})
+		defer func() { fs.Close(); dev.Close() }()
+		for r.Sessions() < 1 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		dev.in <- big("192.168.1.1", "10.99.0.2")
+		dev.in <- ipv4("192.168.1.1", "10.99.0.2")
+		if p := wait(dev.out, "the answer"); !isAnswer(p, "10.99.0.2", "192.168.1.1") {
+			t.Fatalf("the device got % x, want the answer", p[:20])
+		}
+		if p := wait(fs.fromDev, "the small packet"); len(p) != 28 {
+			t.Fatalf("the session carried %d bytes, want the small packet", len(p))
+		}
+	})
+
+	t.Run("pump", func(t *testing.T) {
+		fs := newFakeSession("10.99.0.2/32", false)
+		dev := batchChanDevice{newChanDevice()}
+		done := make(chan error, 1)
+		go func() { done <- Pump(t.Context(), dev, &answerSession{fakeSession: fs}) }()
+		defer func() { fs.Close(); dev.Close() }()
+		dev.in <- big("10.99.0.2", "192.168.1.1")
+		dev.in <- ipv4("10.99.0.2", "192.168.1.1")
+		if p := wait(dev.out, "the answer"); !isAnswer(p, "192.168.1.1", "10.99.0.2") {
+			t.Fatalf("the device got % x, want the answer", p[:20])
+		}
+		if p := wait(fs.fromDev, "the small packet"); len(p) != 28 {
+			t.Fatalf("the session carried %d bytes, want the small packet", len(p))
+		}
+	})
+}

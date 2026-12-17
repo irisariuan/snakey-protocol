@@ -208,6 +208,22 @@ start:
 	goto start
 }
 
+// ReceiveDatagramNow returns a datagram that is already waiting, without
+// blocking. ok is false if there is none (or the receive side failed;
+// ReceiveDatagram then says why).
+// SNAKEY PATCH: lets a reader take a whole burst of datagrams in one go.
+func (s *stateTrackingStream) ReceiveDatagramNow() (data []byte, ok bool) {
+	s.mx.Lock()
+	defer s.mx.Unlock()
+	if len(s.queue) == 0 {
+		return nil, false
+	}
+	data = s.queue[0]
+	s.queue[0] = nil
+	s.queue = s.queue[1:]
+	return data, true
+}
+
 func (s *stateTrackingStream) QUICStream() *quic.Stream {
 	return s.Stream
 }

@@ -507,7 +507,11 @@ type clientRunner struct {
 	// dirty says a change to the interface failed part way: it may hold
 	// more than applied, so the next apply runs even for applied.
 	dirty bool
-	dns   *systemDNS // nil when the system's DNS is left alone
+	// dropWait and dropNext space out retries of a failed restore of
+	// the system's DNS (dropUnroutedDNS).
+	dropWait time.Duration
+	dropNext time.Time
+	dns      *systemDNS // nil when the system's DNS is left alone
 }
 
 // tunDevice is what the client uses of its tunnel interface: a
@@ -750,8 +754,8 @@ func (r *clientRunner) up(s tunnel.Session, p tunnel.Params) (string, *heldDevic
 		return "", nil, err
 	}
 	r.saveState(p)
-	r.dropUnroutedDNS(p, p.Routes)
 	r.setDNS(p.DNS)
+	r.dropUnroutedDNS(p, p.Routes)
 	r.takeInvite(p.Invite)
 	return dev.Name(), created, nil
 }
@@ -886,14 +890,20 @@ func (r *clientRunner) setDNS(servers []netip.Addr) {
 }
 
 func (r *clientRunner) restoreDNS() {
+	if err := r.restoreDNSErr(); err != nil {
+		r.log.Warn("could not restore the DNS settings", "err", err)
+	}
+}
+
+func (r *clientRunner) restoreDNSErr() error {
 	if r.dns == nil || r.dns.nowOrNil() == nil {
-		return
+		return nil
 	}
 	if err := r.dns.restore(); err != nil {
-		r.log.Warn("could not restore the DNS settings", "err", err)
-		return
+		return err
 	}
 	r.log.Info("system DNS restored")
+	return nil
 }
 
 // followRetry is how long follow waits before it tries again routes it
@@ -943,7 +953,6 @@ func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, seen tunnel
 				routes, retry = p.Routes, 0
 			}
 		}
-		r.dropUnroutedDNS(p, routes)
 		// The server's DNS is used only once the routes that take it
 		// through the tunnel are in place: before, lookups would go to
 		// it over the normal network. (The server routes its DNS
@@ -952,6 +961,9 @@ func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, seen tunnel
 			dnsRouted(p.DNS, p, routes) {
 			r.setDNS(p.DNS)
 		}
+		// After the set: a DNS server that took over needs no restore
+		// first, and one that could not be set is still dropped.
+		r.dropUnroutedDNS(p, routes)
 		if p.Invite != seen.Invite {
 			r.takeInvite(p.Invite)
 		}
@@ -981,8 +993,27 @@ func (r *clientRunner) dropUnroutedDNS(p tunnel.Params, inPlace []netip.Prefix) 
 			(slices.Contains(p.DNS, a) && !inTunnel(a, p.Addresses, p.Routes)) {
 			continue
 		}
-		r.log.Warn("the server's DNS in use is no longer reached through the tunnel; restoring the system's", "dns", now, "routes", inPlace)
-		r.restoreDNS()
+		// A restore that failed is tried again less and less often:
+		// each try runs commands.
+		r.mu.Lock()
+		wait := time.Now().Before(r.dropNext)
+		r.mu.Unlock()
+		if wait {
+			return
+		}
+		err := r.restoreDNSErr()
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if err == nil {
+			r.log.Warn("the server's DNS was no longer reached through the tunnel; restored the system's", "dns", now, "routes", inPlace)
+			r.dropWait, r.dropNext = 0, time.Time{}
+			return
+		}
+		if r.dropWait == 0 {
+			r.log.Warn("the server's DNS is no longer reached through the tunnel, and the system's could not be restored; trying again", "dns", now, "err", err)
+		}
+		r.dropWait = min(max(2*r.dropWait, followRetry), 30*time.Second)
+		r.dropNext = time.Now().Add(r.dropWait)
 		return
 	}
 }

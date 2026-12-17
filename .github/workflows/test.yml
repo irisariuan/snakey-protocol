@@ -81,6 +81,21 @@ jobs:
         if: runner.os == 'macOS'
         run: go test ./cmd/snakey/
 
+  # Makes a real utun interface on macOS and checks its routes (the
+  # server pin, address changes). Needs root; the hosted runner allows sudo.
+  tun-macos:
+    runs-on: macos-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: utun routes and addresses
+        run: |
+          go test -c -o "$RUNNER_TEMP/tun.test" ./snakey/tun/
+          sudo SNAKEY_TUN_ROOT=1 "$RUNNER_TEMP/tun.test" -test.v -test.count=1
+
   # Installs a server as a real systemd (Linux) or launchd (macOS) service,
   # restarts it, kills it, and uninstalls it. The hosted runners run
   # systemd and launchd, and allow sudo without a password.

@@ -357,7 +357,7 @@ func (s *clientSession) receiveBatch(pkts [][]byte) {
 			}
 			continue
 		}
-		s.slow(p)
+		s.slow(p, k)
 	}
 	if got {
 		s.heard(time.Now().UnixNano())
@@ -365,9 +365,11 @@ func (s *clientSession) receiveBatch(pkts [][]byte) {
 }
 
 // slow handles a datagram that is not data under the current keys: data
-// under the previous keys, or the answer to a rekey.
-func (s *clientSession) slow(pkt []byte) {
-	if s.receive(pkt) {
+// under the previous keys, or the answer to a rekey. tried are the keys
+// the batch already failed to open it with. They are not always s.cur:
+// a rekey that finished earlier in the same batch changed s.cur.
+func (s *clientSession) slow(pkt []byte, tried *keys) {
+	if s.receive(pkt, tried) {
 		return
 	}
 	s.mu.Lock()
@@ -472,9 +474,13 @@ func (s *clientSession) split(pt []byte) int {
 	return s.cls.Split(pt)
 }
 
-func (s *clientSession) receive(pkt []byte) bool {
-	for _, k := range []*keys{s.cur.Load(), s.prev.Load()} {
-		if k == nil {
+// receive decrypts a packet under the current or previous keys. skip, if
+// not nil, are keys the caller already failed to open pkt with: opening it
+// again would fail too (the replay window only moves on the read
+// goroutine).
+func (s *clientSession) receive(pkt []byte, skip *keys) bool {
+	for _, k := range [...]*keys{s.cur.Load(), s.prev.Load()} {
+		if k == nil || k == skip {
 			continue
 		}
 		bp := bufs.Get().(*[]byte)
@@ -579,7 +585,7 @@ func (s *clientSession) send(pt []byte) error {
 func (s *clientSession) WritePackets(pkts [][]byte) error {
 	select {
 	case <-s.done:
-		return tunnel.ErrClosed
+		return s.closedErr()
 	default:
 	}
 	var splits []int
@@ -605,17 +611,14 @@ func (s *clientSession) WritePackets(pkts [][]byte) error {
 		bufs.Put(bp)
 	}
 	s.sentAt(time.Now().UnixNano())
-	return err
+	return s.writeErr(err)
 }
 
 // ReadPackets reads at least one packet and whatever else is waiting.
 func (s *clientSession) ReadPackets(b [][]byte, sizes []int) (int, error) {
 	n, ok := readQueued(s.in, s.done, b, sizes)
 	if !ok {
-		if err, ok := s.err.Load().(error); ok && err != nil {
-			return 0, err
-		}
-		return 0, tunnel.ErrClosed
+		return 0, s.closedErr()
 	}
 	return n, nil
 }
@@ -627,20 +630,41 @@ func (s *clientSession) ReadPacket(b []byte) (int, error) {
 		bufs.Put(bp)
 		return n, nil
 	case <-s.done:
-		if err, ok := s.err.Load().(error); ok && err != nil {
-			return 0, err
-		}
-		return 0, tunnel.ErrClosed
+		return 0, s.closedErr()
 	}
 }
 
 func (s *clientSession) WritePacket(b []byte) ([]byte, error) {
 	select {
 	case <-s.done:
-		return nil, tunnel.ErrClosed
+		return nil, s.closedErr()
 	default:
 	}
-	return nil, s.send(b)
+	return nil, s.writeErr(s.send(b))
+}
+
+// closedErr is why the session ended: the error it failed with (such as
+// tunnel.ErrParamsChanged), so callers that see the end from the write
+// side learn the same reason as the read side, or tunnel.ErrClosed.
+func (s *clientSession) closedErr() error {
+	if err, ok := s.err.Load().(error); ok && err != nil {
+		return err
+	}
+	return tunnel.ErrClosed
+}
+
+// writeErr turns a send error that only happened because the session
+// ended meanwhile (fail closes the socket) into the reason it ended.
+func (s *clientSession) writeErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	select {
+	case <-s.done:
+		return s.closedErr()
+	default:
+		return err
+	}
 }
 
 func (s *clientSession) Params() tunnel.Params { return s.params.Load() }

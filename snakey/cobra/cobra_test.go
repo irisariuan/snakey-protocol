@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -689,4 +691,31 @@ func dialInBackground(t *testing.T, w *world, lanes int) {
 			s.Close()
 		}
 	})
+}
+
+// Close ends connections the server is still serving, such as one it keeps
+// open in silent() after a bad handshake, instead of leaving them for up to
+// 20 s.
+func TestCloseEndsConnectionsBeingServed(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	var conns []net.Conn
+	for _, junk := range [][]byte{bytes.Repeat([]byte{0x16}, 600), {0x16}} { // silent(), and mid-read
+		c, err := net.Dial("tcp", w.srv.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.Write(junk)
+		conns = append(conns, c)
+	}
+	waitFor(t, "the bad handshake", func() bool { return w.srv.Dropped() >= 1 })
+	waitFor(t, "both connections to be served", func() bool { return len(w.srv.pending) == 2 })
+	w.srv.Close()
+	for i, c := range conns {
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c.Read(make([]byte, 64)); err != io.EOF && !errors.Is(err, syscall.ECONNRESET) {
+			t.Fatalf("connection %d: read = %v, want it closed by Close", i, err)
+		}
+	}
+	waitFor(t, "pending to drain", func() bool { return len(w.srv.pending) == 0 })
 }

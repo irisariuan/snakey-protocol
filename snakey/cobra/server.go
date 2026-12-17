@@ -59,6 +59,9 @@ type Server struct {
 	byKey  map[mamba.Key]*serverSession
 	tokens map[[tokenSize]byte]joinRef
 	lastTS map[mamba.Key]uint64
+	// serving holds connections between Accept and the end of serveConn:
+	// handshakes, joins not yet handed to a lane, and silent() waits.
+	serving map[net.Conn]struct{}
 
 	pending chan struct{}
 	dropped atomic.Uint64
@@ -97,6 +100,7 @@ func Listen(addr string, cfg Config, ep *tunnel.Endpoint) (*Server, error) {
 		byKey:   map[mamba.Key]*serverSession{},
 		tokens:  map[[tokenSize]byte]joinRef{},
 		lastTS:  map[mamba.Key]uint64{},
+		serving: map[net.Conn]struct{}{},
 		pending: make(chan struct{}, maxPending),
 		done:    make(chan struct{}),
 	}
@@ -120,11 +124,39 @@ func (s *Server) Close() error {
 	for _, ss := range s.byKey {
 		all = append(all, ss)
 	}
+	conns := make([]net.Conn, 0, len(s.serving))
+	for c := range s.serving {
+		conns = append(conns, c)
+	}
 	s.mu.Unlock()
 	for _, ss := range all {
 		ss.Close()
 	}
+	for _, c := range conns {
+		c.Close()
+	}
 	return err
+}
+
+// track adds c to s.serving, unless the server is closed. Close takes its
+// list under s.mu after closing s.done, so every connection is either in
+// that list or refused here.
+func (s *Server) track(c net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case <-s.done:
+		return false
+	default:
+	}
+	s.serving[c] = struct{}{}
+	return true
+}
+
+func (s *Server) untrack(c net.Conn) {
+	s.mu.Lock()
+	delete(s.serving, c)
+	s.mu.Unlock()
 }
 
 func (s *Server) acceptLoop() {
@@ -146,8 +178,13 @@ func (s *Server) acceptLoop() {
 		select {
 		case s.pending <- struct{}{}:
 			go func() {
+				defer func() { <-s.pending }()
+				if !s.track(c) {
+					c.Close()
+					return
+				}
 				s.serveConn(c)
-				<-s.pending
+				s.untrack(c)
 			}()
 		default:
 			c.Close()

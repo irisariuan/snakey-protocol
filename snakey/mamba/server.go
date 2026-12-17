@@ -148,7 +148,8 @@ func (s *Server) Addr() net.Addr { return s.socks[0].conn.LocalAddr() }
 // and receiving (GRO) on the server's first socket.
 func (s *Server) Offload() (tx, rx bool) { return s.socks[0].offloading() }
 
-// Dropped counts packets the server threw away without answering.
+// Dropped counts packets the server threw away without answering,
+// including data packets a session had no room for in its queue.
 func (s *Server) Dropped() uint64 { return s.dropped.Load() }
 
 // Close stops the server and ends its sessions. The sessions end first,
@@ -234,7 +235,9 @@ func (s *Server) readLoop(sock *udpSock) {
 					ss.setLocal(dst[i])
 				}
 				if ipLen(sl.pt) > 0 {
-					queue(ss.in, sl.bp, sl.pt)
+					if queue(ss.in, sl.bp, sl.pt) {
+						s.dropped.Add(1)
+					}
 				} else {
 					bye := ss.control(sl.k, sl.pt)
 					bufs.Put(sl.bp)
@@ -320,14 +323,16 @@ func (s *Server) roam(sock *udpSock, pkt []byte, from netip.AddrPort, dst local,
 			s.mu.Unlock()
 			return true
 		}
-		if s.byAddr[ss.addr()] == ss {
-			delete(s.byAddr, ss.addr())
-		}
-		ss.setAddr(from)
+		wasLost := s.moveTo(ss, from)
 		ss.setLocal(dst)
 		ss.sock.Store(sock)
-		s.byAddr[from] = ss
 		s.mu.Unlock()
+		if wasLost {
+			// The answer to this packet (see receiveWith) went nowhere:
+			// send it now that the session has an address again.
+			ss.lastSend.Store(0)
+			ss.keepalive()
+		}
 		return true
 	}
 	return false
@@ -551,10 +556,9 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		ss.lastRecv.Store(time.Now().UnixNano())
 		s.byKey[pub] = ss
 		s.sessions.Store(nil)
-		ss.setAddr(from)
+		s.moveTo(ss, from)
 		ss.setLocal(dst)
 		ss.sock.Store(sock)
-		s.byAddr[from] = ss
 		ss.hsAt.Store(monoNow())
 	}
 	// A running session keeps its address until the client uses the new
@@ -689,6 +693,26 @@ func (s *Server) roamSessions() []*serverSession {
 	return all
 }
 
+// moveTo registers ss at the client address from, in place of its old
+// one. Two clients cannot send from one address at once, so a session
+// that was there has a client that left it (a NAT gave its port to
+// another device, say): it sends nothing until its client turns up
+// again (see serverSession.lost), rather than send that client's traffic
+// to whoever has the address now. It reports whether ss itself was lost.
+// Call with mu held.
+func (s *Server) moveTo(ss *serverSession, from netip.AddrPort) (wasLost bool) {
+	if s.byAddr[ss.addr()] == ss {
+		delete(s.byAddr, ss.addr())
+	}
+	if prev := s.byAddr[from]; prev != nil && prev != ss {
+		prev.lost.Store(true)
+	}
+	ss.setAddr(from)
+	wasLost = ss.lost.Swap(false)
+	s.byAddr[from] = ss
+	return wasLost
+}
+
 func (s *Server) remove(ss *serverSession) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -746,6 +770,7 @@ type serverSession struct {
 	noBye       atomic.Bool // the client said goodbye: none needed back
 
 	to        atomic.Pointer[netip.AddrPort]
+	lost      atomic.Bool           // another session has the address now (see Server.moveTo)
 	src       atomic.Pointer[local] // address the client sends to
 	sock      atomic.Pointer[udpSock]
 	pend      atomic.Pointer[pendingKeys] // nil once the client confirmed
@@ -790,6 +815,11 @@ func (ss *serverSession) setLocal(l local) {
 // write sends datagrams to the client from the address it sends to. If
 // that address is gone from this machine, the kernel chooses again.
 func (ss *serverSession) write(pkts [][]byte) error {
+	if ss.lost.Load() {
+		// Another client has the address now (see Server.moveTo):
+		// these are lost, as on any path while a client moves.
+		return nil
+	}
 	sock := ss.sock.Load()
 	p := ss.src.Load()
 	var src local
@@ -840,7 +870,9 @@ func (ss *serverSession) receiveWith(k *keys, pkt []byte) bool {
 	}
 	ss.accepted(k, time.Now().UnixNano())
 	if ipLen(pt) > 0 {
-		queue(ss.in, bp, pt)
+		if queue(ss.in, bp, pt) {
+			ss.srv.dropped.Add(1)
+		}
 	} else {
 		bye := ss.control(k, pt)
 		bufs.Put(bp)
@@ -915,6 +947,7 @@ func (ss *serverSession) deliver(p []byte) {
 	case ss.in <- bp:
 	default:
 		bufs.Put(bp)
+		ss.srv.dropped.Add(1)
 	}
 }
 

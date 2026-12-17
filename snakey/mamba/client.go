@@ -510,8 +510,8 @@ func (s *clientSession) fromServer(pt []byte) {
 // unopened or as copies: datagrams the replay window refuses (copies of
 // one already taken, or too old), and datagrams that are neither data
 // under the session's keys nor a valid answer to a waiting rekey.
-// Packets that opened but were then dropped (a full queue, no IP packet
-// inside) are not counted here.
+// Packets that opened but held no IP packet are not counted here. (A full
+// queue drops nothing: the client waits for room.)
 func (s *clientSession) Dropped() uint64 { return s.dropped.Load() }
 
 // Changed is closed when the server sends new parameters (tunnel.Watchable).

@@ -308,7 +308,10 @@ func (d *Device) DropPinsExcept(keep netip.Addr) {
 	// out by Configure; with the pin gone it goes in, or traffic to the
 	// address would leave by the default route.
 	d.excluded = slices.DeleteFunc(d.excluded, func(r netip.Prefix) bool {
-		if _, pinned := d.pins[r.Addr()]; pinned {
+		// keep stays outside even when it has no pin: Configure left
+		// its exact route out because it is the server (Settings.Keep)
+		// and nothing wider covered it.
+		if _, pinned := d.pins[r.Addr()]; pinned || r.Addr() == keep {
 			return false
 		}
 		if run("route", "-n", "add", family(r.Addr()), "-net", r.String(), "-interface", d.name) != nil {

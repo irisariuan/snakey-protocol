@@ -23,6 +23,11 @@ in the code:
   flight when a packet is sent and every ACK or loss as one batch, which BBR
   needs. Taken from apernet/quic-go (commit 08fa30b2, "custom congestion
   control interface") and fitted to v0.66.0.
+- `http3/conn.go`: the error for a datagram whose quarter stream ID is too
+  large names that ID. Upstream wraps `err` there with `%w`, but `err` is
+  always nil at that point, so the debug log read
+  `invalid quarter stream id: %!w(<nil>)`. Still so on upstream master
+  (checked 2026-12-17, commit 9e5983c).
 
 Why: snakey carries IP packets in QUIC DATAGRAM frames. The TCP connections
 inside the tunnel already run their own congestion control. Stock quic-go

@@ -103,6 +103,9 @@ func (d *Device) Configure(s Settings) error {
 		}
 		i := slices.IndexFunc(s.Addresses, func(p netip.Prefix) bool { return p.Addr().Is4() == is4 })
 		if i < 0 {
+			// No address of this family is left. Its routes (say a
+			// kill switch's block) keep the old source address but
+			// still lead into the tunnel, so nothing leaks.
 			continue
 		}
 		src := s.Addresses[i].Addr().String()

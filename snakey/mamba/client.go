@@ -585,7 +585,7 @@ func (s *clientSession) send(pt []byte) error {
 func (s *clientSession) WritePackets(pkts [][]byte) error {
 	select {
 	case <-s.done:
-		return tunnel.ErrClosed
+		return s.closedErr()
 	default:
 	}
 	var splits []int
@@ -611,17 +611,14 @@ func (s *clientSession) WritePackets(pkts [][]byte) error {
 		bufs.Put(bp)
 	}
 	s.sentAt(time.Now().UnixNano())
-	return err
+	return s.writeErr(err)
 }
 
 // ReadPackets reads at least one packet and whatever else is waiting.
 func (s *clientSession) ReadPackets(b [][]byte, sizes []int) (int, error) {
 	n, ok := readQueued(s.in, s.done, b, sizes)
 	if !ok {
-		if err, ok := s.err.Load().(error); ok && err != nil {
-			return 0, err
-		}
-		return 0, tunnel.ErrClosed
+		return 0, s.closedErr()
 	}
 	return n, nil
 }
@@ -633,20 +630,41 @@ func (s *clientSession) ReadPacket(b []byte) (int, error) {
 		bufs.Put(bp)
 		return n, nil
 	case <-s.done:
-		if err, ok := s.err.Load().(error); ok && err != nil {
-			return 0, err
-		}
-		return 0, tunnel.ErrClosed
+		return 0, s.closedErr()
 	}
 }
 
 func (s *clientSession) WritePacket(b []byte) ([]byte, error) {
 	select {
 	case <-s.done:
-		return nil, tunnel.ErrClosed
+		return nil, s.closedErr()
 	default:
 	}
-	return nil, s.send(b)
+	return nil, s.writeErr(s.send(b))
+}
+
+// closedErr is why the session ended: the error it failed with (such as
+// tunnel.ErrParamsChanged), so callers that see the end from the write
+// side learn the same reason as the read side, or tunnel.ErrClosed.
+func (s *clientSession) closedErr() error {
+	if err, ok := s.err.Load().(error); ok && err != nil {
+		return err
+	}
+	return tunnel.ErrClosed
+}
+
+// writeErr turns a send error that only happened because the session
+// ended meanwhile (fail closes the socket) into the reason it ended.
+func (s *clientSession) writeErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	select {
+	case <-s.done:
+		return s.closedErr()
+	default:
+		return err
+	}
 }
 
 func (s *clientSession) Params() tunnel.Params { return s.params.Load() }

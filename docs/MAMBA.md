@@ -190,8 +190,8 @@ Viper also sends ACKs: carrying 200 packets of 1,000 bytes to the device cost
   no cryptography), then decrypts with at most 8 of the closest fits.
   A random packet fits about one key set in 2000. Checking the counters
   still reads every session's keys, so the cost of such a packet grows
-  with the number of sessions (about 3 µs at 256 sessions on a 2.3 GHz
-  x86 core), but the decryptions do not.
+  with the number of sessions (a few microseconds at a few hundred
+  sessions; `BenchmarkRoamJunk`), but the decryptions do not.
 - IPv6 underneath not tested (the test machine has no IPv6). No security
   review.
 

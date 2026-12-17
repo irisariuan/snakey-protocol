@@ -23,6 +23,17 @@ func (d *Device) Configure(s Settings) error {
 	// The on-link routes of the addresses are appended below: never into
 	// the caller's array (cmd/snakey passes the session's Params.Routes).
 	s.Routes = slices.Clip(s.Routes)
+	var addedAddrs, addedRoutes []netip.Prefix
+	// On a failure, what was added stays recorded: a retry must not add
+	// it again ("route add" refuses a route that exists) and the next
+	// Configure that works removes what is no longer wanted.
+	fail := func(err error) error {
+		d.addrs = keepTriedAddrs(d.addrs, addedAddrs)
+		d.pmu.Lock() // Protect changes routes too
+		d.routes = keepTried(d.routes, addedRoutes)
+		d.pmu.Unlock()
+		return err
+	}
 	for _, a := range s.Addresses {
 		if a.Bits() < a.Addr().BitLen() {
 			s.Routes = append(s.Routes, a.Masked())
@@ -45,8 +56,9 @@ func (d *Device) Configure(s Settings) error {
 			err = run("ifconfig", d.name, "inet6", a.Addr().String(), "prefixlen", strconv.Itoa(a.Bits()), "alias")
 		}
 		if err != nil {
-			return err
+			return fail(err)
 		}
+		addedAddrs = append(addedAddrs, a)
 	}
 	routes := splitDefault(append(append([]netip.Prefix(nil), s.Routes...), s.Block...))
 	// A tunnel route for exactly the server's address would be the same
@@ -75,7 +87,7 @@ func (d *Device) Configure(s Settings) error {
 		// routes take over, or the tunnel would try to run inside
 		// itself.
 		if err := d.pin(s.Keep); err != nil {
-			return err
+			return fail(err)
 		}
 	}
 	for _, r := range routes {
@@ -83,8 +95,9 @@ func (d *Device) Configure(s Settings) error {
 			continue
 		}
 		if err := run("route", "-n", "add", family(r.Addr()), "-net", r.String(), "-interface", d.name); err != nil {
-			return err
+			return fail(err)
 		}
+		addedRoutes = append(addedRoutes, r)
 	}
 	for _, old := range d.routes {
 		if !slices.Contains(routes, old) {

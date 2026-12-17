@@ -455,11 +455,28 @@ type clientRunner struct {
 	dialer     *tunnel.Dialer
 	log        *slog.Logger
 
+	// openTUN creates the tunnel interface; nil means tun.Open. Tests
+	// put a fake interface here.
+	openTUN func(name string, mtu int) (tunDevice, error)
+
 	mu      sync.Mutex
-	dev     *tun.Device
+	dev     tunDevice
 	held    *heldDevice
 	applied tun.Settings
-	dns     *systemDNS // nil when the system's DNS is left alone
+	// dirty says a change to the interface failed part way: it may hold
+	// more than applied, so the next apply runs even for applied.
+	dirty bool
+	dns   *systemDNS // nil when the system's DNS is left alone
+}
+
+// tunDevice is what the client uses of its tunnel interface: a
+// *tun.Device, or a fake one in tests.
+type tunDevice interface {
+	tunnel.Device
+	Name() string
+	Configure(tun.Settings) error
+	Protect(netip.Addr) error
+	DropPinsExcept(keep netip.Addr)
 }
 
 // clientState is what a client remembers between runs, so that the next
@@ -511,23 +528,30 @@ func sameSettings(a, b tun.Settings) bool {
 
 // apply puts settings on the interface, creating it if needed. An
 // interface that is already up is changed in place, so there is no moment
-// without it.
-func (r *clientRunner) apply(set tun.Settings) (*tun.Device, error) {
+// without it. If the change fails, that interface stays, with what it had
+// before (tun.Configure adds the new routes before it removes old ones),
+// so the kill switch is never taken down by a change that did not work:
+// only an interface this call created is closed again.
+func (r *clientRunner) apply(set tun.Settings) (tunDevice, error) {
 	dev, _, err := r.applyNew(set)
 	return dev, err
 }
 
 // applyNew is apply that also returns the interface's holder when this
 // call created the interface, and nil when it already existed.
-func (r *clientRunner) applyNew(set tun.Settings) (*tun.Device, *heldDevice, error) {
+func (r *clientRunner) applyNew(set tun.Settings) (tunDevice, *heldDevice, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.dev != nil && sameSettings(r.applied, set) {
+	if r.dev != nil && !r.dirty && sameSettings(r.applied, set) {
 		return r.dev, nil, nil
 	}
 	var created *heldDevice
 	if r.dev == nil {
-		dev, err := tun.Open(r.cfg.TUN, set.MTU)
+		open := r.openTUN
+		if open == nil {
+			open = openTUN
+		}
+		dev, err := open(r.cfg.TUN, set.MTU)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -535,12 +559,24 @@ func (r *clientRunner) applyNew(set tun.Settings) (*tun.Device, *heldDevice, err
 		r.dev, r.held = dev, created
 	}
 	if err := r.dev.Configure(set); err != nil {
-		r.dev.Close()
-		r.dev, r.held = nil, nil
+		if created != nil {
+			r.dev.Close()
+			r.dev, r.held = nil, nil
+		} else {
+			r.dirty = true
+		}
 		return nil, nil, err
 	}
-	r.applied = set
+	r.applied, r.dirty = set, false
 	return r.dev, created, nil
+}
+
+func openTUN(name string, mtu int) (tunDevice, error) {
+	dev, err := tun.Open(name, mtu)
+	if err != nil {
+		return nil, err // not a typed nil in the interface
+	}
+	return dev, nil
 }
 
 // block brings the kill switch up before the first connection. A client
@@ -681,6 +717,10 @@ func (r *clientRunner) runOnce(ctx context.Context) (woke bool, err error) {
 func (r *clientRunner) up(s tunnel.Session, p tunnel.Params) (string, *heldDevice, error) {
 	dev, created, err := r.applyNew(r.settings(p, s.Underlay()))
 	if err != nil {
+		// The interface may stay (the kill switch), but this session
+		// ends: the routes its dial kept outside the tunnel go, as
+		// closing the interface used to remove them.
+		r.dropPins(netip.Addr{})
 		return "", nil, err
 	}
 	if u := s.Underlay(); u.IsValid() {
@@ -838,36 +878,59 @@ func (r *clientRunner) restoreDNS() {
 	r.log.Info("system DNS restored")
 }
 
+// followRetry is how long follow waits before it tries again routes it
+// could not apply; the wait doubles with each failure, up to 30 s.
+var followRetry = time.Second
+
 // follow applies what the server changes during the session: routes and
 // DNS (and DNS that comes later than the session, as on the fast path,
 // where it arrives in its own message), and a new invite.
-func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, applied tunnel.Params) {
+func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, seen tunnel.Params) {
 	w, watchable := s.(tunnel.Watchable)
 	t := time.NewTicker(200 * time.Millisecond)
 	defer t.Stop()
+	routes := seen.Routes // the routes the interface has
+	// Routes that could not be applied are tried again, less and less
+	// often: each try runs a command per route.
+	var failed []netip.Prefix
+	var retry time.Duration // 0: failed holds nothing
+	var nextTry time.Time
 	for {
 		var changed <-chan struct{}
 		if watchable {
 			changed = w.Changed()
 		}
 		p := s.Params()
-		if !slices.Equal(p.Routes, applied.Routes) {
+		// retry > 0: the last try failed, and the interface may hold
+		// part of it even if the server is back to the routes it has.
+		switch {
+		case retry == 0 && slices.Equal(p.Routes, routes):
+		case retry > 0 && slices.Equal(p.Routes, failed) && time.Now().Before(nextTry):
+			// Not yet time for the next try.
+		default:
 			if _, err := r.apply(r.settings(p, s.Underlay())); err != nil {
-				r.log.Warn("could not apply the server's new routes", "err", err)
+				// The interface keeps the routes it had.
+				if retry == 0 || !slices.Equal(p.Routes, failed) {
+					r.log.Warn("could not apply the server's new routes; keeping the old ones and trying again", "err", err)
+					retry = 0
+				}
+				retry = min(max(2*retry, followRetry), 30*time.Second)
+				failed, nextTry = p.Routes, time.Now().Add(retry)
 			} else {
 				r.log.Info("the server changed the routes", "routes", p.Routes)
+				routes, retry = p.Routes, 0
 			}
 		}
 		if r.dns != nil && len(p.DNS) > 0 && !slices.Equal(p.DNS, r.dns.nowOrNil()) {
 			r.setDNS(p.DNS)
 		}
-		if p.Invite != applied.Invite {
+		if p.Invite != seen.Invite {
 			r.takeInvite(p.Invite)
 		}
-		if !slices.Equal(p.Routes, applied.Routes) || !slices.Equal(p.DNS, applied.DNS) {
+		if !slices.Equal(p.Routes, seen.Routes) || !slices.Equal(p.DNS, seen.DNS) {
 			r.saveState(p)
 		}
-		applied = p
+		seen = p
 		select {
 		case <-ctx.Done():
 			return

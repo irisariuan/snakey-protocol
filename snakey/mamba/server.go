@@ -422,9 +422,10 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	}
 	if early != nil {
 		// Tries of one dial are retryAfter apart by the client's clock
-		// (their timestamps); a later dial may well send the same packet
-		// again (an app's retransmission) and that one is passed on.
-		retry := bytes.Equal(early, ss.lastEarly) && ts-ss.lastEarlyTS <= uint64(2*retryAfter)
+		// (their timestamps), allowing one lost try in between; a later
+		// dial may well send the same packet again (an app's
+		// retransmission) and that one is passed on.
+		retry := bytes.Equal(early, ss.lastEarly) && ts-ss.lastEarlyTS < uint64(3*retryAfter)
 		ss.lastEarlyTS = ts
 		if retry {
 			early = nil

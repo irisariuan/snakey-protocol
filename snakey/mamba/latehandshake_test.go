@@ -211,9 +211,20 @@ func TestRedialPassesSamePacketAgain(t *testing.T) {
 	if got := recv(t, w.srvDev.Out); testkit.Tag(got) != 5 {
 		t.Fatalf("tag %d", testkit.Tag(got))
 	}
-	// As if the first dial was more than two retries ago.
+	// As if the first dial was two retries ago (one try lost between):
+	// still the same dial, so a copy.
 	w.srv.mu.Lock()
 	ss := w.srv.byKey[w.cliPub]
+	ss.lastEarlyTS -= uint64(2*retryAfter + time.Millisecond)
+	w.srv.mu.Unlock()
+	w.dial(t, early)
+	select {
+	case got := <-w.srvDev.Out:
+		t.Fatalf("retry's copy passed on (tag %d)", testkit.Tag(got))
+	case <-time.After(200 * time.Millisecond):
+	}
+	// As if the last try was three retries ago: a new dial.
+	w.srv.mu.Lock()
 	ss.lastEarlyTS -= uint64(3 * retryAfter)
 	w.srv.mu.Unlock()
 	w.dial(t, early)

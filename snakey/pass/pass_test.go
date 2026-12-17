@@ -520,6 +520,8 @@ func TestClientSkipsProxy(t *testing.T) {
 		"SNAKEY_PASS_GW="+ln.Addr().String(),
 		"HTTP_PROXY="+proxy.URL, "http_proxy="+proxy.URL,
 		"NO_PROXY=", "no_proxy=",
+		// Go ignores HTTP_PROXY when this is set (CGI).
+		"REQUEST_METHOD=",
 	)
 	out, err := cmd.CombinedOutput()
 	if proxied.Load() != 0 {
@@ -530,5 +532,45 @@ func TestClientSkipsProxy(t *testing.T) {
 	}
 	if direct.Load() != 1 {
 		t.Fatalf("gateway got %d requests", direct.Load())
+	}
+}
+
+// TestClientRefusesRedirects checks that the pass client never follows a
+// redirect: it talks only to the server's tunnel address, and a 307 or 308
+// would send the request body (the guest's pin and Mamba key) on to any
+// address, outside the tunnel and in plaintext.
+func TestClientRefusesRedirects(t *testing.T) {
+	var hits int32
+	var mu sync.Mutex
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		w.Write([]byte(`{"id":"x","renewed":["x"]}`))
+	}))
+	defer elsewhere.Close()
+	for _, code := range []int{http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, elsewhere.URL+r.URL.Path, code)
+		}))
+		ap := netip.MustParseAddrPort(gw.Listener.Addr().String())
+		for _, hc := range []*http.Client{nil, {Timeout: 5 * time.Second}} {
+			cl := &Client{Gateway: ap.Addr(), Port: int(ap.Port()), HTTP: hc}
+			if _, err := cl.Issue(context.Background(), Request{Name: "phone", Pin: "p"}); err == nil {
+				t.Fatalf("%d: Issue followed a redirect", code)
+			}
+			if _, err := cl.Renew(context.Background(), []string{"x"}); err == nil {
+				t.Fatalf("%d: Renew followed a redirect", code)
+			}
+			if hc != nil && hc.CheckRedirect != nil {
+				t.Fatal("the caller's client was changed")
+			}
+		}
+		gw.Close()
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if hits != 0 {
+		t.Fatalf("the redirect target got %d requests", hits)
 	}
 }

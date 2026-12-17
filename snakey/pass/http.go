@@ -255,7 +255,8 @@ type Client struct {
 	Port int
 	// HTTP is the client to use. Its transport must reach Gateway
 	// through the tunnel. nil uses a client with a 10 s timeout that
-	// never goes through a proxy.
+	// never goes through a proxy. Redirects are never followed, whatever
+	// its CheckRedirect says.
 	HTTP *http.Client
 }
 
@@ -291,10 +292,17 @@ func (c *Client) do(ctx context.Context, path string, in, out any) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	hc := c.HTTP
-	if hc == nil {
-		hc = defaultHTTP
+	var hc http.Client
+	if c.HTTP != nil {
+		hc = *c.HTTP
+	} else {
+		hc = *defaultHTTP
 	}
+	// Never follow a redirect: the service is only ever at Gateway,
+	// through the tunnel. A 307 or 308 would send the body on to any
+	// address, outside the tunnel and in plaintext. A redirect answer
+	// fails below as any non-2xx does.
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := hc.Do(req)
 	if err != nil {
 		return fmt.Errorf("pass: %w", err)

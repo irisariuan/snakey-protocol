@@ -200,10 +200,23 @@ func (d *Device) deletePinRoutes(a netip.Addr) {
 	if !ok {
 		return
 	}
-	if p.onLink {
-		run("route", "-n", "delete", family(a), "-net", netip.PrefixFrom(a, a.BitLen()).String(), "-interface", p.iface)
-	} else {
-		run("route", "-n", "delete", family(a), "-host", a.String())
+	// The pin can also vanish by itself (routes on an address go when
+	// its link goes down): then a delete without a mask would take
+	// whatever entry has the key a. Delete only what is still our pin.
+	cur, err := routeGet(a, a.String())
+	if err != nil {
+		return // cannot tell; keep the record (a new add fails closed)
+	}
+	if cur.isHost(a) && cur.iface == p.iface && (p.onLink || cur.gateway == p.gateway) {
+		var err error
+		if p.onLink {
+			err = run("route", "-n", "delete", family(a), "-net", netip.PrefixFrom(a, a.BitLen()).String(), "-interface", p.iface)
+		} else {
+			err = run("route", "-n", "delete", family(a), "-host", a.String())
+		}
+		if err != nil {
+			return // still there: keep the record and its cleanup
+		}
 	}
 	delete(d.pins, a)
 	d.dropCleanup(a.String())

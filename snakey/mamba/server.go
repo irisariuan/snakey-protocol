@@ -596,7 +596,7 @@ func (ss *serverSession) send(pt []byte) error {
 	} else {
 		ap := bufs.Get().(*[]byte)
 		*ap = alt.sealSplit((*ap)[:0], atomic.AddUint64(&alt.sendCtr, 1)-1, pt, split)
-		err = ss.write([][]byte{*bp, *ap})
+		err = ss.write([][]byte{*ap, *bp})
 		bufs.Put(ap)
 	}
 	bufs.Put(bp)
@@ -618,7 +618,7 @@ func (ss *serverSession) sendControl(msg []byte) {
 	} else {
 		ap := bufs.Get().(*[]byte)
 		*ap = alt.seal((*ap)[:0], atomic.AddUint64(&alt.sendCtr, 1)-1, msg)
-		ss.write([][]byte{*bp, *ap})
+		ss.write([][]byte{*ap, *bp})
 		bufs.Put(ap)
 	}
 	bufs.Put(bp)
@@ -631,8 +631,9 @@ func (ss *serverSession) sendControl(msg []byte) {
 // alt is set only while a new session holds the answers to two tries and
 // the client has not yet shown which one it took (when the round trip is
 // longer than its retry it usually takes the older one): each packet then
-// goes out under both, and the client opens the copy under its keys and
-// drops the other. It stops at the client's first packet.
+// goes out under both (alt's copy first), and the client opens the copy
+// under its keys and drops the other. It stops at the client's first
+// packet.
 func (ss *serverSession) sendKeys() (k, alt *keys) {
 	if k := ss.cur.Load(); k != nil {
 		return k, nil
@@ -685,8 +686,18 @@ func (ss *serverSession) WritePackets(pkts [][]byte) error {
 		sealBatch(alt, pkts, outs[len(pkts):], splits)
 	}
 	wire := make([][]byte, len(outs))
-	for i, bp := range outs {
-		wire[i] = *bp
+	if alt == nil {
+		for i, bp := range outs {
+			wire[i] = *bp
+		}
+	} else {
+		// Pairs, the older try's copy first: the client usually took
+		// that one, and a failed write drops the rest of the batch.
+		m := len(pkts)
+		for i := 0; i < m; i++ {
+			wire[2*i] = *outs[m+i]
+			wire[2*i+1] = *outs[i]
+		}
 	}
 	// A failed UDP send is lost packets, not the end of the session.
 	ss.write(wire)

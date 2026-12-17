@@ -2719,8 +2719,10 @@ func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 // Linux refuses a send of more than UDP_MAX_SEGMENTS packets with EINVAL
 // (net/ipv4/udp.c, udp_send_skb), which would end the connection:
 // UDP_MAX_SEGMENTS is 64 up to Linux 6.8 and 128 since (include/linux/udp.h).
-// Stock quic-go never came near it: 20 KiB of full-size packets are 17 at
-// most. Small packets of one size would.
+// Stock quic-go never came near it: 20 KiB of full-size packets are 16 or
+// 17. Small packets of one size can, when more than 64 are ready at once
+// (the datagram queue in front holds 32, so that takes a run loop that
+// fell behind its senders).
 const maxGSOSegments = 64
 
 func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {

@@ -61,7 +61,7 @@ in the code:
     EINVAL, which would end the connection (`UDP_MAX_SEGMENTS` in
     `include/linux/udp.h` is 64 up to Linux 6.8 and 128 from 6.9;
     `udp_send_skb` in `net/ipv4/udp.c` makes the check). Stock quic-go never
-    came near it, because 20 KiB of full-size packets are 16 at most;
+    came near it, because 20 KiB of full-size packets are 16 or 17;
   - a send that is cut short by a larger packet needs two places in the send
     queue (the packets before it, and the buffer it starts), and `Send` on a
     full queue panics. Packets below full size are therefore only joined

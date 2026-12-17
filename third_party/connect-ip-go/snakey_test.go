@@ -210,6 +210,22 @@ func TestReadPacketsStopsAtTheLastBuffer(t *testing.T) {
 	}
 }
 
+// A closed tunnel hands out no packet, also not one that waits.
+func TestReadPacketsGivesNothingAfterClose(t *testing.T) {
+	c, str := newTestConn(t)
+	for i := range 5 {
+		str.datagrams <- datagram(0, udpPacket(testPeer, testLAN, 64, uint32(i)))
+	}
+	c.Close()
+	bufs := make([][]byte, 8)
+	for i := range bufs {
+		bufs[i] = make([]byte, 1500)
+	}
+	if n, err := c.ReadPackets(bufs, make([]int, len(bufs))); err == nil || n != 0 {
+		t.Fatalf("read %d packets with error %v from a closed tunnel", n, err)
+	}
+}
+
 // A read that waits ends with an error when the tunnel closes.
 func TestReadPacketsEndsOnClose(t *testing.T) {
 	c, _ := newTestConn(t)

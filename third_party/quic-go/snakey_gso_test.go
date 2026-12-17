@@ -228,3 +228,122 @@ func TestGSORandomSizes(t *testing.T) {
 		sendWithGSO(t, sizes, rng.IntN(sendQueueCapacity))
 	}
 }
+
+// scriptedHandler stops the sending at random points and changes the
+// ECN marking between packets, as pacing and ECN validation do.
+type scriptedHandler struct {
+	ackhandler.SentPacketHandler
+	rng *rand.Rand
+	ecn protocol.ECN
+	// registered[i] is the marking packet i was registered with.
+	registered []protocol.ECN
+}
+
+func (h *scriptedHandler) SentPacket(_ monotime.Time, _, _ protocol.PacketNumber, _ []ackhandler.StreamFrame, _ []ackhandler.Frame, _ protocol.EncryptionLevel, ecn protocol.ECN, _ protocol.ByteCount, _, _ bool) {
+	h.registered = append(h.registered, ecn)
+	if h.rng.IntN(12) == 0 {
+		h.ecn = []protocol.ECN{protocol.ECNNon, protocol.ECT0, protocol.ECT1}[h.rng.IntN(3)]
+	}
+}
+
+func (h *scriptedHandler) SendMode(monotime.Time) ackhandler.SendMode {
+	switch h.rng.IntN(20) {
+	case 0:
+		return ackhandler.SendPacingLimited
+	case 1:
+		return ackhandler.SendNone
+	}
+	return ackhandler.SendAny
+}
+func (h *scriptedHandler) ECNMode(bool) protocol.ECN    { return h.ecn }
+func (h *scriptedHandler) TimeUntilSend() monotime.Time { return 0 }
+
+// ecnSender is a gsoSender that also keeps the marking of every send.
+type ecnSender struct {
+	gsoSender
+	ecns []protocol.ECN
+}
+
+func (s *ecnSender) Send(p *udp.PacketBuffer, gsoSize uint16, ecn protocol.ECN) {
+	s.ecns = append(s.ecns, ecn)
+	s.gsoSender.Send(p, gsoSize, ecn)
+}
+
+// The connection calls sendPacketsWithGSO again and again, each call
+// ends where pacing, a change of the ECN marking or the send queue
+// stops it, and the queue empties in between. After every call, every
+// packet that was packed has been sent: whole, in order, once, in a
+// send the kernel takes, and with the marking it was registered with.
+func TestGSORandomStops(t *testing.T) {
+	rng := rand.New(rand.NewPCG(3, 4))
+	pick := []protocol.ByteCount{60, 60, 700, 1245, 1245, gsoTestMaxSize, gsoTestMaxSize}
+	for range 2000 {
+		sizes := make([]protocol.ByteCount, 1+rng.IntN(400))
+		for i := 0; i < len(sizes); {
+			size := pick[rng.IntN(len(pick))]
+			if rng.IntN(8) == 0 {
+				size = protocol.ByteCount(1 + rng.IntN(gsoTestMaxSize))
+			}
+			for run := 1 + rng.IntN(100); run > 0 && i < len(sizes); run-- {
+				sizes[i] = size
+				i++
+			}
+		}
+		pk := &gsoPacker{sizes: sizes}
+		handler := &scriptedHandler{rng: rng}
+		sender := &ecnSender{gsoSender: gsoSender{t: t}}
+		c := &Conn{
+			perspective:       protocol.PerspectiveClient,
+			config:            &Config{InitialPacketSize: gsoTestMaxSize},
+			packer:            pk,
+			sentPacketHandler: handler,
+			sendQueue:         sender,
+			connIDManager:     &connIDManager{},
+			logger:            utils.DefaultLogger,
+		}
+		checked, next := 0, 0 // sends looked at, and the packet that has to come next
+		for calls := 0; pk.next < len(sizes); calls++ {
+			if calls > 100*len(sizes) {
+				t.Fatal("the sending makes no progress")
+			}
+			// The run loop only sends while the queue has room.
+			sender.queued = rng.IntN(sendQueueCapacity)
+			if err := c.sendPacketsWithGSO(monotime.Now()); err != nil {
+				t.Fatal(err)
+			}
+			for ; checked < len(sender.sent); checked++ {
+				s := sender.sent[checked]
+				if s.segSize == 0 || len(s.data) == 0 {
+					t.Fatalf("send %d: %d bytes in packets of %d", checked, len(s.data), s.segSize)
+				}
+				segs := 0
+				for data := s.data; len(data) > 0; segs++ {
+					seg := data[:min(s.segSize, len(data))]
+					data = data[len(seg):]
+					if next >= pk.next {
+						t.Fatalf("send %d: more packets were sent than were packed", checked)
+					}
+					if len(seg) != int(sizes[next]) {
+						t.Fatalf("send %d: packet %d left as %d bytes, it has %d", checked, next, len(seg), sizes[next])
+					}
+					for _, b := range seg {
+						if b != byte(next) {
+							t.Fatalf("send %d: packet %d carries bytes of another packet", checked, next)
+						}
+					}
+					if sender.ecns[checked] != handler.registered[next] {
+						t.Fatalf("send %d: packet %d was registered as %s and sent as %s",
+							checked, next, handler.registered[next], sender.ecns[checked])
+					}
+					next++
+				}
+				if segs > maxGSOSegments {
+					t.Fatalf("send %d: %d packets in one send, the kernel takes %d", checked, segs, maxGSOSegments)
+				}
+			}
+			if next != pk.next {
+				t.Fatalf("%d packets were packed and %d sent when the call returned", pk.next, next)
+			}
+		}
+	}
+}

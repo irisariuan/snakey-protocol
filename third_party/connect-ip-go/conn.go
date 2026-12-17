@@ -597,6 +597,12 @@ func (c *Conn) ReadPacket(b []byte) (n int, err error) {
 	if c.qlogger != nil && c.addQlogProducer() {
 		defer c.removeQlogProducer()
 	}
+	return c.readPacket(b)
+}
+
+// readPacket is ReadPacket without its hold on the qlog writer, which
+// the caller has. SNAKEY PATCH: split off for ReadPackets.
+func (c *Conn) readPacket(b []byte) (n int, err error) {
 start:
 	data, err := c.str.ReceiveDatagram(c.ctx)
 	if err != nil {
@@ -624,13 +630,21 @@ start:
 // SNAKEY PATCH: one wake-up of the reader takes a whole burst. A packet
 // dropped here is not logged (ReadPacket writes a log line for each).
 func (c *Conn) ReadPackets(bufs [][]byte, sizes []int) (int, error) {
-	n, err := c.ReadPacket(bufs[0])
+	// Every packet of the batch may write to the qlog.
+	if c.qlogger != nil && c.addQlogProducer() {
+		defer c.removeQlogProducer()
+	}
+	n, err := c.readPacket(bufs[0])
 	if err != nil {
 		return 0, err
 	}
 	sizes[0] = n
 	count := 1
 	for count < len(bufs) {
+		// A closed tunnel hands out nothing more, as ReadPacket.
+		if err := context.Cause(c.ctx); err != nil {
+			return 0, err
+		}
 		data, ok := c.str.ReceiveDatagramNow()
 		if !ok {
 			break

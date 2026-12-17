@@ -550,7 +550,7 @@ func (r *clientRunner) settings(p tunnel.Params, keep netip.Addr) tun.Settings {
 	if r.cfg.NoRoutes {
 		return set
 	}
-	set.Routes = p.Routes
+	set.Routes = withoutKeep(p.Routes, keep)
 	set.Keep = keep
 	if !r.cfg.NoKillSwitch {
 		var default4, any6 bool
@@ -563,6 +563,30 @@ func (r *clientRunner) settings(p tunnel.Params, keep netip.Addr) tun.Settings {
 		}
 	}
 	return set
+}
+
+// withoutKeep leaves out a host route for keep, the address the tunnel
+// itself runs to: it would take the place of the pin that keeps that
+// address outside the tunnel (both are the same host route), so the
+// tunnel would run into itself, and a reconnect that pins it again would
+// send what the route was for, such as lookups to a DNS server on the
+// server's own address, over the normal network. Wider routes that
+// contain keep are fine: the pin is more specific.
+func withoutKeep(routes []netip.Prefix, keep netip.Addr) []netip.Prefix {
+	if !keep.IsValid() {
+		return routes
+	}
+	keep = keep.Unmap()
+	host := netip.PrefixFrom(keep, keep.BitLen())
+	if !slices.ContainsFunc(routes, func(r netip.Prefix) bool { return r.Masked() == host }) {
+		return routes
+	}
+	return slices.DeleteFunc(slices.Clone(routes), func(r netip.Prefix) bool { return r.Masked() == host })
+}
+
+func withRoutes(p tunnel.Params, routes []netip.Prefix) tunnel.Params {
+	p.Routes = routes
+	return p
 }
 
 func sameSettings(a, b tun.Settings) bool {
@@ -753,9 +777,14 @@ func (r *clientRunner) up(s tunnel.Session, p tunnel.Params) (string, *heldDevic
 	if err != nil {
 		return "", nil, err
 	}
-	r.saveState(p)
-	r.setDNS(p.DNS)
-	r.dropUnroutedDNS(p, p.Routes)
+	inPlace := withoutKeep(p.Routes, s.Underlay())
+	r.saveState(withRoutes(p, inPlace))
+	if dnsRouted(p.DNS, p, inPlace) {
+		r.setDNS(p.DNS)
+	} else {
+		r.log.Warn("not using the server's DNS: it is on the address the tunnel runs to, so it cannot be reached through the tunnel", "dns", p.DNS)
+	}
+	r.dropUnroutedDNS(p, inPlace)
 	r.takeInvite(p.Invite)
 	return dev.Name(), created, nil
 }
@@ -958,17 +987,19 @@ func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, seen tunnel
 		// it over the normal network. (The server routes its DNS
 		// servers; see withHosts.)
 		if r.dns != nil && len(p.DNS) > 0 && !slices.Equal(p.DNS, r.dns.nowOrNil()) &&
-			dnsRouted(p.DNS, p, routes) {
+			dnsRouted(p.DNS, p, withoutKeep(routes, s.Underlay())) {
 			r.setDNS(p.DNS)
 		}
 		// After the set: a DNS server that took over needs no restore
 		// first, and one that could not be set is still dropped.
-		r.dropUnroutedDNS(p, routes)
+		r.dropUnroutedDNS(p, withoutKeep(routes, s.Underlay()))
 		if p.Invite != seen.Invite {
 			r.takeInvite(p.Invite)
 		}
 		if !slices.Equal(p.Routes, seen.Routes) || !slices.Equal(p.DNS, seen.DNS) {
-			r.saveState(p)
+			// Without the route to the server's own address, so that
+			// the next start does not block it either.
+			r.saveState(withRoutes(p, withoutKeep(p.Routes, s.Underlay())))
 		}
 		seen = p
 		select {

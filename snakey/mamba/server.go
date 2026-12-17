@@ -393,8 +393,24 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		ss.acked.Store(ss.rev.Load())
 	}
 	// The new keys are used for sending only once the client shows it
-	// has them, so a lost message 2 does not cut the tunnel.
-	ss.next.Store(k)
+	// has them, so a lost message 2 does not cut the tunnel. The keys of
+	// the try before stay too: a client takes the answer to either of its
+	// last two tries (see clientSession.handshake), so when the round trip
+	// is longer than its retry it may finish with the older answer.
+	// Both are replaced in one step, so a packet promoting the older
+	// keys at the same moment (on another socket's goroutine) cannot
+	// wipe out these, nor be undone by them. Handshakes run under s.mu
+	// and accepted only clears pend, so this loops at most twice.
+	for {
+		p := ss.pend.Load()
+		var prev *keys
+		if p != nil {
+			prev = p.next
+		}
+		if ss.pend.CompareAndSwap(p, &pendingKeys{next: k, alt: prev}) {
+			break
+		}
+	}
 	s.mu.Unlock()
 
 	ss.write([][]byte{out})
@@ -454,6 +470,10 @@ func (s *Server) remove(ss *serverSession) {
 	}
 }
 
+// pendingKeys are the keys of a handshake the client has not confirmed
+// yet: next from its latest try, alt from the try before.
+type pendingKeys struct{ next, alt *keys }
+
 type serverSession struct {
 	srv    *Server
 	key    Key
@@ -466,15 +486,16 @@ type serverSession struct {
 	rev, acked  atomic.Uint64
 	peerUpdates atomic.Bool
 
-	to             atomic.Pointer[netip.AddrPort]
-	src            atomic.Pointer[local] // address the client sends to
-	sock           atomic.Pointer[udpSock]
-	next, cur, old atomic.Pointer[keys]
-	sent           atomic.Uint64
-	lastSend       atomic.Int64
-	lastRecv       atomic.Int64
-	cls            *passthru.Classifier // nil unless passthrough is on
-	peerRx         atomic.Bool          // the client understands passthrough
+	to       atomic.Pointer[netip.AddrPort]
+	src      atomic.Pointer[local] // address the client sends to
+	sock     atomic.Pointer[udpSock]
+	pend     atomic.Pointer[pendingKeys] // nil once the client confirmed
+	cur, old atomic.Pointer[keys]
+	sent     atomic.Uint64
+	lastSend atomic.Int64
+	lastRecv atomic.Int64
+	cls      *passthru.Classifier // nil unless passthrough is on
+	peerRx   atomic.Bool          // the client understands passthrough
 
 	in        chan *[]byte
 	done      chan struct{}
@@ -522,7 +543,11 @@ func (ss *serverSession) write(pkts [][]byte) error {
 // receive decrypts a data packet if it belongs to this session. It runs
 // only on the server's read goroutine.
 func (ss *serverSession) receive(pkt []byte) bool {
-	for _, k := range []*keys{ss.next.Load(), ss.cur.Load(), ss.old.Load()} {
+	var next, alt *keys
+	if p := ss.pend.Load(); p != nil {
+		next, alt = p.next, p.alt
+	}
+	for _, k := range [...]*keys{next, alt, ss.cur.Load(), ss.old.Load()} {
 		if k == nil {
 			continue
 		}
@@ -551,13 +576,13 @@ func (ss *serverSession) receive(pkt []byte) bool {
 }
 
 // accepted notes a packet that decrypted under k: the session is alive,
-// and if k are the newest keys the client has them, so the server switches
-// to them too.
+// and if k are keys of the latest handshake (either of its last two
+// tries) the client has them, so the server switches to them too. The
+// other try's keys are dropped: the client never uses them.
 func (ss *serverSession) accepted(k *keys, now int64) {
-	if k == ss.next.Load() {
+	if p := ss.pend.Load(); p != nil && (k == p.next || k == p.alt) && ss.pend.CompareAndSwap(p, nil) {
 		ss.old.Store(ss.cur.Load())
 		ss.cur.Store(k)
-		ss.next.CompareAndSwap(k, nil)
 	}
 	ss.lastRecv.Store(now)
 }
@@ -626,7 +651,10 @@ func (ss *serverSession) sendKeys() *keys {
 	if k := ss.cur.Load(); k != nil {
 		return k
 	}
-	return ss.next.Load()
+	if p := ss.pend.Load(); p != nil {
+		return p.next
+	}
+	return nil
 }
 
 // WritePackets sends a batch: encrypted on several cores, sent with as

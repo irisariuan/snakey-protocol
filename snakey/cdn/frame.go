@@ -94,16 +94,22 @@ func readFrame(r io.Reader, buf []byte) (typ byte, body []byte, err error) {
 	if _, err := io.ReadFull(r, buf[:n]); err != nil {
 		return 0, nil, err
 	}
-	body = buf[:n]
-	if hdr[0] == framePadded {
-		if n < 2 {
-			return 0, nil, errFrame
-		}
-		plen := int(binary.BigEndian.Uint16(body))
-		if plen > n-2 {
-			return 0, nil, errFrame
-		}
-		body = body[2 : 2+plen]
+	body, err = frameBody(hdr[0], buf[:n])
+	return hdr[0], body, err
+}
+
+// frameBody returns what a frame of type typ carries: for framePadded
+// the packet without its length and padding, else the body as it is.
+func frameBody(typ byte, body []byte) ([]byte, error) {
+	if typ != framePadded {
+		return body, nil
 	}
-	return hdr[0], body, nil
+	if len(body) < 2 {
+		return nil, errFrame
+	}
+	plen := int(binary.BigEndian.Uint16(body))
+	if plen > len(body)-2 {
+		return nil, errFrame
+	}
+	return body[2 : 2+plen], nil
 }

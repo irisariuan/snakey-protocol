@@ -21,6 +21,9 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Test
+        # Throwaway runner: the live mDNS tests in snakey/pair may talk on its network.
+        env:
+          SNAKEY_LIVE_MDNS: "1"
         run: go test -race ./...
       - name: Cross-compile
         run: |

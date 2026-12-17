@@ -140,3 +140,42 @@ func TestBlockSkipsServerAddressDNS(t *testing.T) {
 		t.Fatal("last run's DNS on the server's own address was put in place at start")
 	}
 }
+
+// An address Protect pinned stays pinned for as long as the interface,
+// also after a later lookup of the server gave other addresses: a DNS
+// server on it must not be used.
+func TestProtectedAddressStaysPinned(t *testing.T) {
+	a := netip.MustParseAddr("203.0.113.7")
+	b := netip.MustParseAddr("198.51.100.9")
+	dns, sets := recordDNS(t)
+	o := &fakeOpener{}
+	d := &tunnel.Dialer{}
+	d.Prime("server.test", []netip.Addr{a})
+	r := &clientRunner{openTUN: o.open, log: slog.New(slog.DiscardHandler), dns: dns,
+		dialer: d, statePath: filepath.Join(t.TempDir(), "client.state.json")}
+	defer r.close()
+	if _, err := r.apply(killSwitchSettings(pfx("0.0.0.0/0"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.protect(a); err != nil {
+		t.Fatal(err)
+	}
+	d2 := &tunnel.Dialer{} // the server's name now resolves to b only
+	d2.Prime("server.test", []netip.Addr{b})
+	r.dialer = d2
+	s := &underlaySession{fakeSession: newFakeSession(), underlay: b}
+	p := s.Params()
+	p.Routes = []netip.Prefix{pfx("0.0.0.0/0")}
+	p.DNS = []netip.Addr{a}
+	if _, _, err := r.up(s, p); err != nil {
+		t.Fatal(err)
+	}
+	if len(sets()) != 0 {
+		t.Fatal("the system was pointed at a DNS server on an address Protect pinned outside the tunnel")
+	}
+	// A new interface has no pins from the old one.
+	r.close()
+	if got := r.pinned(netip.Addr{}); slices.Contains(got, a) {
+		t.Fatalf("pins of a closed interface still listed: %v", got)
+	}
+}

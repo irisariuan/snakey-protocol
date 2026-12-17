@@ -153,6 +153,11 @@ func (s *udpSock) sentSome() {
 // starts a new run, because nothing says that the queue stayed full
 // while nothing was sent: two refused keepalives ten seconds apart are
 // not a queue that was full for ten seconds.
+//
+// Writers on other goroutines note their own sends a moment after the
+// system call, so a datagram that got out just now may not have ended
+// the run yet. That can only matter to a run that is already about
+// fullFor old.
 func (s *udpSock) refusedOne() (tooLong bool) {
 	s.fullMu.Lock()
 	defer s.fullMu.Unlock()

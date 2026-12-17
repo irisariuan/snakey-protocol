@@ -29,7 +29,7 @@ func TestDNSRouted(t *testing.T) {
 		{[]netip.Addr{a("10.1.0.1"), a("1.1.1.1")}, []netip.Prefix{pfx("10.0.0.0/8")}, false},
 		{[]netip.Addr{a("::ffff:1.1.1.1")}, []netip.Prefix{pfx("1.1.1.1/32")}, true},
 	} {
-		if got := dnsRouted(c.dns, p, c.inPlace); got != c.want {
+		if got := dnsRouted(c.dns, p, c.inPlace, nil); got != c.want {
 			t.Errorf("dnsRouted(%v, in place %v) = %v, want %v", c.dns, c.inPlace, got, c.want)
 		}
 	}

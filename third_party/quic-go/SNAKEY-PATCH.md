@@ -48,6 +48,38 @@ in the code:
   program that uses this quic-go for HTTP datagrams with other settings has
   to do the same sum.
 
+- Packets of one size leave in one system call (`connection.go`,
+  `sendPacketsWithGSO`; Linux only, where quic-go uses UDP segmentation
+  offload). Stock quic-go joins only full-size packets. A packet that
+  carries one DATAGRAM frame is as large as the IP packet inside plus a
+  fixed overhead, which is a little under full size, so every tunnelled
+  packet cost one `sendmsg`. Now a send holds packets of whatever size the
+  first one has; a smaller packet may end it (the kernel allows a short last
+  packet), and a larger one starts the next send. Three limits keep this
+  safe:
+  - at most 64 packets per send (`maxGSOSegments`): Linux refuses more with
+    EINVAL, which would end the connection (`UDP_MAX_SEGMENTS` in
+    `include/linux/udp.h` is 64 up to Linux 6.8 and 128 from 6.9;
+    `udp_send_skb` in `net/ipv4/udp.c` makes the check). Stock quic-go never
+    came near it, because 20 KiB of full-size packets are 16 or 17;
+  - a send that is cut short by a larger packet needs two places in the send
+    queue (the packets before it, and the buffer it starts), and `Send` on a
+    full queue panics. Packets below full size are therefore only joined
+    while the queue has two free places (`sendQueue.CanTakeTwo`,
+    `send_queue.go`); with one free place they go out one per send as before;
+  - the send says how large its packets are (`segSize`), where stock quic-go
+    always said "full size". The fallback for a network card without
+    segmentation offload (`sconn.Write`, `send_conn.go`) cuts the buffer at
+    that size, so it stays right.
+
+  `snakey_gso_test.go` tests this function alone with a fake packer and send
+  queue (run it with `go test .` in this directory; `go test ./...` at the
+  top of the repository does not reach into this module).
+- `Stream.ReceiveDatagramNow` and `RequestStream.ReceiveDatagramNow`
+  (`http3/stream.go`, `http3/state_tracking_stream.go`) return a datagram
+  that already waits, without blocking. `third_party/connect-ip-go` uses it
+  to hand a whole burst to its reader in one call.
+
 Why (congestion control): snakey carries IP packets in QUIC DATAGRAM frames.
 The TCP connections inside the tunnel already run their own congestion
 control. Stock quic-go puts every DATAGRAM frame under its own Reno controller

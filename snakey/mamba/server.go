@@ -346,7 +346,11 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		return
 	}
 	p.Passthrough = true
-	reply, err := json.Marshal(msg2Params{Params: p, MambaSession: sid, MambaRev: &rev})
+	m2 := msg2Params{Params: p, MambaSession: sid, MambaRev: &rev}
+	if legacyMsg2.Load() {
+		m2 = msg2Params{Params: p}
+	}
+	reply, err := json.Marshal(m2)
 	if err != nil {
 		return
 	}
@@ -397,7 +401,13 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		ss = &serverSession{srv: s, key: pub, dev: dev, mtu: p.MTU, sid: sid,
 			in: make(chan *[]byte, queueLen), done: make(chan struct{}),
 			noticed: make(chan struct{})}
-		ss.rev.Store(rev)
+		// Its own updates are numbered above any revOf sent, also
+		// after message 2's rev was read.
+		next := rev
+		if revOf != nil {
+			next = max(next, revOf.rev.Load())
+		}
+		ss.rev.Store(next)
 		ss.acked.Store(rev)
 		ss.params.Store(p)
 		if s.cfg.Passthrough {
@@ -535,6 +545,10 @@ type msg2Params struct {
 	MambaSession string  `json:",omitempty"`
 	MambaRev     *uint64 `json:",omitempty"`
 }
+
+// legacyMsg2 makes servers send message 2 as builds from before
+// MambaSession and MambaRev did (for tests).
+var legacyMsg2 atomic.Bool
 
 // newSID returns a random name for a session's updates.
 func newSID() string {

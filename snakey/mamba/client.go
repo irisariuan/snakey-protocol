@@ -411,16 +411,18 @@ func (s *clientSession) slow(pkt []byte) {
 		// copy of an older one must not undo these parameters. A server
 		// that named its numbering before and now sends no name was
 		// replaced by an older build, which numbers from 1 again.
-		older := false
+		older, renumbered := false, false
 		switch {
 		case m.MambaSession != "" && m.MambaRev != nil:
 			if m.MambaSession == s.srvSID && *m.MambaRev < s.lastRev.Load() {
 				older = true
 			} else {
+				renumbered = m.MambaSession != s.srvSID
 				s.srvSID = m.MambaSession
 				s.lastRev.Store(*m.MambaRev)
 			}
 		case s.srvSID != "":
+			renumbered = true
 			s.srvSID = ""
 			s.lastRev.Store(0)
 		}
@@ -428,8 +430,13 @@ func (s *clientSession) slow(pkt []byte) {
 			s.params.Store(p)
 		}
 		s.ptServer.Store(p.Passthrough)
-		if old := s.cur.Load(); old != nil {
+		if old := s.cur.Load(); old != nil && !renumbered {
 			s.prev.Store(old)
+		} else {
+			// A new numbering is another server session: what still
+			// comes under the old keys (a late update of the old
+			// numbering) must not count in the new one.
+			s.prev.Store(nil)
 		}
 		s.cur.Store(k)
 		s.heard(time.Now().UnixNano())

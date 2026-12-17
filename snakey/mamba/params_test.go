@@ -3,6 +3,7 @@ package mamba
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"slices"
 	"sync/atomic"
@@ -282,5 +283,28 @@ func TestNoNoticeCutsWithGoodbye(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatalf("late %v: the client never heard it was cut", late)
 		}
+	}
+}
+
+// A session that ended itself over a params change reports that reason
+// on every path, so a caller that first sees the end on the write side
+// (tunnel.Pump takes whichever side fails first) still learns it must
+// fetch the new parameters instead of seeing only a closed pipe.
+func TestEndedSessionGivesReasonOnWrites(t *testing.T) {
+	w := newRestartWorld(t)
+	s, _, _ := w.dial(t)
+	s.fail(tunnel.ErrParamsChanged)
+	s.Close() // a later Close keeps the first reason
+	pkt := testkit.UDP4(clientAddr, lanHost, 100, 9)
+	if _, err := s.WritePacket(pkt); !errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Errorf("WritePacket: %v, want ErrParamsChanged", err)
+	}
+	if err := s.WritePackets([][]byte{pkt}); !errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Errorf("WritePackets: %v, want ErrParamsChanged", err)
+	}
+	// A send that fails because the session ended meanwhile gives the
+	// reason, not the socket's error.
+	if err := s.writeErr(net.ErrClosed); !errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Errorf("writeErr after the end: %v, want ErrParamsChanged", err)
 	}
 }

@@ -59,6 +59,7 @@ import (
 	"fmt"
 	"hash"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/flynn/noise"
@@ -204,6 +205,13 @@ type keys struct {
 	sendCtr    uint64 // next counter to send; atomic
 	window     window // touched only by the receiving goroutine
 	born       int64  // unix nanoseconds
+
+	// Server side only. rev is the newest update the parameters in this
+	// handshake's message 2 carried (set before the keys are shared).
+	// peerRx says the client said under these keys that it understands
+	// passthrough packets: it says so again after each handshake.
+	rev    uint64
+	peerRx atomic.Bool
 }
 
 // seal appends a data packet carrying pt to out, using counter n.

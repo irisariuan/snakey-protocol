@@ -228,7 +228,9 @@ func (r *Router) sendBatches(qs *queued, s BatchSession) {
 		work = append(work[:0], batch...)
 		// On an error the session's own read loop notices the
 		// failure and detaches it.
-		s.WritePackets(work)
+		if s.WritePackets(work) == nil {
+			writeAnswers(r.dev, s)
+		}
 		for _, p := range batch {
 			r.bufs.Put(p[:cap(p)])
 		}

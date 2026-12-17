@@ -2715,13 +2715,33 @@ func (c *Conn) sendPacketsWithoutGSO(now monotime.Time) error {
 	}
 }
 
+// maxGSOSegments is how many packets one GSO send may hold. SNAKEY PATCH.
+// Linux refuses a send of more than UDP_MAX_SEGMENTS packets with EINVAL
+// (net/ipv4/udp.c, udp_send_skb), which would end the connection:
+// UDP_MAX_SEGMENTS is 64 up to Linux 6.8 and 128 since (include/linux/udp.h).
+// Stock quic-go never came near it: 20 KiB of full-size packets are 16 or
+// 17. Small packets of one size can, when more than 64 are ready at once
+// (the datagram queue in front holds 32, so that takes a run loop that
+// fell behind its senders).
+const maxGSOSegments = 64
+
 func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 	buf := udp.GetLargePacketBuffer()
 	maxSize := c.maxPacketSize()
+	// SNAKEY PATCH: segSize is the size of the packets in buf. GSO sends
+	// one buffer as packets of one size (the last may be shorter). Stock
+	// quic-go only joins full-size packets (segSize == maxSize); packets
+	// that carry one DATAGRAM frame each are all a little smaller, and
+	// went out one system call per packet. They are joined too now, as
+	// long as they are the same size.
+	var segSize protocol.ByteCount
+	// segs counts the packets in buf (see maxGSOSegments).
+	var segs int
 
 	ecn := c.sentPacketHandler.ECNMode(true)
 	for {
 		var dontSendMore bool
+		startLen := buf.Len()
 		size, err := c.appendOneShortHeaderPacket(buf, maxSize, ecn, now)
 		if err != nil {
 			if err != errNothingToPack {
@@ -2732,6 +2752,20 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 				return nil
 			}
 			dontSendMore = true
+		} else if segSize == 0 {
+			segSize, segs = size, 1
+		} else if size > segSize {
+			// SNAKEY PATCH: a larger packet cannot follow smaller ones in
+			// one GSO buffer. Send what came before it, and let it start
+			// the next buffer. The check below (CanTakeTwo) made sure
+			// that the send queue takes both.
+			next := udp.GetLargePacketBuffer()
+			next.Data = append(next.Data, buf.Data[startLen:]...)
+			buf.Data = buf.Data[:startLen]
+			c.sendQueue.Send(buf, uint16(segSize), ecn)
+			buf, segSize, segs = next, size, 1
+		} else {
+			segs++
 		}
 
 		if !dontSendMore {
@@ -2749,14 +2783,22 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 
 		// Append another packet if
 		// 1. The congestion controller and pacer allow sending more
-		// 2. The last packet appended was a full-size packet
+		// 2. The last packet appended was as large as the ones before it
+		//    (SNAKEY PATCH: stock quic-go asks for a full-size packet)
 		// 3. The next packet will have the same ECN marking
 		// 4. We still have enough space for another full-size packet in the buffer
-		if !dontSendMore && size == maxSize && nextECN == ecn && buf.Len()+maxSize <= buf.Cap() {
+		// 5. SNAKEY PATCH: if the packets are not full-size, the next one
+		//    may be larger and need a buffer of its own: the send queue
+		//    must have room for both buffers
+		// 6. SNAKEY PATCH: the buffer holds fewer packets than the kernel
+		//    takes in one send (small packets reach that long before the
+		//    buffer is full)
+		if !dontSendMore && size == segSize && nextECN == ecn && buf.Len()+maxSize <= buf.Cap() &&
+			(segSize == maxSize || c.sendQueue.CanTakeTwo()) && segs < maxGSOSegments {
 			continue
 		}
 
-		c.sendQueue.Send(buf, uint16(maxSize), ecn)
+		c.sendQueue.Send(buf, uint16(segSize), ecn)
 
 		if dontSendMore {
 			return nil
@@ -2775,6 +2817,7 @@ func (c *Conn) sendPacketsWithGSO(now monotime.Time) error {
 
 		ecn = nextECN
 		buf = udp.GetLargePacketBuffer()
+		segSize, segs = 0, 0
 	}
 }
 

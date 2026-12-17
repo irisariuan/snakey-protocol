@@ -18,7 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	connectip "github.com/quic-go/connect-ip-go"
+	connectip "github.com/irisariuan/snakey-protocol/third_party/connect-ip-go"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/yosida95/uritemplate/v3"
@@ -130,6 +130,10 @@ type fastSession struct {
 	// the IPv6 one. Invalid addresses mean no chaff for that version.
 	chaff [2][2]netip.Addr
 	sent  atomic.Uint64
+	// answers are the ICMP answers of WritePackets that Answers has
+	// not handed out yet.
+	answerMu sync.Mutex
+	answers  [][]byte
 
 	closeOnce sync.Once
 	closeFn   func()
@@ -188,6 +192,69 @@ func (s *fastSession) ReadPacket(b []byte) (int, error) {
 		}
 		return n, nil
 	}
+}
+
+// ReadPackets reads at least one packet, and every packet that arrived
+// with it (tunnel.BatchSession): the device then gets the whole burst in
+// one write.
+func (s *fastSession) ReadPackets(bufs [][]byte, sizes []int) (int, error) {
+	for {
+		got, err := s.conn.ReadPackets(bufs, sizes)
+		if err != nil {
+			return 0, err
+		}
+		n := 0
+		for i := range got {
+			if shape.IsChaff(bufs[i][:sizes[i]]) {
+				continue
+			}
+			if n != i {
+				// Close the gap chaff left: the caller's buffers
+				// swap places, none is lost.
+				bufs[n], bufs[i] = bufs[i], bufs[n]
+				sizes[n] = sizes[i]
+			}
+			n++
+		}
+		if n > 0 {
+			return n, nil
+		}
+	}
+}
+
+// WritePackets sends the packets in order (tunnel.BatchSession). The
+// answer that WritePacket returns for a packet too large for a QUIC
+// datagram (ICMP "too large") is kept for Answers.
+func (s *fastSession) WritePackets(pkts [][]byte) error {
+	for _, b := range pkts {
+		icmp, err := s.WritePacket(b)
+		if err != nil {
+			return err
+		}
+		if len(icmp) > 0 {
+			s.answerMu.Lock()
+			if len(s.answers) < maxAnswers {
+				s.answers = append(s.answers, icmp)
+			}
+			s.answerMu.Unlock()
+		}
+	}
+	return nil
+}
+
+// maxAnswers is how many ICMP answers the session keeps between two
+// calls of Answers. One per flow is all a sender needs, and a batch of
+// packets that are all too large must not become as many answers.
+const maxAnswers = 8
+
+// Answers returns the ICMP answers to packets that WritePackets could
+// not send (tunnel.Answerer).
+func (s *fastSession) Answers() [][]byte {
+	s.answerMu.Lock()
+	defer s.answerMu.Unlock()
+	a := s.answers
+	s.answers = nil
+	return a
 }
 
 func (s *fastSession) WritePacket(b []byte) ([]byte, error) {

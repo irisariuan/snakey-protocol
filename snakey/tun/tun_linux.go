@@ -24,13 +24,22 @@ func (d *Device) Configure(s Settings) error {
 	if err := run("ip", "link", "set", "dev", d.name, "mtu", strconv.Itoa(s.MTU), "up"); err != nil {
 		return err
 	}
+	var addedAddrs, applied []netip.Prefix
+	// On a failure, what was added stays recorded, so that the next
+	// Configure that works removes what is no longer wanted.
+	fail := func(err error) error {
+		d.addrs = keepTried(d.addrs, addedAddrs)
+		d.routes = keepTried(d.routes, applied)
+		return err
+	}
 	for _, a := range s.Addresses {
 		if slices.Contains(d.addrs, a) {
 			continue
 		}
 		if err := run("ip", "addr", "replace", a.String(), "dev", d.name); err != nil {
-			return err
+			return fail(err)
 		}
+		addedAddrs = append(addedAddrs, a)
 	}
 	wanted := append([]netip.Prefix(nil), s.Routes...)
 	for _, b := range s.Block {
@@ -45,11 +54,10 @@ func (d *Device) Configure(s Settings) error {
 		// routes take over, or the tunnel would try to run inside
 		// itself.
 		if err := d.pin(s.Keep); err != nil {
-			return err
+			return fail(err)
 		}
 	}
 	blockOnly := splitDefault(s.Block)
-	var applied []netip.Prefix
 	for _, r := range routes {
 		if onLink(s.Addresses, r) {
 			continue
@@ -66,7 +74,7 @@ func (d *Device) Configure(s Settings) error {
 			}
 		}
 		if err != nil {
-			return err
+			return fail(err)
 		}
 		applied = append(applied, r)
 	}

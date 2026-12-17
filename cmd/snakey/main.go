@@ -836,6 +836,10 @@ func (r *clientRunner) restoreDNS() {
 	r.log.Info("system DNS restored")
 }
 
+// followRetry is how long follow waits before it tries again routes it
+// could not apply; the wait doubles with each failure, up to 30 s.
+var followRetry = time.Second
+
 // follow applies what the server changes during the session: routes and
 // DNS (and DNS that comes later than the session, as on the fast path,
 // where it arrives in its own message), and a new invite.
@@ -844,28 +848,35 @@ func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, seen tunnel
 	t := time.NewTicker(200 * time.Millisecond)
 	defer t.Stop()
 	routes := seen.Routes // the routes the interface has
+	// Routes that could not be applied are tried again, less and less
+	// often: each try runs a command per route.
 	var failed []netip.Prefix
-	warned := false // the failure to apply failed was logged
+	var retry time.Duration // 0: failed holds nothing
+	var nextTry time.Time
 	for {
 		var changed <-chan struct{}
 		if watchable {
 			changed = w.Changed()
 		}
 		p := s.Params()
-		if !slices.Equal(p.Routes, routes) {
+		switch {
+		case slices.Equal(p.Routes, routes):
+			retry = 0
+		case retry > 0 && slices.Equal(p.Routes, failed) && time.Now().Before(nextTry):
+			// Not yet time for the next try.
+		default:
 			if _, err := r.apply(r.settings(p, s.Underlay())); err != nil {
-				// The interface keeps the routes it had. Try again
-				// at the next tick.
-				if !warned || !slices.Equal(failed, p.Routes) {
+				// The interface keeps the routes it had.
+				if retry == 0 || !slices.Equal(p.Routes, failed) {
 					r.log.Warn("could not apply the server's new routes; keeping the old ones and trying again", "err", err)
+					retry = 0
 				}
-				failed, warned = p.Routes, true
+				retry = min(max(2*retry, followRetry), 30*time.Second)
+				failed, nextTry = p.Routes, time.Now().Add(retry)
 			} else {
 				r.log.Info("the server changed the routes", "routes", p.Routes)
-				routes, warned = p.Routes, false
+				routes, retry = p.Routes, 0
 			}
-		} else {
-			warned = false
 		}
 		if r.dns != nil && len(p.DNS) > 0 && !slices.Equal(p.DNS, r.dns.nowOrNil()) {
 			r.setDNS(p.DNS)

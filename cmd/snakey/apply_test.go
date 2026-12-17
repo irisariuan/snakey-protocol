@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ type fakeTUN struct {
 	failNext  bool           // the next Configure fails
 	failAll   bool           // every Configure fails
 	set       []tun.Settings // settings that were put in place
+	tries     int            // calls of Configure
 	closed    bool
 	closeOnce sync.Once
 	done      chan struct{}
@@ -48,6 +50,7 @@ func (d *fakeTUN) Protect(netip.Addr) error { return nil }
 func (d *fakeTUN) Configure(s tun.Settings) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.tries++
 	if d.closed {
 		return errors.New("configured after close")
 	}
@@ -63,6 +66,12 @@ func (d *fakeTUN) isClosed() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.closed
+}
+
+func (d *fakeTUN) configured() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.tries
 }
 
 func (d *fakeTUN) last() tun.Settings {
@@ -181,14 +190,26 @@ func (s *routeSession) Params() tunnel.Params {
 	return p
 }
 
-// When the server's new routes cannot be put in place during a session,
-// the old ones stay and the new ones are tried again, rather than given up
-// until the server changes them once more.
-func TestFollowRetriesRoutesThatFailed(t *testing.T) {
+// countWarns is a log handler that counts warnings.
+type countWarns struct{ n *atomic.Int32 }
+
+func (h countWarns) Enabled(context.Context, slog.Level) bool { return true }
+func (h countWarns) Handle(_ context.Context, r slog.Record) error {
+	if r.Level == slog.LevelWarn {
+		h.n.Add(1)
+	}
+	return nil
+}
+func (h countWarns) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h countWarns) WithGroup(string) slog.Handler      { return h }
+
+// startFollow runs follow on a session whose routes change at once to
+// routes an interface that fails every change cannot take.
+func startFollow(t *testing.T, warns *atomic.Int32) (*clientRunner, *routeSession, *fakeTUN, func()) {
+	t.Helper()
 	o := &fakeOpener{}
-	r := &clientRunner{openTUN: o.open, log: slog.New(slog.DiscardHandler),
+	r := &clientRunner{openTUN: o.open, log: slog.New(countWarns{warns}),
 		dialer: &tunnel.Dialer{}, statePath: filepath.Join(t.TempDir(), "client.state.json")}
-	defer r.close()
 	s := &routeSession{fakeSession: newFakeSession(), routes: []netip.Prefix{pfx("10.0.0.0/8")}}
 	start := s.Params()
 	if _, err := r.apply(r.settings(start, netip.Addr{})); err != nil {
@@ -198,21 +219,38 @@ func TestFollowRetriesRoutesThatFailed(t *testing.T) {
 	dev.mu.Lock()
 	dev.failAll = true
 	dev.mu.Unlock()
-
-	ctx, cancel := contextWithTimeout(t, 10*time.Second)
+	s.mu.Lock()
+	s.routes = []netip.Prefix{pfx("10.0.0.0/8"), pfx("172.16.0.0/12")}
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		r.follow(ctx, s, start)
 	}()
-	defer func() { cancel(); <-done }()
+	return r, s, dev, func() { cancel(); <-done; r.close() }
+}
 
-	s.mu.Lock()
-	s.routes = []netip.Prefix{pfx("10.0.0.0/8"), pfx("172.16.0.0/12")}
-	s.mu.Unlock()
-	time.Sleep(500 * time.Millisecond) // a few failed tries
+// When the server's new routes cannot be put in place during a session,
+// the old ones stay and the new ones are tried again, rather than given up
+// until the server changes them once more. The failure is logged once.
+func TestFollowRetriesRoutesThatFailed(t *testing.T) {
+	defer func(d time.Duration) { followRetry = d }(followRetry)
+	followRetry = 10 * time.Millisecond
+	var warns atomic.Int32
+	r, s, dev, stop := startFollow(t, &warns)
+	defer stop()
+	for deadline := time.Now().Add(5 * time.Second); dev.configured() < 4; { // 1 at the start + 3 failed
+		if time.Now().After(deadline) {
+			t.Fatalf("the routes were tried %d times, want them tried again after failing", dev.configured()-1)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if dev.isClosed() {
 		t.Fatal("routes that could not be applied closed the interface")
+	}
+	if n := warns.Load(); n != 1 {
+		t.Fatalf("%d warnings for one route set that keeps failing, want 1", n)
 	}
 	dev.mu.Lock()
 	dev.failAll = false
@@ -222,7 +260,21 @@ func TestFollowRetriesRoutesThatFailed(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("the new routes were never put in place once that worked again: %v", dev.last())
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Each try runs a command per route, so a failure that does not go away
+// is not tried at every tick.
+func TestFollowBacksOffFailedRoutes(t *testing.T) {
+	defer func(d time.Duration) { followRetry = d }(followRetry)
+	followRetry = time.Second
+	var warns atomic.Int32
+	_, _, dev, stop := startFollow(t, &warns)
+	defer stop()
+	time.Sleep(900 * time.Millisecond) // 4 ticks
+	if n := dev.configured() - 1; n != 1 {
+		t.Fatalf("the failed routes were tried %d times in 900 ms, want 1 (the next try waits 1 s)", n)
 	}
 }
 

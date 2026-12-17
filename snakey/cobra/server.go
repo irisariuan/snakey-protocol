@@ -36,6 +36,10 @@ type Config struct {
 	// already encrypted (package passthru). Off by default. The server
 	// understands such frames from clients either way.
 	Passthrough bool
+
+	// afterReply, if set, runs right after the server wrote message 2;
+	// tests use it to hold the server there.
+	afterReply func()
 }
 
 // maxPending bounds connections that have not finished a handshake or a
@@ -244,13 +248,6 @@ func (s *Server) handshake(c net.Conn, first []byte) bool {
 	if err != nil {
 		return false
 	}
-	peerMac := newMacKey(pub)
-	if _, err := c.Write(packHandshake(&peerMac, out)); err != nil {
-		c.Close()
-		return true
-	}
-	c.SetReadDeadline(time.Time{})
-
 	ss := &serverSession{core: newCore(lanes, s.ep.Shape, p.MTU), srv: s, key: pub, dev: dev,
 		secret: secret, next: make([]uint32, lanes)}
 	ss.params.Store(p)
@@ -270,17 +267,38 @@ func (s *Server) handshake(c net.Conn, first []byte) bool {
 	ss.laneDown = func(*lane) { ss.lastDown.Store(time.Now().UnixNano()) }
 	ss.lastDown.Store(time.Now().UnixNano())
 
+	// The join tokens must work before message 2 leaves: a client opens
+	// its other lanes as soon as it reads message 2, and a join that came
+	// before its token would look like a bad handshake and go unanswered.
+	// The session replaces an older one only once message 2 is sent.
 	s.mu.Lock()
-	old := s.byKey[pub]
-	s.byKey[pub] = ss
 	ss.next[0] = 1 // generation 0 of lane 0 is this connection
 	for i := range lanes {
 		ss.addTokens(i, ss.next[i])
 	}
 	s.mu.Unlock()
+
+	peerMac := newMacKey(pub)
+	c.SetWriteDeadline(time.Now().Add(handshakeTimeout))
+	_, err = c.Write(packHandshake(&peerMac, out))
+	c.SetWriteDeadline(time.Time{})
+	if s.cfg.afterReply != nil {
+		s.cfg.afterReply()
+	}
+	if err != nil {
+		ss.Close()
+		c.Close()
+		return true
+	}
+
+	s.mu.Lock()
+	old := s.byKey[pub]
+	s.byKey[pub] = ss
+	s.mu.Unlock()
 	if old != nil {
 		old.Close()
 	}
+	c.SetReadDeadline(time.Time{})
 
 	l0 := newLane(0, 0, c, newSealer(&secret, 0, 0, toClient), newOpener(&secret, 0, 0, toServer))
 	l0.up.Store(true)

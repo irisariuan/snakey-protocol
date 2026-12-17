@@ -249,7 +249,7 @@ func (s *Server) handshake(c net.Conn, first []byte) bool {
 		return false
 	}
 	ss := &serverSession{core: newCore(lanes, s.ep.Shape, p.MTU), srv: s, key: pub, dev: dev,
-		secret: secret, next: make([]uint32, lanes)}
+		secret: secret, next: make([]uint32, lanes), ts: ts}
 	ss.params.Store(p)
 	ss.peer = dev.Name
 	ss.onControl = func(pt []byte) {
@@ -312,6 +312,14 @@ func (s *Server) handshake(c net.Conn, first []byte) bool {
 	default:
 	}
 	old := s.byKey[pub]
+	if old != nil && old.ts > ts {
+		// A newer handshake from this device finished first: it keeps
+		// the session, and this older one ends.
+		s.mu.Unlock()
+		ss.Close()
+		c.Close()
+		return true
+	}
 	s.byKey[pub] = ss
 	s.mu.Unlock()
 	if old != nil {
@@ -380,6 +388,7 @@ type serverSession struct {
 	key      mamba.Key
 	dev      auth.Device
 	secret   [secretSize]byte
+	ts       uint64   // timestamp of the handshake's message 1
 	next     []uint32 // oldest generation accepted per lane; under srv.mu
 	lastDown atomic.Int64
 	closeMu  sync.Once

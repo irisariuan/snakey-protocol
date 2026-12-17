@@ -378,7 +378,7 @@ func (c *rawConn) receiveDatagrams() error {
 		}
 		if quarterStreamID > maxQuarterStreamID {
 			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeDatagramError), "")
-			return fmt.Errorf("invalid quarter stream id: %w", err)
+			return fmt.Errorf("invalid quarter stream id: %d", quarterStreamID) // SNAKEY PATCH: was %w with a nil err
 		}
 		streamID := quic.StreamID(4 * quarterStreamID)
 		c.streamMx.Lock()

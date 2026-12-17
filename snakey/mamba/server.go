@@ -264,18 +264,38 @@ func (s *Server) slow(sock *udpSock, pkt []byte, from netip.AddrPort, dst local,
 	s.dropped.Add(1)
 }
 
-// roam tries a packet from an unknown address against every session: a
+// roam tries a packet from an unknown address against the sessions: a
 // client whose network changed keeps its keys but not its address.
+//
+// Anyone can send such a packet, so it must not cost an AEAD open per
+// session: a session is tried only if the packet's counter is one its
+// client could be sending (see roamable), which a random counter is for
+// about one key set in 2000. A session that has another client's
+// packets or a newer address of its own is found again in other ways:
+// a client gets no answers, so it starts a new handshake within
+// UnansweredAfter, and new keys count from 0.
 func (s *Server) roam(sock *udpSock, pkt []byte, from netip.AddrPort, dst local, skip *serverSession) bool {
+	if len(pkt) < Overhead {
+		return false
+	}
 	s.mu.Lock()
-	all := make([]*serverSession, 0, len(s.byKey))
+	// An earlier packet of the same read batch may have moved the
+	// session here already (the batch looked addresses up before it).
+	moved := s.byAddr[from]
+	if moved == skip {
+		moved = nil
+	}
+	var cand []*serverSession
+	if moved != nil {
+		cand = append(cand, moved)
+	}
 	for _, ss := range s.byKey {
-		if ss != skip {
-			all = append(all, ss)
+		if ss != skip && ss != moved && ss.roamable(pkt) {
+			cand = append(cand, ss)
 		}
 	}
 	s.mu.Unlock()
-	for _, ss := range all {
+	for _, ss := range cand {
 		if ss.receive(pkt) {
 			s.mu.Lock()
 			if s.byAddr[ss.addr()] == ss {
@@ -290,6 +310,42 @@ func (s *Server) roam(sock *udpSock, pkt []byte, from netip.AddrPort, dst local,
 		}
 	}
 	return false
+}
+
+// roamAhead is how far past the newest counter it has seen from a key
+// set a packet from a new address may be: 2^20 packets is over 5 s of
+// sending at 2 Gbit/s, longer than a client sends unanswered before it
+// starts a new handshake (UnansweredAfter).
+const roamAhead = 1 << 20
+
+// roamable reports whether pkt's counter is one this session's client
+// could be sending under any of its key sets: not yet seen, and at most
+// roamAhead past the newest one seen (or below roamAhead if none was).
+// It costs no cryptography.
+func (ss *serverSession) roamable(pkt []byte) bool {
+	var next, alt *keys
+	if p := ss.pend.Load(); p != nil {
+		next, alt = p.next, p.alt
+	}
+	low := counterOf(pkt)
+	for _, k := range [...]*keys{next, alt, ss.cur.Load(), ss.old.Load()} {
+		if k != nil && k.roamable(low) {
+			return true
+		}
+	}
+	return false
+}
+
+func (k *keys) roamable(low uint32) bool {
+	w := &k.window
+	n := decodeCounter(w.top, w.any, low)
+	if !w.fresh(n) {
+		return false
+	}
+	if !w.any {
+		return n < roamAhead
+	}
+	return n <= w.top || n-w.top <= roamAhead
 }
 
 // handshake answers a message 1 whose mac1 checked out.

@@ -24,14 +24,19 @@ import (
 // lpFrom and lpFromlen must not be on the stack for overlapped sockets.
 func TestPlainReadsKeepStacksIntact(t *testing.T) {
 	const readers = 16
+	// The bug lived only in Windows; elsewhere a short run is enough.
 	dur := 2 * time.Second
-	if testing.Short() {
+	if runtime.GOOS != "windows" || testing.Short() {
 		dur = 300 * time.Millisecond
 	}
 	stop := make(chan struct{})
 	var bad atomic.Int64
 	var reads atomic.Int64
 	var wg sync.WaitGroup
+	// Stops every goroutine, also when setup fails half way.
+	var once sync.Once
+	shutdown := func() { once.Do(func() { close(stop); wg.Wait() }) }
+	defer shutdown()
 
 	// Moves stacks: a collection shrinks the stacks of parked goroutines
 	// that use little of them, which copies them elsewhere.
@@ -119,7 +124,10 @@ func TestPlainReadsKeepStacksIntact(t *testing.T) {
 				}
 				rc.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 				n, err := rw.ReadBatch(ms, 0)
-				if err == nil && n == 1 && !wellFormed(ms[0].Buffers[0][:ms[0].N]) {
+				if err != nil || n != 1 {
+					continue // a timeout; the collector still ran
+				}
+				if !wellFormed(ms[0].Buffers[0][:ms[0].N]) {
 					bad.Add(1)
 				}
 				reads.Add(1)
@@ -128,13 +136,12 @@ func TestPlainReadsKeepStacksIntact(t *testing.T) {
 	}
 
 	time.Sleep(dur)
-	close(stop)
-	wg.Wait()
+	shutdown()
 	if n := bad.Load(); n > 0 {
 		t.Fatalf("%d of %d reads found a stack changed under them", n, reads.Load())
 	}
-	if reads.Load() == 0 {
-		t.Fatal("no reads happened")
+	if n := reads.Load(); n < readers {
+		t.Fatalf("only %d datagrams read; the test proved nothing", n)
 	}
 }
 

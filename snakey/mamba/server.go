@@ -592,7 +592,9 @@ func (ss *serverSession) receive(pkt []byte) bool {
 // tries) the client has them, so the server switches to them too. The
 // other try's keys are dropped: the client never uses them.
 func (ss *serverSession) accepted(k *keys, now int64) {
-	if p := ss.pend.Load(); p != nil && (k == p.next || k == p.alt) {
+	// k != cur: a packet under the keys in use confirms nothing (see
+	// promote), and must not take the lock.
+	if p := ss.pend.Load(); p != nil && (k == p.next || k == p.alt) && k != ss.cur.Load() {
 		ss.promote(p, k)
 	}
 	ss.lastRecv.Store(now)

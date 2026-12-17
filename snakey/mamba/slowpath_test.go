@@ -45,3 +45,43 @@ func TestSlowPathSkipsKeysTheBatchTried(t *testing.T) {
 		t.Fatal("server: did not open the packet with the old keys")
 	}
 }
+
+// A packet under the client's previous keys waits for room in a full
+// queue, as one under the current keys does, instead of being dropped.
+func TestClientPreviousKeysWaitForFullQueue(t *testing.T) {
+	send, recv := testKeys(t)
+	cs := &clientSession{in: make(chan *[]byte, 1), done: make(chan struct{})}
+	defer close(cs.done)
+	_, cur := rawKeys(t)
+	cs.cur.Store(cur)
+	cs.prev.Store(recv)
+	filler := new([]byte)
+	cs.in <- filler
+	pkt := send.seal(nil, 0, testIPv4())
+	took := make(chan bool, 1)
+	go func() { took <- cs.receive(pkt, nil) }()
+	select {
+	case <-took:
+		t.Fatal("receive returned while the queue was full: the packet was dropped")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if bp := <-cs.in; bp != filler {
+		t.Fatal("the queue did not hold the filler first")
+	}
+	select {
+	case ok := <-took:
+		if !ok {
+			t.Fatal("receive did not take the packet")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("receive still waits with room in the queue")
+	}
+	select {
+	case bp := <-cs.in:
+		if len(*bp) != 20 || (*bp)[0] != 0x45 {
+			t.Fatalf("queued % x, want the sent IPv4 header", *bp)
+		}
+	default:
+		t.Fatal("the packet never reached the queue")
+	}
+}

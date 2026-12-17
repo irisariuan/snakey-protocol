@@ -510,8 +510,8 @@ func (s *clientSession) fromServer(pt []byte) {
 // unopened or as copies: datagrams the replay window refuses (copies of
 // one already taken, or too old), and datagrams that are neither data
 // under the session's keys nor a valid answer to a waiting rekey.
-// Packets that opened but were then dropped (a full queue, no IP packet
-// inside) are not counted here.
+// Packets that opened but held no IP packet are not counted here. (A full
+// queue drops nothing: the client waits for room.)
 func (s *clientSession) Dropped() uint64 { return s.dropped.Load() }
 
 // Changed is closed when the server sends new parameters (tunnel.Watchable).
@@ -548,15 +548,13 @@ func (s *clientSession) receive(pkt []byte, skip *keys) bool {
 		s.heard(time.Now().UnixNano())
 		if len(pt) > 0 && pt[0] == 0 {
 			s.fromServer(pt)
-		} else if l := ipLen(pt); l > 0 {
-			*bp = pt[:l]
-			select {
-			case s.in <- bp:
-				return true
-			default:
-			}
+			bufs.Put(bp)
+			return true
 		}
-		bufs.Put(bp)
+		// Waits for room like the batch path: a packet under the
+		// previous keys (late, just after a rekey) is not lost to a
+		// full queue while one under the current keys would wait.
+		queueWait(s.in, s.done, bp, pt)
 		return true
 	}
 	return false

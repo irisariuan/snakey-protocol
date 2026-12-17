@@ -3,11 +3,15 @@ package connectip
 // SNAKEY PATCH: tests of what snakey added to this copy (ReadPackets).
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
+	"log"
 	"net/netip"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -244,5 +248,114 @@ func TestReadPacketsEndsOnClose(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the read did not end")
+	}
+}
+
+// However many packets are dropped, in whichever direction and by
+// whichever read, the log gets one line per dropLogInterval, and the
+// next line says how many went without one.
+func TestDroppedPacketsDoNotFloodTheLog(t *testing.T) {
+	var out bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&out)
+	lines := func() []string {
+		text := strings.TrimSpace(out.String())
+		if text == "" {
+			return nil
+		}
+		return strings.Split(text, "\n")
+	}
+
+	c, str := newTestConn(t)
+	other := netip.MustParseAddr("10.99.0.3")
+	const each = 500
+	bufs := make([][]byte, 8)
+	for i := range bufs {
+		bufs[i] = make([]byte, 1500)
+	}
+	sizes := make([]int, len(bufs))
+	flood := func() {
+		// On the way in: packets from an address the peer does not
+		// have, through the single read and through the batch read.
+		for range each {
+			str.datagrams <- datagram(0, udpPacket(other, testLAN, 64, 0))
+		}
+		str.datagrams <- datagram(0, udpPacket(testPeer, testLAN, 64, 1))
+		if _, err := c.ReadPacket(bufs[0]); err != nil {
+			t.Fatal(err)
+		}
+		str.datagrams <- datagram(0, udpPacket(testPeer, testLAN, 64, 2))
+		for range each {
+			str.datagrams <- datagram(0, udpPacket(other, testLAN, 64, 0))
+		}
+		str.datagrams <- datagram(0, udpPacket(testPeer, testLAN, 64, 3))
+		if n, err := c.ReadPackets(bufs, sizes); err != nil || n != 2 {
+			t.Fatalf("read %d packets, error %v", n, err)
+		}
+		// On the way out: packets at the end of their hop count.
+		for range each {
+			p := udpPacket(testLAN, testPeer, 64, 0)
+			p[8] = 1
+			if _, err := c.WritePacket(p); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// One line for each direction: what a local host makes the tunnel
+	// drop on the way out does not hide what the peer sends.
+	flood()
+	got := lines()
+	if len(got) != 2 {
+		t.Fatalf("%d log lines for %d dropped packets, want 2 (one per direction)", len(got), 3*each)
+	}
+	if !strings.Contains(got[0], "source address") || !strings.Contains(got[1], "can't be proxied") {
+		t.Fatalf("the lines are not one per direction: %q", got)
+	}
+	// The interval is over: the next dropped packet of each direction
+	// gets a line with the count of those before it.
+	c.dropsIn.next.Store(0)
+	c.dropsOut.next.Store(0)
+	flood()
+	got = lines()
+	if len(got) != 4 {
+		t.Fatalf("%d log lines after the interval, want 4", len(got))
+	}
+	if want := "and 999 more packets dropped"; !strings.Contains(got[2], want) {
+		t.Fatalf("the line does not count the packets before it: %q", got[2])
+	}
+	if want := "and 499 more packets dropped"; !strings.Contains(got[3], want) {
+		t.Fatalf("the line does not count the packets before it: %q", got[3])
+	}
+}
+
+// Many goroutines dropping at once: every packet is counted once, as a
+// line or in a line's count, and a packet without a line costs no memory.
+func TestDropLogCountsEveryPacket(t *testing.T) {
+	var d dropLog
+	const workers, each = 8, 20000
+	var lines, counted atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for i := range each {
+				if i == each/2 {
+					d.next.Store(0) // the interval is over
+				}
+				if skipped, ok := d.take(); ok {
+					lines.Add(1)
+					counted.Add(skipped)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if got := lines.Load() + counted.Load() + d.skipped.Load(); got != workers*each {
+		t.Fatalf("%d of %d dropped packets were counted", got, workers*each)
+	}
+	if lines.Load() < 1 || lines.Load() > workers+1 {
+		t.Fatalf("%d lines, want between 1 and %d", lines.Load(), workers+1)
+	}
+	if n := testing.AllocsPerRun(100, func() { d.take() }); n != 0 {
+		t.Fatalf("a dropped packet without a line allocates %v times", n)
 	}
 }

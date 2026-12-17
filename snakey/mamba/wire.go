@@ -30,8 +30,9 @@
 //
 // 20 bytes on top of the IP packet. There is no type byte and no session
 // index: a server finds the session by the packet's source address, and a
-// packet from an address it does not know is tried against each session's
-// keys (that is how a client that changed networks is found again). The
+// packet from an address it does not know is tried against the keys of
+// each session whose client could be using its counter (that is how a
+// client that changed networks is found again; see Server.roam). The
 // receiver rebuilds the full counter from the low 31 bits like a QUIC packet
 // number (RFC 9000 Appendix A.3), and the full counter is the AEAD nonce, so
 // a nonce is never reused within one key.
@@ -58,6 +59,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -221,6 +223,10 @@ type keys struct {
 	// passthrough packets: it says so again after each handshake.
 	rev    uint64
 	peerRx atomic.Bool
+	// from is where the message 1 that made these keys came from: a
+	// moved client's first packets under them come from there too (see
+	// Server.roamCandidates). Set before the keys are shared.
+	from netip.AddrPort
 }
 
 // seal appends a data packet carrying pt to out, using counter n.

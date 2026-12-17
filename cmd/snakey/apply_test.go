@@ -141,6 +141,15 @@ func TestApplyFailureKeepsTheInterface(t *testing.T) {
 	if !sameSettings(applied, first) {
 		t.Fatalf("after a failed change the client thinks %v is in place, want %v", applied, first)
 	}
+	// The failed change may have left part of itself on the interface:
+	// going back to the old settings is not skipped as already done.
+	tries := dev.configured()
+	if _, err := r.apply(first); err != nil {
+		t.Fatal(err)
+	}
+	if dev.configured() != tries+1 {
+		t.Fatal("after a failed change, the old settings were not put back")
+	}
 	// The same change is tried again, not skipped as done.
 	second := killSwitchSettings(pfx("0.0.0.0/0"), pfx("192.168.50.0/24"))
 	if _, err := r.apply(second); err != nil {
@@ -278,7 +287,39 @@ func TestFollowBacksOffFailedRoutes(t *testing.T) {
 	}
 }
 
-func contextWithTimeout(t *testing.T, d time.Duration) (context.Context, context.CancelFunc) {
-	t.Helper()
-	return context.WithTimeout(context.Background(), d)
+// A failed change may leave part of itself on the interface. When the
+// server goes back to the routes the interface had, they are put in place
+// again, so the leftovers go.
+func TestFollowCleansUpWhenRoutesGoBack(t *testing.T) {
+	defer func(d time.Duration) { followRetry = d }(followRetry)
+	followRetry = 10 * time.Millisecond
+	var warns atomic.Int32
+	r, s, dev, stop := startFollow(t, &warns)
+	defer stop()
+	for deadline := time.Now().Add(5 * time.Second); dev.configured() < 2; {
+		if time.Now().After(deadline) {
+			t.Fatal("the new routes were never tried")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	s.mu.Lock()
+	s.routes = []netip.Prefix{pfx("10.0.0.0/8")}
+	s.mu.Unlock()
+	dev.mu.Lock()
+	dev.failAll = false
+	before := len(dev.set)
+	dev.mu.Unlock()
+	want := r.settings(s.Params(), netip.Addr{})
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		dev.mu.Lock()
+		n := len(dev.set)
+		dev.mu.Unlock()
+		if n > before && sameSettings(dev.last(), want) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the old routes were not put in place again after a failed change")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }

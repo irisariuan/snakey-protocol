@@ -463,7 +463,10 @@ type clientRunner struct {
 	dev     tunDevice
 	held    *heldDevice
 	applied tun.Settings
-	dns     *systemDNS // nil when the system's DNS is left alone
+	// dirty says a change to the interface failed part way: it may hold
+	// more than applied, so the next apply runs even for applied.
+	dirty bool
+	dns   *systemDNS // nil when the system's DNS is left alone
 }
 
 // tunDevice is what the client uses of its tunnel interface: a
@@ -538,7 +541,7 @@ func (r *clientRunner) apply(set tun.Settings) (tunDevice, error) {
 func (r *clientRunner) applyNew(set tun.Settings) (tunDevice, *heldDevice, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.dev != nil && sameSettings(r.applied, set) {
+	if r.dev != nil && !r.dirty && sameSettings(r.applied, set) {
 		return r.dev, nil, nil
 	}
 	var created *heldDevice
@@ -558,10 +561,12 @@ func (r *clientRunner) applyNew(set tun.Settings) (tunDevice, *heldDevice, error
 		if created != nil {
 			r.dev.Close()
 			r.dev, r.held = nil, nil
+		} else {
+			r.dirty = true
 		}
 		return nil, nil, err
 	}
-	r.applied = set
+	r.applied, r.dirty = set, false
 	return r.dev, created, nil
 }
 
@@ -859,9 +864,10 @@ func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, seen tunnel
 			changed = w.Changed()
 		}
 		p := s.Params()
+		// retry > 0: the last try failed, and the interface may hold
+		// part of it even if the server is back to the routes it has.
 		switch {
-		case slices.Equal(p.Routes, routes):
-			retry = 0
+		case retry == 0 && slices.Equal(p.Routes, routes):
 		case retry > 0 && slices.Equal(p.Routes, failed) && time.Now().Before(nextTry):
 			// Not yet time for the next try.
 		default:

@@ -58,15 +58,20 @@ func TestConnectionKeepsBurstForBusyReader(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A stream after the burst: once its end is read, the packets sent
-	// before it have been taken in (the connection handles its packets
-	// one at a time, in the order they came).
+	// A stream after the burst: once its end is read, the burst has been
+	// taken in, all but the last few datagrams (up to quic-go's send
+	// queue of 32), which can share packets with the stream and follow
+	// at once. The reads below wait for those too.
 	st, err := c.OpenStream()
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.Write([]byte("end"))
-	st.Close()
+	if _, err := st.Write([]byte("end")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
 	in, err := s.AcceptStream(ctx)
 	if err != nil {
 		t.Fatal(err)

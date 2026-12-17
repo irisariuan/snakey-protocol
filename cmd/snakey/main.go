@@ -511,7 +511,9 @@ type clientRunner struct {
 	// the system's DNS (dropUnroutedDNS).
 	dropWait time.Duration
 	dropNext time.Time
-	dns      *systemDNS // nil when the system's DNS is left alone
+	// protected are the addresses passed to Protect on this interface.
+	protected []netip.Addr
+	dns       *systemDNS // nil when the system's DNS is left alone
 }
 
 // tunDevice is what the client uses of its tunnel interface: a
@@ -624,7 +626,7 @@ func (r *clientRunner) applyNew(set tun.Settings) (tunDevice, *heldDevice, error
 			return nil, nil, err
 		}
 		created = hold(dev)
-		r.dev, r.held = dev, created
+		r.dev, r.held, r.protected = dev, created, nil
 	}
 	if err := r.dev.Configure(set); err != nil {
 		if created != nil {
@@ -724,6 +726,13 @@ func (r *clientRunner) saveState(p tunnel.Params) {
 func (r *clientRunner) protect(a netip.Addr) error {
 	r.mu.Lock()
 	dev := r.dev
+	if dev != nil && !r.cfg.NoRoutes {
+		// Its pin, if Protect adds one, stays as long as the
+		// interface: pinned must know of it after later dials.
+		if a = a.Unmap(); !slices.Contains(r.protected, a) {
+			r.protected = append(r.protected, a)
+		}
+	}
 	r.mu.Unlock()
 	if dev == nil || r.cfg.NoRoutes {
 		return nil
@@ -749,7 +758,7 @@ func (r *clientRunner) close() {
 	defer r.mu.Unlock()
 	if r.dev != nil {
 		r.dev.Close()
-		r.dev, r.held = nil, nil
+		r.dev, r.held, r.protected = nil, nil, nil
 	}
 }
 
@@ -983,17 +992,18 @@ func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, seen tunnel
 				routes, retry = p.Routes, 0
 			}
 		}
+		inPlace, pinned := withoutKeep(routes, s.Underlay()), r.pinned(s.Underlay())
 		// The server's DNS is used only once the routes that take it
 		// through the tunnel are in place: before, lookups would go to
 		// it over the normal network. (The server routes its DNS
 		// servers; see withHosts.)
 		if r.dns != nil && len(p.DNS) > 0 && !slices.Equal(p.DNS, r.dns.nowOrNil()) &&
-			dnsRouted(p.DNS, p, withoutKeep(routes, s.Underlay()), r.pinned(s.Underlay())) {
+			dnsRouted(p.DNS, p, inPlace, pinned) {
 			r.setDNS(p.DNS)
 		}
 		// After the set: a DNS server that took over needs no restore
 		// first, and one that could not be set is still dropped.
-		r.dropUnroutedDNS(p, withoutKeep(routes, s.Underlay()), r.pinned(s.Underlay()))
+		r.dropUnroutedDNS(p, inPlace, pinned)
 		if p.Invite != seen.Invite {
 			r.takeInvite(p.Invite)
 		}
@@ -1060,13 +1070,21 @@ func (r *clientRunner) dropUnroutedDNS(p tunnel.Params, inPlace []netip.Prefix, 
 }
 
 // pinned lists the addresses kept outside the tunnel, or that will be
-// once dialled: the one the session runs to and every address known for
-// the server (Protect pins them at a dial).
+// once dialled: the one the session runs to, every one Protect was asked
+// to keep outside this interface, and every address known for the server
+// (Protect pins them at a dial).
 func (r *clientRunner) pinned(underlay netip.Addr) []netip.Addr {
 	var out []netip.Addr
 	if underlay.IsValid() {
 		out = append(out, underlay.Unmap())
 	}
+	r.mu.Lock()
+	for _, a := range r.protected {
+		if !slices.Contains(out, a) {
+			out = append(out, a)
+		}
+	}
+	r.mu.Unlock()
 	if r.dialer == nil {
 		return out
 	}

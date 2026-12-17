@@ -3,6 +3,7 @@ package pair
 import (
 	"context"
 	"net/netip"
+	"os"
 	"testing"
 	"time"
 
@@ -69,12 +70,23 @@ func TestAnswerAndParse(t *testing.T) {
 	}
 }
 
+// liveMDNS skips a test unless SNAKEY_LIVE_MDNS=1. Live tests run a real
+// responder and browser on every multicast interface, and the responder's
+// answers carry this machine's hostname, so a plain go test must not put
+// them on the developer's network. CI (throwaway runners) opts in.
+//
+//	SNAKEY_LIVE_MDNS=1 go test ./snakey/pair/
+func liveMDNS(t *testing.T) {
+	t.Helper()
+	if os.Getenv("SNAKEY_LIVE_MDNS") != "1" {
+		t.Skip("talks mDNS on the real network; set SNAKEY_LIVE_MDNS=1 to run")
+	}
+}
+
 // Live check on this machine's network; skipped where multicast is not
 // available.
 func TestAnnounceBrowseLive(t *testing.T) {
-	if testing.Short() {
-		t.Skip("short")
-	}
+	liveMDNS(t)
 	a, err := Announce("live test", 7999)
 	if err != nil {
 		t.Skipf("cannot open port 5353 here: %v", err)
@@ -94,9 +106,7 @@ func TestAnnounceBrowseLive(t *testing.T) {
 
 // Two responders share port 5353, as snakey does next to avahi.
 func TestAnnounceSharesPort(t *testing.T) {
-	if testing.Short() {
-		t.Skip("short")
-	}
+	liveMDNS(t)
 	a, err := Announce("first", 7001)
 	if err != nil {
 		t.Skipf("no multicast here: %v", err)

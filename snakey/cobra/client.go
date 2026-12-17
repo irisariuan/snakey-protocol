@@ -189,12 +189,14 @@ func handshake(ctx context.Context, nd *net.Dialer, raddr netip.AddrPort, t Targ
 
 	s := &clientSession{core: newCore(granted, sh, p.MTU), nd: nd, raddr: raddr,
 		secret: secret, congestion: t.Congestion,
-		gens: make([]uint32, granted), acked: make([]uint32, granted)}
+		gens: make([]uint32, granted), acked: make([]uint32, granted), joining: make([]bool, granted)}
 	s.params.Store(p)
 	s.onControl = s.fromServer
 	if t.Passthrough {
 		s.cls = passthru.New()
 	}
+	// laneDown may run as soon as lane 0 is installed (the server can drop
+	// it right after message 2), so all rejoin state exists before that.
 	s.laneDown = s.rejoinLater
 	l0 := newLane(0, 0, conn, newSealer(&secret, 0, 0, toServer), newOpener(&secret, 0, 0, toClient))
 	l0.up.Store(true)
@@ -262,7 +264,6 @@ func (s *clientSession) noticeUpdates() {
 
 func (s *clientSession) start() {
 	s.noticeUpdates()
-	s.joining = make([]bool, len(s.lanes))
 	for i := 1; i < len(s.lanes); i++ {
 		s.rejoin(i)
 	}
@@ -274,6 +275,9 @@ func (s *clientSession) rejoinLater(l *lane) { s.rejoin(l.idx) }
 
 // rejoin opens lane i in the background, unless that is under way.
 func (s *clientSession) rejoin(i int) {
+	if s.closed() {
+		return
+	}
 	s.mu.Lock()
 	if s.joining[i] {
 		s.mu.Unlock()

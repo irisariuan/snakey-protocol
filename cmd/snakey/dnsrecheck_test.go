@@ -140,13 +140,13 @@ func TestDropDNSBacksOff(t *testing.T) {
 	var warns atomic.Int32
 	r := &clientRunner{log: slog.New(countWarns{&warns}), dns: dns}
 	p := tunnel.Params{Addresses: []netip.Prefix{pfx("10.99.0.2/32")}, Routes: []netip.Prefix{pfx("10.0.0.0/8")}}
-	r.dropUnroutedDNS(p, p.Routes)
+	r.dropUnroutedDNS(p, p.Routes, nil)
 	if r.dropWait != time.Second || dns.nowOrNil() == nil {
 		t.Fatalf("after a failed restore: wait %v, DNS %v", r.dropWait, dns.nowOrNil())
 	}
 	next := r.dropNext
 	for range 5 {
-		r.dropUnroutedDNS(p, p.Routes)
+		r.dropUnroutedDNS(p, p.Routes, nil)
 	}
 	if r.dropNext != next || r.dropWait != time.Second {
 		t.Fatal("a failed restore was tried again before its wait was over")
@@ -155,13 +155,13 @@ func TestDropDNSBacksOff(t *testing.T) {
 		t.Fatalf("%d warnings for one failing restore, want 1", n)
 	}
 	r.dropNext = time.Now() // the wait is over
-	r.dropUnroutedDNS(p, p.Routes)
+	r.dropUnroutedDNS(p, p.Routes, nil)
 	if r.dropWait != 2*time.Second {
 		t.Fatalf("wait after the second failure = %v, want 2s", r.dropWait)
 	}
 	os.Remove(dns.backup) // restoring works again
 	r.dropNext = time.Now()
-	r.dropUnroutedDNS(p, p.Routes)
+	r.dropUnroutedDNS(p, p.Routes, nil)
 	if dns.nowOrNil() != nil || r.dropWait != 0 {
 		t.Fatalf("after a restore that worked: DNS %v, wait %v", dns.nowOrNil(), r.dropWait)
 	}
@@ -184,10 +184,10 @@ func TestDropDNSWaitEndsWhenCovered(t *testing.T) {
 	uncovered := tunnel.Params{Addresses: []netip.Prefix{pfx("10.99.0.2/32")}, Routes: []netip.Prefix{pfx("10.0.0.0/8")}}
 	covered := uncovered
 	covered.Routes = []netip.Prefix{pfx("10.0.0.0/8"), pfx("1.1.1.1/32")}
-	r.dropUnroutedDNS(uncovered, uncovered.Routes) // fails: waits 30 s
-	r.dropUnroutedDNS(covered, covered.Routes)     // covered again
+	r.dropUnroutedDNS(uncovered, uncovered.Routes, nil) // fails: waits 30 s
+	r.dropUnroutedDNS(covered, covered.Routes, nil)     // covered again
 	os.Remove(dns.backup)
-	r.dropUnroutedDNS(uncovered, uncovered.Routes) // lost its route again
+	r.dropUnroutedDNS(uncovered, uncovered.Routes, nil) // lost its route again
 	if dns.nowOrNil() != nil {
 		t.Fatal("the DNS was not dropped: a wait from an earlier failure still held")
 	}

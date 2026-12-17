@@ -80,3 +80,63 @@ func TestServerOwnAddressAsDNS(t *testing.T) {
 		t.Fatal("the next start would block the server's own address")
 	}
 }
+
+// With a full tunnel the server's own address needs no host route of its
+// own (0.0.0.0/0 covers it), but lookups to it still go over the pin,
+// outside the tunnel: that DNS server must not be used either. The same
+// holds for another address of the server that a later dial pins.
+func TestServerAddressDNSFullTunnel(t *testing.T) {
+	server := netip.MustParseAddr("203.0.113.7")
+	other := netip.MustParseAddr("198.51.100.9") // the server's second address
+	for _, dnsAddr := range []netip.Addr{server, other} {
+		dns, sets := recordDNS(t)
+		o := &fakeOpener{}
+		d := &tunnel.Dialer{}
+		d.Prime("server.test", []netip.Addr{server, other})
+		r := &clientRunner{openTUN: o.open, log: slog.New(slog.DiscardHandler), dns: dns,
+			dialer: d, statePath: filepath.Join(t.TempDir(), "client.state.json")}
+		s := &underlaySession{fakeSession: newFakeSession(), underlay: server}
+		p := s.Params()
+		p.Routes = []netip.Prefix{pfx("0.0.0.0/0")}
+		p.DNS = []netip.Addr{dnsAddr}
+		if _, _, err := r.up(s, p); err != nil {
+			t.Fatal(err)
+		}
+		if len(sets()) != 0 {
+			t.Errorf("DNS %v: the system was pointed at a DNS server on an address of the server, reached outside the tunnel", dnsAddr)
+		}
+		// Already in use (from last run): dropped.
+		if err := dns.set([]netip.Addr{dnsAddr}); err != nil {
+			t.Fatal(err)
+		}
+		r.dropUnroutedDNS(p, p.Routes, r.pinned(server))
+		if dns.nowOrNil() != nil {
+			t.Errorf("DNS %v: a DNS server on an address of the server was left in use", dnsAddr)
+		}
+		r.close()
+	}
+}
+
+// At start, last run's DNS on an address of the server is not put in
+// place, though last run's full-tunnel routes cover it: the dial pins
+// that address outside the tunnel.
+func TestBlockSkipsServerAddressDNS(t *testing.T) {
+	server := netip.MustParseAddr("203.0.113.7")
+	dns, sets := recordDNS(t)
+	state := filepath.Join(t.TempDir(), "client.state.json")
+	st := clientState{Addresses: []netip.Prefix{pfx("10.99.0.2/32")}, Routes: []netip.Prefix{pfx("0.0.0.0/0")}, MTU: 1280,
+		DNS: []netip.Addr{server}, Servers: map[string][]netip.Addr{"server.test": {server}}}
+	if err := writeJSON(state, st, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o := &fakeOpener{}
+	r := &clientRunner{openTUN: o.open, log: slog.New(slog.DiscardHandler), dns: dns,
+		dialer: &tunnel.Dialer{}, statePath: state}
+	defer r.close()
+	if err := r.block(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sets()) != 0 {
+		t.Fatal("last run's DNS on the server's own address was put in place at start")
+	}
+}

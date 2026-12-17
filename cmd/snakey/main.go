@@ -168,15 +168,47 @@ func mambakey() error {
 	return nil
 }
 
+// systemChange is held while the program changes a setting of the
+// system that would be wrong if left half done, such as the DNS servers
+// of some network services but not others. A second Ctrl-C waits for it.
+var systemChange sync.Mutex
+
 // signalContext ends at the first Ctrl-C or SIGTERM, so the program can
-// clean up. A second one is no longer caught: it ends the program at once,
-// for a clean-up that hangs. (What a client changed is put back at its
-// next start: the DNS backup file; routes go with the interface.)
+// clean up. A second one ends the program at once, for a clean-up that
+// hangs, but not in the middle of a change to the system's DNS (each
+// command has a time limit, so that wait is short). The system's DNS is
+// then left as snakey set it, and is put back at the next start from the
+// backup file. Routes on the interface go with it; host routes outside it
+// (the pin to the server, blackhole routes) stay until removed by hand or
+// a reboot.
 func signalContext() (context.Context, context.CancelFunc) {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := context.WithCancel(context.Background())
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	done := make(chan struct{})
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			signal.Stop(sig)
+			close(done)
+			cancel()
+		})
+	}
 	go func() {
-		<-ctx.Done()
-		stop()
+		select {
+		case <-sig:
+		case <-done:
+			return
+		}
+		cancel()
+		select {
+		case <-sig:
+		case <-done:
+			return
+		}
+		slog.Warn("second signal: quitting without finishing the clean-up")
+		systemChange.Lock()
+		os.Exit(1)
 	}()
 	return ctx, stop
 }

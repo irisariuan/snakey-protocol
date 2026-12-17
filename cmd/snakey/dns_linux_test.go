@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -55,5 +56,63 @@ func TestResolvConfSwitchAndRestore(t *testing.T) {
 	}
 	if err := again.restore(); err != nil {
 		t.Fatalf("restore with nothing to restore: %v", err)
+	}
+}
+
+// A DNS change that fails half way goes back: to snakey's earlier
+// servers when some were in place, else to the system's own settings
+// from the backup.
+func TestFailedDNSChangeGoesBack(t *testing.T) {
+	dir := t.TempDir()
+	old := resolvConf
+	resolvConf = filepath.Join(dir, "resolv.conf")
+	t.Cleanup(func() { resolvConf = old })
+	const orig = "nameserver 192.168.1.1\n"
+	os.WriteFile(resolvConf, []byte(orig), 0o644)
+	a := netip.MustParseAddr
+
+	var calls [][]netip.Addr
+	failOn := a("10.99.0.9")
+	d := &systemDNS{backup: filepath.Join(dir, "backup.json"), iface: "snakey0",
+		change: func(d *systemDNS, servers []netip.Addr) error {
+			calls = append(calls, servers)
+			if err := setDNS(d, servers); err != nil {
+				return err
+			}
+			if servers[0] == failOn {
+				return errors.New("networksetup: killed") // part of it is done
+			}
+			return nil
+		}}
+
+	// First change fails: the system's own settings come back.
+	if err := d.set([]netip.Addr{failOn}); err == nil {
+		t.Fatal("no error for a failed change")
+	}
+	if b, _ := os.ReadFile(resolvConf); string(b) != orig {
+		t.Fatalf("after a failed first change resolv.conf is:\n%s", b)
+	}
+	if d.nowOrNil() != nil {
+		t.Fatal("a failed first change is taken as in place")
+	}
+
+	// With snakey's servers in place, a failed change goes back to them.
+	if err := d.set([]netip.Addr{a("10.99.0.1")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.set([]netip.Addr{failOn}); err == nil {
+		t.Fatal("no error for a failed change")
+	}
+	if b, _ := os.ReadFile(resolvConf); !strings.Contains(string(b), "nameserver 10.99.0.1\n") {
+		t.Fatalf("after a failed change resolv.conf is:\n%s", b)
+	}
+	if now := d.nowOrNil(); len(now) != 1 || now[0] != a("10.99.0.1") {
+		t.Fatalf("in place after a failed change: %v", now)
+	}
+	if err := d.restore(); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(resolvConf); string(b) != orig {
+		t.Fatalf("restored resolv.conf:\n%s", b)
 	}
 }

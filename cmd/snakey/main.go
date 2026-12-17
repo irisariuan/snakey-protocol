@@ -971,7 +971,12 @@ func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, seen tunnel
 				routes, retry = p.Routes, 0
 			}
 		}
-		if r.dns != nil && len(p.DNS) > 0 && !slices.Equal(p.DNS, r.dns.nowOrNil()) {
+		// The server's DNS is used only once the routes that take it
+		// through the tunnel are in place: before, lookups would go to
+		// it over the normal network. (The server routes its DNS
+		// servers; see withHosts.)
+		if r.dns != nil && len(p.DNS) > 0 && !slices.Equal(p.DNS, r.dns.nowOrNil()) &&
+			dnsRouted(p.DNS, p, routes) {
 			r.setDNS(p.DNS)
 		}
 		if p.Invite != seen.Invite {
@@ -988,6 +993,40 @@ func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, seen tunnel
 		case <-t.C:
 		}
 	}
+}
+
+// dnsRouted reports whether the DNS servers the session wants to go
+// through the tunnel do so with the routes in place. A DNS server the
+// session's routes do not take into the tunnel either is not held back:
+// waiting would not change where its lookups go.
+func dnsRouted(dns []netip.Addr, p tunnel.Params, inPlace []netip.Prefix) bool {
+	for _, a := range dns {
+		if inTunnel(a, p.Addresses, p.Routes) && !inTunnel(a, p.Addresses, inPlace) {
+			return false
+		}
+	}
+	return true
+}
+
+// inTunnel reports whether routes, or the networks of the interface's own
+// addresses, send a into the tunnel.
+// An IPv4-mapped address counts both ways, as the route for it may be
+// written either way; a zone is dropped (Contains never matches one).
+func inTunnel(a netip.Addr, addrs, routes []netip.Prefix) bool {
+	a = a.WithZone("")
+	for _, b := range []netip.Addr{a, a.Unmap()} {
+		for _, r := range routes {
+			if r.Contains(b) {
+				return true
+			}
+		}
+		for _, p := range addrs {
+			if p.Masked().Contains(b) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // takeInvite saves the server's current invite into the config file, so

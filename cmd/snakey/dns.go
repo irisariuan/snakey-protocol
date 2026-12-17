@@ -23,6 +23,8 @@ type systemDNS struct {
 	backup string // file holding what to restore
 	iface  string
 	now    []netip.Addr // servers in place, nil when nothing is changed
+	// change replaces setDNS in tests.
+	change func(d *systemDNS, servers []netip.Addr) error
 }
 
 // dnsBackup is what was changed. Only the fields of the method used are
@@ -46,7 +48,11 @@ func (d *systemDNS) set(servers []netip.Addr) error {
 	if len(servers) == 0 || slices.Equal(d.now, servers) {
 		return nil
 	}
-	if err := setDNS(d, servers); err != nil {
+	change := d.change
+	if change == nil {
+		change = setDNS
+	}
+	if err := change(d, servers); err != nil {
 		// A change that failed half way (a command past its time limit,
 		// say) may have reached some network services but not others.
 		// Go back to the servers in place before, rather than leave it
@@ -55,7 +61,7 @@ func (d *systemDNS) set(servers []netip.Addr) error {
 		// tunnel), else what the backup holds.
 		var rerr error
 		if len(d.now) > 0 {
-			rerr = setDNS(d, d.now)
+			rerr = change(d, d.now)
 		} else {
 			rerr = d.restoreLocked()
 		}

@@ -293,3 +293,44 @@ func TestRoamSessionsFollowsChanges(t *testing.T) {
 		t.Fatalf("after remove: %d sessions listed, want 3", n)
 	}
 }
+
+// TestRoamToTakenAddress: a client that turns up at an address another
+// session was registered at takes it over, and the other session stops
+// sending there (to a device that is not its client) until its own
+// client turns up again.
+func TestRoamToTakenAddress(t *testing.T) {
+	s, sends := roamServer(t, 4)
+	pt := testkit.UDP4(clientAddr, lanHost, 100, 1)
+	key := func(i int) *serverSession {
+		var pub Key
+		pub[0] = byte(i)
+		return s.byKey[pub]
+	}
+	a, b := key(0), key(1)
+	taken := a.addr()
+	if !s.roam(nil, sends[1].cur.seal(nil, curTop(1)+1, pt), taken, local{}, nil) {
+		t.Fatal("packet not taken")
+	}
+	if s.byAddr[taken] != b || b.addr() != taken {
+		t.Fatal("the moved session does not own the address")
+	}
+	if !a.lost.Load() {
+		t.Fatal("the session that had the address still sends there")
+	}
+	// a has no socket in this test: write must not reach it.
+	if err := a.write([][]byte{{1}}); err != nil {
+		t.Fatalf("write of a session whose address was taken: %v", err)
+	}
+	// a's client turns up somewhere else.
+	elsewhere := netip.MustParseAddrPort("198.51.100.40:9000")
+	if !s.roam(nil, sends[0].cur.seal(nil, curTop(0)+1, pt), elsewhere, local{}, nil) {
+		t.Fatal("packet not taken")
+	}
+	if a.lost.Load() || a.addr() != elsewhere || s.byAddr[elsewhere] != a {
+		t.Fatal("the session did not take its new address")
+	}
+	if s.byAddr[taken] != b {
+		t.Fatal("moving a took b's address away")
+	}
+	drain(s)
+}

@@ -91,6 +91,15 @@ func keepTried(had, added []netip.Prefix) []netip.Prefix {
 	return out
 }
 
+// keepTriedAddrs is keepTried for interface addresses, which are one per
+// address: one added with a new prefix length takes the old one's place.
+func keepTriedAddrs(had, added []netip.Prefix) []netip.Prefix {
+	out := slices.DeleteFunc(append([]netip.Prefix(nil), had...), func(h netip.Prefix) bool {
+		return slices.ContainsFunc(added, func(a netip.Prefix) bool { return a.Addr() == h.Addr() })
+	})
+	return append(out, added...)
+}
+
 // Open creates a TUN interface. name may be empty to let the system pick
 // (on macOS it must be "utun" or "utunN").
 func Open(name string, mtu int) (*Device, error) {

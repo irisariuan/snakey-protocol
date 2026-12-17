@@ -23,3 +23,13 @@ func TestKeepTried(t *testing.T) {
 		t.Fatal("keepTried changed the slice it was given")
 	}
 }
+
+// An address added again with another prefix length replaces the old entry.
+func TestKeepTriedAddrs(t *testing.T) {
+	p := netip.MustParsePrefix
+	got := keepTriedAddrs([]netip.Prefix{p("10.99.0.2/32"), p("fd00::2/64")}, []netip.Prefix{p("fd00::2/48")})
+	want := []netip.Prefix{p("10.99.0.2/32"), p("fd00::2/48")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("keepTriedAddrs = %v, want %v", got, want)
+	}
+}

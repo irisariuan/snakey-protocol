@@ -25,7 +25,7 @@ func (d *Device) Configure(s Settings) error {
 	// it again ("route add" refuses a route that exists) and the next
 	// Configure that works removes what is no longer wanted.
 	fail := func(err error) error {
-		d.addrs = keepTried(d.addrs, addedAddrs)
+		d.addrs = keepTriedAddrs(d.addrs, addedAddrs)
 		d.routes = keepTried(d.routes, addedRoutes)
 		return err
 	}

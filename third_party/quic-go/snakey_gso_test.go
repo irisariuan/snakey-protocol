@@ -347,3 +347,21 @@ func TestGSORandomStops(t *testing.T) {
 		}
 	}
 }
+
+// The real send queue says that it takes two more sends exactly while
+// it does: with one free place the second Send would panic in the
+// connection's run loop.
+func TestSendQueueCanTakeTwo(t *testing.T) {
+	q := newSendQueue(nil) // nothing runs the queue: no connection is needed
+	for queued := 0; queued <= sendQueueCapacity; queued++ {
+		if got, want := q.CanTakeTwo(), queued <= sendQueueCapacity-2; got != want {
+			t.Fatalf("with %d of %d places taken, CanTakeTwo is %v", queued, sendQueueCapacity, got)
+		}
+		if got, want := q.WouldBlock(), queued == sendQueueCapacity; got != want {
+			t.Fatalf("with %d of %d places taken, WouldBlock is %v", queued, sendQueueCapacity, got)
+		}
+		if queued < sendQueueCapacity {
+			q.Send(udp.GetPacketBuffer(), 0, protocol.ECNNon)
+		}
+	}
+}

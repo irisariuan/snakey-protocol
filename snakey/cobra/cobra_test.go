@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -605,6 +606,11 @@ func TestEndedSessionGivesReasonOnWrites(t *testing.T) {
 	}
 	if _, err := c.ReadPacket(make([]byte, 1500)); !errors.Is(err, tunnel.ErrParamsChanged) {
 		t.Errorf("ReadPacket: %v, want ErrParamsChanged", err)
+	}
+	// A later reason of another type neither panics nor replaces the first.
+	c.fail(fmt.Errorf("later: %w", io.EOF))
+	if _, err := c.WritePacket(pkt); !errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Errorf("after a second fail: %v, want ErrParamsChanged", err)
 	}
 	closed := newCore(1, shape.Policy{}, 0)
 	closed.shutdown()

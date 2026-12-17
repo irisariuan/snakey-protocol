@@ -353,6 +353,11 @@ func (s *Server) roamCandidates(pkt []byte, from netip.AddrPort, best *[roamTrie
 		if p := ss.pend.Load(); p != nil {
 			next, alt = p.next, p.alt
 		}
+		// A client may send its tries from two addresses (its network
+		// changed in between) and finish with either answer: both
+		// tries' unused keys count as from here if either came from
+		// here.
+		hsFrom := (next != nil && next.from == from) || (alt != nil && alt.from == from)
 		for _, k := range [...]*keys{next, alt, ss.cur.Load(), ss.old.Load()} {
 			if k == nil {
 				continue
@@ -361,7 +366,7 @@ func (s *Server) roamCandidates(pkt []byte, from netip.AddrPort, best *[roamTrie
 			if !ok {
 				continue
 			}
-			if unused && k.from == from {
+			if unused && (k.from == from || hsFrom && (k == next || k == alt)) {
 				// Unused keys of a handshake from this very address.
 				// Only a holder of a device key can make such keys,
 				// so nobody else can win this way.
@@ -551,13 +556,17 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		ss.lastRecv.Store(time.Now().UnixNano())
 		s.byKey[pub] = ss
 		s.sessions.Store(nil)
-	} else if s.byAddr[ss.addr()] == ss {
-		delete(s.byAddr, ss.addr())
+		ss.setAddr(from)
+		ss.setLocal(dst)
+		ss.sock.Store(sock)
+		s.byAddr[from] = ss
+		ss.hsAt.Store(monoNow())
 	}
-	ss.setAddr(from)
-	ss.setLocal(dst)
-	ss.sock.Store(sock)
-	s.byAddr[from] = ss
+	// A running session keeps its address until the client uses the new
+	// keys: message 2 goes straight back to where message 1 came from,
+	// and a client that moved is found by its next packet (see roam). A
+	// late message 1 from a try the client gave up on (possibly from an
+	// address it has left) so moves nothing.
 	// The client says again after this handshake whether it understands
 	// passthrough packets: that is kept with the new keys (keys.peerRx),
 	// so it starts over only once the client takes them. A message 1
@@ -569,7 +578,6 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	// trip (see Update). Message 2 carries the current parameters, so an
 	// update still waiting for its answer is done once the client takes
 	// these keys (see accepted), not before.
-	ss.hsAt.Store(monoNow())
 	if !fresh && ss == revOf {
 		k.rev = rev
 		// The session's parameters become the ones message 2 carries,
@@ -611,7 +619,7 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	// Both are replaced in one step, so a packet promoting the older
 	// keys at the same moment (on another socket's goroutine) cannot
 	// wipe out these, nor be undone by them. Handshakes run under s.mu
-	// and accepted only clears pend, so this loops at most twice.
+	// and promote only clears pend, so this loops at most twice.
 	for {
 		p := ss.pend.Load()
 		var prev *keys
@@ -624,7 +632,11 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	}
 	s.mu.Unlock()
 
-	ss.write([][]byte{out})
+	if fresh {
+		ss.write([][]byte{out})
+	} else {
+		sock.write([][]byte{out}, from, dst)
+	}
 	if early != nil {
 		ss.deliver(early)
 	}
@@ -728,7 +740,7 @@ type serverSession struct {
 	// Updates (see Update): rev numbers them, acked is the newest the
 	// client confirmed, peerUpdates says the client takes them (it never
 	// goes back to false), noticed is closed when it turns true, and
-	// hsAt is when the last handshake was answered (monoNow).
+	// hsAt is when the session started or last took new keys (monoNow).
 	sid         string // names this numbering of updates in message 2
 	rev, acked  atomic.Uint64
 	upMu        sync.Mutex // orders params with rev (Update, handshake)
@@ -882,8 +894,10 @@ func (ss *serverSession) promote(p *pendingKeys, k *keys) {
 	}
 	ss.old.Store(ss.cur.Load())
 	ss.cur.Store(k)
-	// The client has the parameters message 2 carried.
+	// The client has the parameters message 2 carried, and its notices
+	// for this handshake come next (see awaitingNotice).
 	ss.ack(k.rev)
+	ss.hsAt.Store(monoNow())
 	// Fails only if a handshake replaced p since the check above (it
 	// runs under s.mu, not this lock). k stays current, which is right
 	// (the client showed it has k), and the new pend stays as it is.
@@ -1139,10 +1153,11 @@ func (ss *serverSession) control(k *keys, pt []byte) bool {
 // confirm within UpdateTries seconds is cut off (it then runs a new
 // handshake, whose message 2 carries the new parameters).
 //
-// Within noticeWait of a handshake, a client that has not yet said it
-// takes updates may still be about to: its notice is one round trip
-// behind message 2. The update then waits for the notice, and the session
-// is cut only if none comes within noticeWait.
+// Within noticeWait of the session starting or taking new keys (see
+// promote), a client that has not yet said it takes updates may still be
+// about to: its notice comes with its first packets under those keys. The
+// update then waits for the notice, and the session is cut only if none
+// comes within noticeWait.
 func (ss *serverSession) Update(p tunnel.Params) bool {
 	if !tunnel.SameNetwork(ss.params.Load(), p) {
 		return false
@@ -1178,8 +1193,9 @@ func (ss *serverSession) Update(p tunnel.Params) bool {
 	return true
 }
 
-// awaitingNotice reports whether the last handshake is recent enough that
-// the client's notice that it takes updates may still come.
+// awaitingNotice reports whether the session started or took new keys
+// recently enough that the client's notice that it takes updates may
+// still come.
 func (ss *serverSession) awaitingNotice() bool {
 	return sinceMono(ss.hsAt.Load()) < noticeWait
 }
@@ -1200,9 +1216,9 @@ func (ss *serverSession) sendUpdate(rev uint64, msg []byte) {
 		case <-wait.C:
 		}
 		// A handshake in the meantime may have carried the new
-		// parameters (done once the client took its keys), or opened a
-		// new wait for the notice: its message 2 is one round trip
-		// from that, so the wait starts over from it.
+		// parameters (done once the client took its keys), and the
+		// client taking new keys opens a new wait for the notice, so
+		// the wait starts over from that.
 		if done() {
 			return
 		}

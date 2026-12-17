@@ -232,3 +232,56 @@ func TestRedialPassesSamePacketAgain(t *testing.T) {
 		t.Fatalf("tag %d", testkit.Tag(got))
 	}
 }
+
+// The late try arrives from another address (one the client has left):
+// the session keeps sending to the address the client uses.
+func TestLateTryFromOldAddressMovesNothing(t *testing.T) {
+	const oneWay = 700 * time.Millisecond
+	w := newWorld(t, shape.Off)
+	relay := newHoldRelay(t, w.srv.Addr(), oneWay)
+	tgt := w.target()
+	tgt.Addr = relay.addr.String()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s, err := Dial(ctx, tgt, &tunnel.Dialer{Shape: w.policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	cliDev := testkit.NewDevice(4096)
+	go tunnel.Pump(context.Background(), cliDev, s)
+	defer cliDev.Close()
+	var ss *serverSession
+	waitFor(t, "the client's confirmation", func() bool {
+		w.srv.mu.Lock()
+		ss = w.srv.byKey[w.cliPub]
+		w.srv.mu.Unlock()
+		return ss != nil && ss.cur.Load() != nil
+	})
+	addr := ss.addr()
+
+	relay.mu.Lock()
+	late := relay.held[0]
+	relay.held = relay.held[1:]
+	relay.mu.Unlock()
+	other, err := net.DialUDP("udp", nil, w.srv.Addr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	ts := w.srv.lastTSFor(w.cliPub)
+	other.Write(late)
+	waitFor(t, "the late try to be handled", func() bool { return w.srv.lastTSFor(w.cliPub) != ts })
+	if got := ss.addr(); got != addr {
+		t.Fatalf("session moved to %v (client is at %v)", got, addr)
+	}
+	w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, 100, 11)
+	select {
+	case got := <-cliDev.Out:
+		if testkit.Tag(got) != 11 {
+			t.Fatalf("tag %d", testkit.Tag(got))
+		}
+	case <-time.After(2*oneWay + 500*time.Millisecond):
+		t.Fatal("packet after the late try did not reach the client")
+	}
+}

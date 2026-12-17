@@ -521,6 +521,23 @@ func (c *failingConn) Write(b []byte) (int, error) {
 // keeps feeding would otherwise hold the session up while every packet
 // given to it is lost.
 func TestWSWriteErrorEndsSession(t *testing.T) {
+	// Both ways a packet is written: several in one write (flush), and
+	// one frame of its own (writeLocked: also keepalives and notices).
+	t.Run("batch", func(t *testing.T) {
+		writeErrorEndsSession(t, func(s *session, pkt func() []byte) error {
+			return s.WritePackets([][]byte{pkt(), pkt()})
+		})
+	})
+	t.Run("single", func(t *testing.T) {
+		writeErrorEndsSession(t, func(s *session, pkt func() []byte) error {
+			s.wmu.Lock()
+			defer s.wmu.Unlock()
+			return s.writeLocked(framePacket, pkt(), 0)
+		})
+	})
+}
+
+func writeErrorEndsSession(t *testing.T, write func(*session, func() []byte) error) {
 	serverID, serverPin := testkit.Identity(t, "server")
 	clientID, clientPin := testkit.Identity(t, "phone")
 	allow, err := auth.NewAllowList([]auth.Device{{Name: "phone", Pin: clientPin}})
@@ -577,7 +594,7 @@ func TestWSWriteErrorEndsSession(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	link.broken.Store(true)
-	if err := s.WritePackets([][]byte{pkt(), pkt()}); err == nil {
+	if err := write(s, pkt); err == nil {
 		t.Fatal("a write on a broken link reported no error")
 	}
 	select {

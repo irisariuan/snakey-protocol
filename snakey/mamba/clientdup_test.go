@@ -166,3 +166,24 @@ func waitDropped(s *clientSession, want uint64) uint64 {
 	}
 	return s.Dropped()
 }
+
+// Two copies of a datagram in one read: the copy opens fine and only the
+// mark in the replay window tells it from the first. Built by hand, so the
+// pair always reaches the client in one batch.
+func TestClientCountsCopyInOneRead(t *testing.T) {
+	send, recv := rawKeys(t)
+	s := &clientSession{
+		slots: make([]rxSlot, 2),
+		in:    make(chan *[]byte, 4),
+		done:  make(chan struct{}),
+	}
+	s.cur.Store(recv)
+	p := send.seal(nil, 0, testkit.UDP4(lanHost, clientAddr, 64, 7))
+	s.receiveBatch([][]byte{p, append([]byte(nil), p...)})
+	if got := s.Dropped(); got != 1 {
+		t.Errorf("dropped = %d, want 1", got)
+	}
+	if got := len(s.in); got != 1 {
+		t.Errorf("%d packets taken, want 1", got)
+	}
+}

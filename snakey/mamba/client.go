@@ -506,10 +506,12 @@ func (s *clientSession) fromServer(pt []byte) {
 	s.params.Store(p)
 }
 
-// Dropped counts datagrams from the server that the client threw away:
-// copies of a datagram it already took (refused by the replay window),
-// datagrams no keys of the session open, and answers to a handshake that
-// is over already.
+// Dropped counts datagrams from the server that the client threw away
+// unopened or as copies: datagrams the replay window refuses (copies of
+// one already taken, or too old), and datagrams that are neither data
+// under the session's keys nor a valid answer to a waiting rekey.
+// Packets that opened but were then dropped (a full queue, no IP packet
+// inside) are not counted here.
 func (s *clientSession) Dropped() uint64 { return s.dropped.Load() }
 
 // Changed is closed when the server sends new parameters (tunnel.Watchable).

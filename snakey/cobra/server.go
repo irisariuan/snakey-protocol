@@ -270,20 +270,18 @@ func (s *Server) handshake(c net.Conn, first []byte) bool {
 	// The join tokens must work before message 2 leaves: a client opens
 	// its other lanes as soon as it reads message 2, and a join that came
 	// before its token would look like a bad handshake and go unanswered.
+	// The session replaces an older one only once message 2 is sent.
 	s.mu.Lock()
-	old := s.byKey[pub]
-	s.byKey[pub] = ss
 	ss.next[0] = 1 // generation 0 of lane 0 is this connection
 	for i := range lanes {
 		ss.addTokens(i, ss.next[i])
 	}
 	s.mu.Unlock()
-	if old != nil {
-		old.Close()
-	}
 
 	peerMac := newMacKey(pub)
+	c.SetWriteDeadline(time.Now().Add(handshakeTimeout))
 	_, err = c.Write(packHandshake(&peerMac, out))
+	c.SetWriteDeadline(time.Time{})
 	if s.cfg.afterReply != nil {
 		s.cfg.afterReply()
 	}
@@ -291,6 +289,14 @@ func (s *Server) handshake(c net.Conn, first []byte) bool {
 		ss.Close()
 		c.Close()
 		return true
+	}
+
+	s.mu.Lock()
+	old := s.byKey[pub]
+	s.byKey[pub] = ss
+	s.mu.Unlock()
+	if old != nil {
+		old.Close()
 	}
 	c.SetReadDeadline(time.Time{})
 

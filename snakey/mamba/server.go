@@ -360,7 +360,7 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	// 2 carries the current parameters, so an update still waiting for
 	// its answer is done.
 	ss.peerRx.Store(false)
-	ss.hsAt.Store(time.Now().UnixNano())
+	ss.hsAt.Store(monoNow())
 	if !fresh {
 		ss.params.Store(p)
 		ss.acked.Store(ss.rev.Load())
@@ -437,7 +437,7 @@ type serverSession struct {
 	// Updates (see Update): rev numbers them, acked is the newest the
 	// client confirmed, peerUpdates says the client takes them (it never
 	// goes back to false), noticed is closed when it turns true, and
-	// hsAt is when the last handshake was answered.
+	// hsAt is when the last handshake was answered (monoNow).
 	rev, acked  atomic.Uint64
 	peerUpdates atomic.Bool
 	noticed     chan struct{}
@@ -761,7 +761,7 @@ func (ss *serverSession) Update(p tunnel.Params) bool {
 // awaitingNotice reports whether the last handshake is recent enough that
 // the client's notice that it takes updates may still come.
 func (ss *serverSession) awaitingNotice() bool {
-	return time.Since(time.Unix(0, ss.hsAt.Load())) < noticeWait
+	return sinceMono(ss.hsAt.Load()) < noticeWait
 }
 
 // sendUpdate sends update rev until the client confirms it, a newer
@@ -769,7 +769,7 @@ func (ss *serverSession) awaitingNotice() bool {
 func (ss *serverSession) sendUpdate(rev uint64, msg []byte) {
 	done := func() bool { return ss.acked.Load() >= rev || ss.rev.Load() != rev }
 	if !ss.peerUpdates.Load() {
-		wait := time.NewTimer(noticeWait - time.Since(time.Unix(0, ss.hsAt.Load())))
+		wait := time.NewTimer(noticeWait - sinceMono(ss.hsAt.Load()))
 		select {
 		case <-ss.noticed:
 			wait.Stop()

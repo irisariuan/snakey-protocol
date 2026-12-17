@@ -149,7 +149,7 @@ func TestUpdateNeedsTheClientsNotice(t *testing.T) {
 	p := ss.Params()
 	p.Routes = []netip.Prefix{netip.MustParsePrefix("192.168.70.0/24")}
 	ss.peerUpdates.Store(false)
-	ss.hsAt.Store(time.Now().Add(-noticeWait).UnixNano())
+	ss.hsAt.Store(monoNow() - int64(noticeWait))
 	if ss.Update(p) {
 		t.Fatal("Update went to a client that never said it takes updates")
 	}

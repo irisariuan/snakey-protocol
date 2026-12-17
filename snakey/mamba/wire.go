@@ -368,6 +368,16 @@ var updateRetry = time.Second
 // that does not (see serverSession.Update).
 var noticeWait = 5 * time.Second
 
+// monoBase anchors monoNow, which reads the monotonic clock: unlike
+// UnixNano it does not jump when the system clock is set.
+var monoBase = time.Now()
+
+// monoNow is the monotonic time in nanoseconds since monoBase.
+func monoNow() int64 { return int64(time.Since(monoBase)) }
+
+// sinceMono is how long ago monoNow returned t.
+func sinceMono(t int64) time.Duration { return time.Duration(monoNow() - t) }
+
 func updateMessage(rev uint64, body []byte) []byte {
 	b := make([]byte, 0, 12+len(body))
 	b = append(b, 0, 'u')

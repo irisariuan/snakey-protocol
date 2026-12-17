@@ -174,6 +174,19 @@ func (s *Server) shutdown() error {
 	return err
 }
 
+// closing reports whether Close has begun. handshake checks it each time
+// it takes mu: Close may already have listed the sessions it ends, so no
+// handshake goes on (a new session would never be ended, a renewed one
+// would race with the session's goodbye).
+func (s *Server) closing() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) readLoop(sock *udpSock) {
 	slots := make([]rxSlot, cap(sock.pkts))
 	sess := make([]*serverSession, cap(sock.pkts))
@@ -330,14 +343,9 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	out = peerMac.seal(out)
 
 	s.mu.Lock()
-	select {
-	case <-s.done:
-		// The server is closing: Close may already have listed the
-		// sessions it ends, so no handshake goes on (a renewed one
-		// would race with the session's goodbye).
+	if s.closing() {
 		s.mu.Unlock()
 		return
-	default:
 	}
 	ss := s.byKey[pub]
 	if ss != nil && (ss.dev != dev || !tunnel.SameNetwork(ss.Params(), p)) {
@@ -350,6 +358,10 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		s.mu.Unlock()
 		old.Close()
 		s.mu.Lock()
+		if s.closing() {
+			s.mu.Unlock()
+			return
+		}
 		if cur := s.byKey[pub]; cur != nil && cur != old {
 			ss = cur
 		}

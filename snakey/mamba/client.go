@@ -174,6 +174,7 @@ type clientSession struct {
 
 	cur, prev atomic.Pointer[keys]
 	sent      atomic.Uint64 // data packets sent, for shaping
+	dropped   atomic.Uint64 // see Dropped
 	lastSend  atomic.Int64
 	lastRecv  atomic.Int64
 	// waitSince is when the client first sent after it last heard from
@@ -362,6 +363,7 @@ func (s *clientSession) receiveBatch(pkts [][]byte) {
 			continue
 		}
 		if sl.dup {
+			s.dropped.Add(1)
 			continue
 		}
 		s.slow(p, k)
@@ -383,9 +385,12 @@ func (s *clientSession) slow(pkt []byte, tried *keys) {
 	hs := s.pending
 	s.mu.Unlock()
 	if hs == nil {
+		s.dropped.Add(1)
 		return
 	}
-	if k, payload, ok := s.finish(hs, pkt); ok {
+	if k, payload, ok := s.finish(hs, pkt); !ok {
+		s.dropped.Add(1)
+	} else {
 		s.mu.Lock()
 		s.pending = nil
 		s.mu.Unlock()
@@ -501,6 +506,14 @@ func (s *clientSession) fromServer(pt []byte) {
 	s.params.Store(p)
 }
 
+// Dropped counts datagrams from the server that the client threw away
+// unopened or as copies: datagrams the replay window refuses (copies of
+// one already taken, or too old), and datagrams that are neither data
+// under the session's keys nor a valid answer to a waiting rekey.
+// Packets that opened but held no IP packet are not counted here. (A full
+// queue drops nothing: the client waits for room.)
+func (s *clientSession) Dropped() uint64 { return s.dropped.Load() }
+
 // Changed is closed when the server sends new parameters (tunnel.Watchable).
 func (s *clientSession) Changed() <-chan struct{} { return s.params.Changed() }
 
@@ -535,15 +548,13 @@ func (s *clientSession) receive(pkt []byte, skip *keys) bool {
 		s.heard(time.Now().UnixNano())
 		if len(pt) > 0 && pt[0] == 0 {
 			s.fromServer(pt)
-		} else if l := ipLen(pt); l > 0 {
-			*bp = pt[:l]
-			select {
-			case s.in <- bp:
-				return true
-			default:
-			}
+			bufs.Put(bp)
+			return true
 		}
-		bufs.Put(bp)
+		// Waits for room like the batch path: a packet under the
+		// previous keys (late, just after a rekey) is not lost to a
+		// full queue while one under the current keys would wait.
+		queueWait(s.in, s.done, bp, pt)
 		return true
 	}
 	return false

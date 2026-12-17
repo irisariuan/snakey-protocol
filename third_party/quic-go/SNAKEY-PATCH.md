@@ -32,9 +32,7 @@ in the code:
   tunnel wrote them to its device lost packets: the TCP connections inside
   saw loss on a clean link and slowed down (346 Mbit/s where WireGuard
   carried 1366 on the same machine; about 660 with the longer queue), and a
-  busy machine lost packets that the link had delivered. The connection's
-  own queue in front of it (`datagram_queue.go`, 128) is emptied without
-  waiting and stays as it is.
+  busy machine lost packets that the link had delivered.
 
   512 is a budget, not a measured optimum: at the default tunnel MTU of 1280
   it is about 0.66 MB of packets per stream, or the packets of 8 ms at
@@ -43,10 +41,21 @@ in the code:
   before its request is read. snakey therefore allows 4 request streams per
   connection (`MaxIncomingStreams` in `snakey/transport/fast.go`; quic-go's
   default is 100) and sets a timeout for reading the request, which bounds
-  the datagrams one connection can make the other side hold at about 3 MB
-  (4 queues of up to 1.5 KB per datagram, plus the connection's 128). A
-  program that uses this quic-go for HTTP datagrams with other settings has
-  to do the same sum.
+  the datagrams one connection can make the other side hold at about 3.8 MB
+  (4 stream queues and the connection's queue, 512 each, of up to 1.5 KB
+  per datagram). A program that uses this quic-go for HTTP datagrams with
+  other settings has to do the same sum.
+- The connection's own queue in front of those (`datagram_queue.go`,
+  `maxDatagramRcvQueueLen`) holds 512 datagrams instead of 128, and lets go
+  of a datagram once it has handed it out. http3 empties it into the stream
+  queues from one goroutine; on a machine short of CPU that goroutine falls
+  behind, and with 128 the burst was then dropped here instead. Measured
+  with snake-core's `TestImportAndCarry/quic` (a 1 MB TCP echo through
+  Viper) on 4 cores with 6 busy loops and `GOMAXPROCS=2`, 30 runs: with the
+  stream queue at 512 and this one at 128, about 1000 datagrams were
+  dropped here and the slowest run took 19 s (a 1 MB echo takes 0.05 s);
+  with both at 512, none were dropped. That stall is what failed the test
+  on macOS CI (30 s).
 
 - Packets of one size leave in one system call (`connection.go`,
   `sendPacketsWithGSO`; Linux only, where quic-go uses UDP segmentation

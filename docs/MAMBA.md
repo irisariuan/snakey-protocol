@@ -186,12 +186,13 @@ Viper also sends ACKs: carrying 200 packets of 1,000 bytes to the device cost
   timing can still be recognised. Viper and Boa are the ones built to blend in.
 - No session index, so a packet from an unknown address (roaming) has to
   be matched to its session. The server first checks the packet's counter
-  against each key set (unseen, at most 2^20 past the newest one seen;
-  no cryptography), then decrypts with at most 8 of the closest fits.
+  against each key set (within the replay window, or at most 2^20 past
+  the newest one seen; no cryptography), then decrypts with at most 8 of
+  the closest fits, those just past their newest counter first.
   A random packet fits about one key set in 2000. Checking the counters
   still reads every session's keys, so the cost of such a packet grows
-  with the number of sessions (a few microseconds at a few hundred
-  sessions; `BenchmarkRoamJunk`), but the decryptions do not.
+  with the number of sessions (about 8 ns per session on a 2.3 GHz x86
+  core; `BenchmarkRoamJunk`), but the decryptions do not.
 - IPv6 underneath not tested (the test machine has no IPv6). No security
   review.
 

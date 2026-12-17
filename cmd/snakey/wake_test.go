@@ -71,7 +71,7 @@ func TestHeldDeviceDropsWithoutASession(t *testing.T) {
 
 	// A new session must not be handed packets from before it existed.
 	ctx, cancel := context.WithCancel(context.Background())
-	v := h.view(ctx, true, false)
+	v := h.view(ctx, true, false, true)
 	// An IPv6 packet has no place in an IPv4-only session.
 	dev.In <- append([]byte{0x60}, make([]byte, 99)...)
 	fresh := make([]byte, 333)
@@ -91,7 +91,7 @@ func TestHeldDeviceDropsWithoutASession(t *testing.T) {
 	if _, err := v.Read(buf); err == nil {
 		t.Fatal("read on an ended session returned a packet")
 	}
-	v2 := h.view(context.Background(), true, false)
+	v2 := h.view(context.Background(), true, false, true)
 	dev.In <- append([]byte{0x45}, make([]byte, 43)...)
 	if n, err := v2.Read(buf); err != nil || n != 44 {
 		t.Fatalf("next session: %d bytes, %v", n, err)

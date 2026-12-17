@@ -113,22 +113,57 @@ type udpSock struct {
 	wpool sync.Pool // *writeState
 
 	// refused counts the sends that the system refused because its
-	// send queue was full (see queueFull). fullSince is when the first
-	// of them was refused since a send last went out, in ns since
-	// sockStart, or 0.
-	refused   atomic.Uint64
-	fullSince atomic.Int64
+	// send queue was full (see queueFull). The full fields follow a run
+	// of them: see refusedOne.
+	refused  atomic.Uint64
+	full     atomic.Bool   // a run of refused sends is open
+	fullMu   sync.Mutex    // guards the three below, and full going up or down
+	fullFrom time.Duration // when the run's first send was refused
+	fullLast time.Duration // when its latest was
+	fullFor  time.Duration // queueFullFor when the socket was made
+	// clock gives the time since sockStart. Tests replace it.
+	clock func() time.Duration
 }
 
 // queueFullFor is how long a socket goes on while the system takes no
 // datagram at all. A full queue for a moment is congestion; one that
 // stays full means the interface has stopped sending, and then the
 // error must reach the session, so that a client dials again instead
-// of holding a session that cannot send. Tests shorten it.
+// of holding a session that cannot send. Tests shorten it; each socket
+// copies it when it is made.
 var queueFullFor = 3 * time.Second
 
-// sockStart is the time that udpSock.fullSince counts from.
+// sockStart is the time that a udpSock's clock counts from.
 var sockStart = time.Now()
+
+// sentSome notes that the system took a datagram: whatever run of
+// refused sends there was is over.
+func (s *udpSock) sentSome() {
+	if s.full.Load() {
+		s.fullMu.Lock()
+		s.full.Store(false)
+		s.fullMu.Unlock()
+	}
+}
+
+// refusedOne notes a send that the system had no room for, and reports
+// whether its queue has stayed full for too long: refused sends for
+// longer than fullFor, never more than fullFor apart, and not one
+// datagram taken meanwhile. A refused send after a longer quiet time
+// starts a new run, because nothing says that the queue stayed full
+// while nothing was sent: two refused keepalives ten seconds apart are
+// not a queue that was full for ten seconds.
+func (s *udpSock) refusedOne() (tooLong bool) {
+	s.fullMu.Lock()
+	defer s.fullMu.Unlock()
+	now := s.clock()
+	if !s.full.Load() || now-s.fullLast > s.fullFor {
+		s.fullFrom = now
+		s.full.Store(true)
+	}
+	s.fullLast = now
+	return now-s.fullFrom > s.fullFor
+}
 
 type writeState struct {
 	msgs []ipv4.Message
@@ -139,7 +174,8 @@ type writeState struct {
 // newSock wraps conn. offload asks for GSO and GRO; it is used only where
 // the kernel supports it.
 func newSock(conn *net.UDPConn, connected, offload bool) *udpSock {
-	s := &udpSock{conn: conn, connected: connected}
+	s := &udpSock{conn: conn, connected: connected, fullFor: queueFullFor}
+	s.clock = func() time.Duration { return time.Since(sockStart) }
 	// Room for whole bursts, as wireguard-go asks for (7 MiB). Without
 	// it a batch of 128 datagrams can overflow the default receive
 	// buffer before the reader gets to it.
@@ -276,8 +312,8 @@ func (s *udpSock) write(pkts [][]byte, to netip.AddrPort, src local) error {
 			used = n
 		}
 		sent, err := s.send(ws.msgs[:n])
-		if sent > 0 && s.fullSince.Load() != 0 {
-			s.fullSince.Store(0) // the system takes datagrams again
+		if sent > 0 {
+			s.sentSome()
 		}
 		if err != nil && joined && gsoRefused(err) {
 			// The interface cannot segment (no checksum offload):
@@ -292,12 +328,9 @@ func (s *udpSock) write(pkts [][]byte, to netip.AddrPort, src local) error {
 			// error here would end the whole session over a moment of
 			// congestion on the device's own interface.
 			refused := s.refused.Add(1)
-			now := int64(time.Since(sockStart)) + 1 // never 0
-			if since := s.fullSince.Load(); since == 0 {
-				s.fullSince.CompareAndSwap(0, now)
-			} else if now-since > int64(queueFullFor) {
+			if s.refusedOne() {
 				return fmt.Errorf("mamba: the system has taken no datagram for %v (%d refused so far): %w",
-					queueFullFor, refused, err)
+					s.fullFor, refused, err)
 			}
 			skip := sent + 1
 			if joined {

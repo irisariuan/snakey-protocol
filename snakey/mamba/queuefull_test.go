@@ -191,51 +191,73 @@ func TestSocketDropsWhatTheSystemHasNoRoomFor(t *testing.T) {
 		}
 	})
 
-	// A queue that stays full is an interface that has stopped: after
-	// queueFullFor without one datagram taken, the error is reported,
-	// so that the session ends and the client dials again.
-	t.Run("full for too long", func(t *testing.T) {
-		shortQueueFullFor(t, 30*time.Millisecond)
-		conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer conn.Close()
-		var mu sync.Mutex
-		full := true
-		rw := &refusingRW{refuse: func([]byte) error {
-			mu.Lock()
-			defer mu.Unlock()
-			if full {
-				return noRoom()
+	// A queue that stays full is an interface that has stopped: when
+	// sends were refused for longer than queueFullFor, never further
+	// apart than that, and not one datagram got out, the error is
+	// reported, so that the session ends and the client dials again.
+	// The clock is the test's own.
+	type step struct {
+		at   time.Duration // the time of the write
+		full bool          // the system has no room
+		fail bool          // the write must report the system's error
+	}
+	sec := time.Second
+	for _, c := range []struct {
+		name  string
+		steps []step
+	}{
+		{"refused for longer than the limit", []step{
+			{0, true, false}, {1 * sec, true, false}, {2 * sec, true, false}, {3 * sec, true, false},
+			{3*sec + 1, true, true}, {4 * sec, true, true},
+		}},
+		{"a datagram got out in between", []step{
+			{0, true, false}, {2 * sec, true, false}, {2500 * time.Millisecond, false, false},
+			{3500 * time.Millisecond, true, false}, {6 * sec, true, false}, {6*sec + 600*time.Millisecond, true, true},
+		}},
+		{"two refused keepalives far apart", []step{
+			{0, true, false}, {10 * sec, true, false}, {20 * sec, true, false}, {30 * sec, true, false},
+		}},
+		{"a new run after a quiet time", []step{
+			{0, true, false}, {10 * sec, true, false}, {12 * sec, true, false}, {13 * sec, true, false},
+			{13*sec + 1, true, true},
+		}},
+		{"a single flow that tries again more and more slowly", []step{
+			{0, true, false}, {200 * time.Millisecond, true, false}, {600 * time.Millisecond, true, false},
+			{1400 * time.Millisecond, true, false}, {3 * sec, true, false}, {6200 * time.Millisecond, true, false},
+			{12600 * time.Millisecond, true, false},
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9})
+			if err != nil {
+				t.Fatal(err)
 			}
-			return nil
-		}}
-		setFull := func(v bool) {
-			mu.Lock()
-			full = v
-			mu.Unlock()
-		}
-		s := newSock(conn, true, false)
-		s.rw = rw
-		if err := writeAll(t, s, datagrams()); err != nil {
-			t.Fatalf("a queue that has just filled up: the write reports %v", err)
-		}
-		// One datagram gets out: the count of time starts again.
-		time.Sleep(2 * queueFullFor)
-		setFull(false)
-		if err := writeAll(t, s, datagrams()[:1]); err != nil {
-			t.Fatal(err)
-		}
-		setFull(true)
-		if err := writeAll(t, s, datagrams()); err != nil {
-			t.Fatalf("a queue that fills up again: the write reports %v", err)
-		}
-		time.Sleep(2 * queueFullFor)
-		if err := writeAll(t, s, datagrams()); !errors.Is(err, syscall.ENOBUFS) {
-			t.Fatalf("a queue that stayed full: the write reports %v, want the system's error", err)
-		}
-	})
+			defer conn.Close()
+			full := false
+			rw := &refusingRW{refuse: func([]byte) error {
+				if full {
+					return noRoom()
+				}
+				return nil
+			}}
+			s := newSock(conn, true, false)
+			s.rw = rw
+			var now time.Duration
+			s.clock = func() time.Duration { return now }
+			for i, st := range c.steps {
+				now, full = st.at, st.full
+				// A whole batch at once: ten refused sends at one time
+				// are no longer than one.
+				err := writeAll(t, s, datagrams())
+				if st.fail && !errors.Is(err, syscall.ENOBUFS) {
+					t.Fatalf("step %d at %v: the write reports %v, want the system's error", i, st.at, err)
+				}
+				if !st.fail && err != nil {
+					t.Fatalf("step %d at %v: the write reports %v", i, st.at, err)
+				}
+			}
+		})
+	}
 }
 
 // A session lives on when the device's own send queue is full for some
@@ -263,6 +285,9 @@ func TestSessionOutlivesAFullSendQueue(t *testing.T) {
 		}}
 		return rw
 	}
+	// A queue that stays full ends the session soon (the last part of
+	// the test). The socket copies the limit when it is made.
+	shortQueueFullFor(t, 200*time.Millisecond)
 	// One datagram per send, so that the test knows what is refused.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	target := w.target()
@@ -350,7 +375,6 @@ func TestSessionOutlivesAFullSendQueue(t *testing.T) {
 
 	// A queue that stays full ends the session, so that the device
 	// dials again.
-	shortQueueFullFor(t, 30*time.Millisecond)
 	mu.Lock()
 	full = true
 	mu.Unlock()

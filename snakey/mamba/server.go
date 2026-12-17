@@ -410,11 +410,15 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	// update still waiting for its answer is done once the client takes
 	// these keys (see accepted), not before.
 	ss.hsAt.Store(monoNow())
-	if !fresh {
-		ss.params.Store(p)
-		if ss == revOf {
-			k.rev = rev
+	if !fresh && ss == revOf {
+		k.rev = rev
+		// The session's parameters become the ones message 2 carries,
+		// unless an update stored newer ones after they were read.
+		ss.upMu.Lock()
+		if ss.rev.Load() == rev {
+			ss.params.Store(p)
 		}
+		ss.upMu.Unlock()
 	}
 	// The IP packet in message 1, unless it is old enough to be a replay
 	// from before a restart. Each try of message 1 carries the same
@@ -525,6 +529,7 @@ type serverSession struct {
 	// goes back to false), noticed is closed when it turns true, and
 	// hsAt is when the last handshake was answered (monoNow).
 	rev, acked  atomic.Uint64
+	upMu        sync.Mutex // orders params with rev (Update, handshake)
 	peerUpdates atomic.Bool
 	noticed     chan struct{}
 	noticeOnce  sync.Once
@@ -937,8 +942,10 @@ func (ss *serverSession) Update(p tunnel.Params) bool {
 	if err != nil {
 		return false
 	}
+	ss.upMu.Lock()
 	ss.params.Store(p)
 	rev := ss.rev.Add(1)
+	ss.upMu.Unlock()
 	msg := updateMessage(rev, body)
 	go ss.sendUpdate(rev, msg)
 	return true

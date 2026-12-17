@@ -1,0 +1,135 @@
+package mamba
+
+import (
+	"context"
+	"encoding/json"
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/irisariuan/snakey-protocol/internal/testkit"
+	"github.com/irisariuan/snakey-protocol/snakey/shape"
+	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
+)
+
+func serverSessionOf(t *testing.T, w *world) *serverSession {
+	t.Helper()
+	var ss *serverSession
+	waitFor(t, "the client's updates notice", func() bool {
+		w.srv.mu.Lock()
+		ss = w.srv.byKey[w.cliPub]
+		w.srv.mu.Unlock()
+		return ss != nil && ss.peerUpdates.Load()
+	})
+	return ss
+}
+
+func withDNS(p tunnel.Params, dns string) tunnel.Params {
+	p.DNS = []netip.Addr{netip.MustParseAddr(dns)}
+	return p
+}
+
+func dnsOf(p tunnel.Params) string {
+	if len(p.DNS) != 1 {
+		return ""
+	}
+	return p.DNS[0].String()
+}
+
+// An update reaches the client while a rekey's message 2 is being built
+// from the parameters read before it: the client keeps the update.
+func TestRekeyKeepsNewerUpdate(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	cs := w.dial(t, nil).(*clientSession)
+	ss := serverSessionOf(t, w)
+	first := cs.cur.Load()
+
+	newer := withDNS(ss.Params(), "10.99.0.53")
+	var once sync.Once
+	hook := func() {
+		once.Do(func() {
+			if !ss.Update(newer) {
+				t.Error("update refused")
+				return
+			}
+			// The client takes it before message 2 is built.
+			deadline := time.Now().Add(3 * time.Second)
+			for cs.lastRev.Load() < 1 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}
+	w.lookupHook.Store(&hook)
+	cs.mu.Lock()
+	cs.rekey = 0 // rekey at the next tick
+	cs.mu.Unlock()
+	waitFor(t, "the rekey", func() bool { return cs.cur.Load() != first })
+	if got := dnsOf(cs.Params()); got != "10.99.0.53" {
+		t.Fatalf("client went back to older parameters: DNS %s", got)
+	}
+}
+
+// After the server restarts, its new session numbers updates from 1
+// again; a client that took updates before still takes them.
+func TestUpdatesAfterServerRestart(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	unansweredAfter = 500 * time.Millisecond
+	cs := w.dial(t, nil).(*clientSession)
+	unansweredAfter = UnansweredAfter
+	cliDev := testkit.NewDevice(4096)
+	go tunnel.Pump(context.Background(), cliDev, cs)
+	defer cliDev.Close()
+
+	ss := serverSessionOf(t, w)
+	if !ss.Update(withDNS(ss.Params(), "10.99.0.53")) {
+		t.Fatal("update refused")
+	}
+	waitFor(t, "the first update", func() bool { return dnsOf(cs.Params()) == "10.99.0.53" })
+
+	addr := w.srv.Addr().String()
+	ss.noBye.Store(true) // as if killed
+	w.srv.Close()
+	srv, err := w.listen(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.srv = srv
+	first := cs.cur.Load()
+	// Packets go unanswered until the client handshakes with the new
+	// server on the same session.
+	deadline := time.Now().Add(10 * time.Second)
+	for cs.cur.Load() == first {
+		if time.Now().After(deadline) {
+			t.Fatal("no recovery")
+		}
+		cliDev.In <- testkit.UDP4(clientAddr, lanHost, 100, 2)
+		time.Sleep(100 * time.Millisecond)
+	}
+	ss2 := serverSessionOf(t, w)
+	if !ss2.Update(withDNS(ss2.Params(), "10.99.0.54")) {
+		t.Fatal("update refused")
+	}
+	waitFor(t, "the new server's update", func() bool { return dnsOf(cs.Params()) == "10.99.0.54" })
+}
+
+// Message 2's new fields are invisible to clients from before them, and
+// a server from before them sends none (the client then behaves as it
+// always did).
+func TestMsg2FieldsCompatible(t *testing.T) {
+	p := tunnel.Params{Addresses: []netip.Prefix{netip.PrefixFrom(clientAddr, 32)}, MTU: 1400, Passthrough: true}
+	rev := uint64(7)
+	b, err := json.Marshal(msg2Params{Params: p, MambaSession: "00112233", MambaRev: &rev})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var old tunnel.Params
+	if err := json.Unmarshal(b, &old); err != nil || !tunnel.Equal(old, p) || !old.Passthrough {
+		t.Fatalf("old client reads %+v, %v", old, err)
+	}
+	b, _ = json.Marshal(p)
+	var m msg2Params
+	if err := json.Unmarshal(b, &m); err != nil || m.MambaSession != "" || m.MambaRev != nil {
+		t.Fatalf("from an old server: %+v, %v", m, err)
+	}
+}

@@ -62,7 +62,13 @@ server -> client  msg2 = e (32) | payload (params JSON, +16) | mac1 (16)
   and it is open to key-compromise impersonation if the *server's* key is
   stolen. Everything after message 2 has full forward secrecy. WireGuard
   avoids this by sending no data in its first message.
-- Message 2 carries the session parameters (addresses, routes, DNS, MTU).
+- Message 2 carries the session parameters (addresses, routes, DNS, MTU),
+  plus `MambaSession` (a random name for the server session's numbering of
+  updates) and `MambaRev` (the newest update those parameters carry). A
+  device that already took a newer update in the same numbering keeps it;
+  a new name (the server restarted or replaced the session) starts the
+  numbering over. Devices from before these fields ignore them, and a
+  server from before them sends none, so either side may be older.
 - The client retries message 1 every second, with a fresh one each time,
   and takes the answer to either of its last two tries. When the round trip
   is longer than that second, the server answers both and cannot know which

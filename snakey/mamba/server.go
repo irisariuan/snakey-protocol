@@ -2,7 +2,9 @@ package mamba
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -326,10 +328,16 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	s.lastTS[pub] = ts
 	// The newest update the parameters below can carry: read before
 	// them, so an update made in between is not counted as carried.
+	// Message 2 also names the session's updates (sid) and the newest
+	// one it carries, so a client that already took a newer update keeps
+	// it (see clientSession.slow).
 	revOf := s.byKey[pub]
 	var rev uint64
+	var sid string
 	if revOf != nil {
-		rev = revOf.rev.Load()
+		rev, sid = revOf.rev.Load(), revOf.sid
+	} else {
+		sid = newSID()
 	}
 	s.mu.Unlock()
 	p, ok := s.ep.Params(dev)
@@ -338,7 +346,7 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		return
 	}
 	p.Passthrough = true
-	reply, err := json.Marshal(p)
+	reply, err := json.Marshal(msg2Params{Params: p, MambaSession: sid, MambaRev: &rev})
 	if err != nil {
 		return
 	}
@@ -376,9 +384,14 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	}
 	fresh := ss == nil
 	if fresh {
-		ss = &serverSession{srv: s, key: pub, dev: dev, mtu: p.MTU,
+		// Message 2 named sid and rev: a session that replaces revOf
+		// carries on its updates' numbering, so the client still takes
+		// the next one.
+		ss = &serverSession{srv: s, key: pub, dev: dev, mtu: p.MTU, sid: sid,
 			in: make(chan *[]byte, queueLen), done: make(chan struct{}),
 			noticed: make(chan struct{})}
+		ss.rev.Store(rev)
+		ss.acked.Store(rev)
 		ss.params.Store(p)
 		if s.cfg.Passthrough {
 			ss.cls = passthru.New()
@@ -507,6 +520,22 @@ func (s *Server) remove(ss *serverSession) {
 	}
 }
 
+// msg2Params is the payload of message 2: the session parameters, the
+// session's updates (MambaSession, random) and the newest update the
+// parameters carry. Clients from before these fields ignore them.
+type msg2Params struct {
+	tunnel.Params
+	MambaSession string  `json:",omitempty"`
+	MambaRev     *uint64 `json:",omitempty"`
+}
+
+// newSID returns a random name for a session's updates.
+func newSID() string {
+	var b [8]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
 // pendingKeys are the keys of a handshake the client has not confirmed
 // yet: next from its latest try, alt from the try before.
 type pendingKeys struct{ next, alt *keys }
@@ -522,6 +551,7 @@ type serverSession struct {
 	// client confirmed, peerUpdates says the client takes them (it never
 	// goes back to false), noticed is closed when it turns true, and
 	// hsAt is when the last handshake was answered (monoNow).
+	sid         string // names this numbering of updates in message 2
 	rev, acked  atomic.Uint64
 	upMu        sync.Mutex // orders params with rev (Update, handshake)
 	peerUpdates atomic.Bool

@@ -56,7 +56,12 @@ server -> client  msg2 = e (32) | payload (params JSON, +16) | mac1 (16)
   stolen. Everything after message 2 has full forward secrecy. WireGuard
   avoids this by sending no data in its first message.
 - Message 2 carries the session parameters (addresses, routes, DNS, MTU).
-- The client retries message 1 every second, with a fresh one each time.
+- The client retries message 1 every second, with a fresh one each time,
+  and takes the answer to either of its last two tries. When the round trip
+  is longer than that second, the server answers both and cannot know which
+  answer the client took until its first packet arrives: until then a new
+  session sends each packet under both tries' keys, and the client opens
+  the copy it has keys for.
   A message 1 that would not fit a 1500-byte path keeps its packet back and
   sends it right after message 2.
 

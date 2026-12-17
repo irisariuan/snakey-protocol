@@ -184,7 +184,7 @@ func (s *Server) readLoop(sock *udpSock) {
 		for i := range pkts {
 			slots[i].k = nil
 			if ss := sess[i]; ss != nil {
-				slots[i].k = ss.sendKeys()
+				slots[i].k = ss.recvKeys()
 			}
 		}
 		openBatch(pkts, slots[:len(pkts)])
@@ -575,11 +575,10 @@ func (ss *serverSession) deliver(p []byte) {
 }
 
 func (ss *serverSession) send(pt []byte) error {
-	k := ss.sendKeys()
+	k, alt := ss.sendKeys()
 	if k == nil {
 		return nil
 	}
-	n := atomic.AddUint64(&k.sendCtr, 1) - 1
 	pol := ss.srv.ep.Shape
 	split := 0
 	if len(pt) > 0 {
@@ -590,8 +589,16 @@ func (ss *serverSession) send(pt []byte) error {
 		}
 	}
 	bp := bufs.Get().(*[]byte)
-	*bp = k.sealSplit((*bp)[:0], n, pt, split)
-	err := ss.write([][]byte{*bp})
+	*bp = k.sealSplit((*bp)[:0], atomic.AddUint64(&k.sendCtr, 1)-1, pt, split)
+	var err error
+	if alt == nil {
+		err = ss.write([][]byte{*bp})
+	} else {
+		ap := bufs.Get().(*[]byte)
+		*ap = alt.sealSplit((*ap)[:0], atomic.AddUint64(&alt.sendCtr, 1)-1, pt, split)
+		err = ss.write([][]byte{*bp, *ap})
+		bufs.Put(ap)
+	}
 	bufs.Put(bp)
 	ss.lastSend.Store(time.Now().UnixNano())
 	return err
@@ -600,14 +607,20 @@ func (ss *serverSession) send(pt []byte) error {
 // sendControl sends a control message as it is: no padding, never
 // passthrough.
 func (ss *serverSession) sendControl(msg []byte) {
-	k := ss.sendKeys()
+	k, alt := ss.sendKeys()
 	if k == nil {
 		return
 	}
-	n := atomic.AddUint64(&k.sendCtr, 1) - 1
 	bp := bufs.Get().(*[]byte)
-	*bp = k.seal((*bp)[:0], n, msg)
-	ss.write([][]byte{*bp})
+	*bp = k.seal((*bp)[:0], atomic.AddUint64(&k.sendCtr, 1)-1, msg)
+	if alt == nil {
+		ss.write([][]byte{*bp})
+	} else {
+		ap := bufs.Get().(*[]byte)
+		*ap = alt.seal((*ap)[:0], atomic.AddUint64(&alt.sendCtr, 1)-1, msg)
+		ss.write([][]byte{*bp, *ap})
+		bufs.Put(ap)
+	}
 	bufs.Put(bp)
 	ss.lastSend.Store(time.Now().UnixNano())
 }
@@ -615,14 +628,27 @@ func (ss *serverSession) sendControl(msg []byte) {
 // sendKeys returns the keys to send with: the confirmed ones, or for a
 // new session the ones message 2 just gave the client (the answer to the
 // packet that came in message 1 must not wait for its confirmation).
-func (ss *serverSession) sendKeys() *keys {
+// alt is set only while a new session holds the answers to two tries and
+// the client has not yet shown which one it took (when the round trip is
+// longer than its retry it usually takes the older one): each packet then
+// goes out under both, and the client opens the copy under its keys and
+// drops the other. It stops at the client's first packet.
+func (ss *serverSession) sendKeys() (k, alt *keys) {
 	if k := ss.cur.Load(); k != nil {
-		return k
+		return k, nil
 	}
 	if p := ss.pend.Load(); p != nil {
-		return p.next
+		return p.next, p.alt
 	}
-	return nil
+	return nil, nil
+}
+
+// recvKeys returns the keys a packet from the client most likely uses:
+// the confirmed ones, or the newest unconfirmed ones. Others are tried on
+// the slow path (see receive).
+func (ss *serverSession) recvKeys() *keys {
+	k, _ := ss.sendKeys()
+	return k
 }
 
 // WritePackets sends a batch: encrypted on several cores, sent with as
@@ -633,7 +659,7 @@ func (ss *serverSession) WritePackets(pkts [][]byte) error {
 		return tunnel.ErrClosed
 	default:
 	}
-	k := ss.sendKeys()
+	k, alt := ss.sendKeys()
 	if k == nil {
 		return nil
 	}
@@ -649,8 +675,15 @@ func (ss *serverSession) WritePackets(pkts [][]byte) error {
 			splits[i] = ss.cls.Split(pt)
 		}
 	}
-	outs := make([]*[]byte, len(pkts))
-	sealBatch(k, pkts, outs, splits)
+	n := len(pkts)
+	if alt != nil {
+		n *= 2
+	}
+	outs := make([]*[]byte, n)
+	sealBatch(k, pkts, outs[:len(pkts)], splits)
+	if alt != nil {
+		sealBatch(alt, pkts, outs[len(pkts):], splits)
+	}
 	wire := make([][]byte, len(outs))
 	for i, bp := range outs {
 		wire[i] = *bp

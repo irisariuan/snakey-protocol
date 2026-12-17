@@ -291,7 +291,18 @@ func (s *Server) handshake(c net.Conn, first []byte) bool {
 		return true
 	}
 
+	// Close takes its list of sessions under s.mu after closing s.done, so
+	// a session that gets here after that list was taken sees s.done
+	// closed and ends itself; otherwise nothing would ever end it.
 	s.mu.Lock()
+	select {
+	case <-s.done:
+		s.mu.Unlock()
+		ss.Close()
+		c.Close()
+		return true
+	default:
+	}
 	old := s.byKey[pub]
 	s.byKey[pub] = ss
 	s.mu.Unlock()

@@ -286,6 +286,9 @@ func hasAddr(name string, is4 bool) bool {
 	return false
 }
 
+// DropPinsExcept must not run at the same time as Configure (the snakey
+// client calls both from one flow).
+//
 // DropPinsExcept removes every route this device added to keep an address
 // outside the tunnel, except the one for keep. A client calls it once its
 // session is up with keep as the session's outer address: routes for
@@ -320,6 +323,17 @@ func (d *Device) DropPinsExcept(keep netip.Addr) {
 func (d *Device) pinOutsideLocked(a netip.Addr) error {
 	// A pin of ours that no longer keeps a outside goes first.
 	d.deletePinRoutes(a)
+	// So does a tunnel route for exactly a (DropPinsExcept adds those
+	// back when it drops a's pin): it is the same key as the pin for
+	// IPv6 and would make the add fail. Meanwhile a's packets follow the
+	// next wider route; under the kill switch that is the tunnel.
+	if r := netip.PrefixFrom(a, a.BitLen()); slices.Contains(d.routes, r) {
+		if err := run("route", "-n", "delete", family(a), "-net", r.String(), "-interface", d.name); err != nil {
+			return err
+		}
+		d.routes = slices.DeleteFunc(d.routes, func(x netip.Prefix) bool { return x == r })
+		d.excluded = append(d.excluded, r)
+	}
 	if ifname := d.onLinkIface(a); ifname != "" && a.Is4() {
 		// The tunnel's route is more specific than the network's own
 		// route. A host route with a gateway would send a's packets to

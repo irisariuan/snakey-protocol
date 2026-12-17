@@ -711,7 +711,10 @@ func (r *clientRunner) runOnce(ctx context.Context) (woke bool, err error) {
 	err = tunnel.Pump(sctx, held.view(sctx, v4, v6), s)
 	if r.cfg.NoKillSwitch {
 		// The interface goes away with the session, and its routes
-		// with it.
+		// with it; follow must be done first, or it could open it
+		// again.
+		cancel()
+		following.Wait()
 		r.close()
 	}
 	return wokeFlag.Load(), err

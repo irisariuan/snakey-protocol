@@ -254,6 +254,23 @@ func TestDarwinServerStaysOutside(t *testing.T) {
 		t.Fatalf("pin for the session's address dropped: %+v", r)
 	}
 
+	// A tunnel route for exactly the server's address, left out while
+	// it is pinned, goes in when every pin is dropped (a failed dial);
+	// the next dial to the server must still be able to pin it.
+	if !slices.Contains(d.excluded, netip.PrefixFrom(keep, 32)) {
+		t.Fatalf("exact route for %s not left out: %v", keep, d.excluded)
+	}
+	d.DropPinsExcept(netip.Addr{})
+	if r := mustRoute(t, keep, keep.String()); r.iface != d.Name() {
+		t.Fatalf("%s/32 not in the tunnel after its pin was dropped: %+v", keep, r)
+	}
+	if err := d.Protect(keep); err != nil {
+		t.Fatal(err)
+	}
+	if r := mustRoute(t, keep, keep.String()); r.iface != def.iface || !r.isHost(keep) {
+		t.Fatalf("%s not pinned again: %+v", keep, r)
+	}
+
 	// Close removes the pins.
 	if err := d.Close(); err != nil {
 		t.Fatal(err)

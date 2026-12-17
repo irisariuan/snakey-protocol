@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -68,6 +69,28 @@ func (r *refusingRW) WriteBatch(ms []ipv4.Message, flags int) (int, error) {
 	return len(ms), nil
 }
 
+// writeAll is udpSock.write with a limit on its time: a write that
+// loses count of what it skipped would go round for ever.
+func writeAll(t *testing.T, s *udpSock, pkts [][]byte) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- s.write(pkts, s.conn.RemoteAddr().(*net.UDPAddr).AddrPort(), local{}) }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("the write did not return")
+		return nil
+	}
+}
+
+// shortQueueFullFor makes a full queue count as stopped after d.
+func shortQueueFullFor(t *testing.T, d time.Duration) {
+	old := queueFullFor
+	queueFullFor = d
+	t.Cleanup(func() { queueFullFor = old })
+}
+
 // A datagram that the system has no room for is lost alone: the ones
 // before it and after it in the same write go out, in order, and the
 // write reports no error. Any other error still ends the write.
@@ -125,7 +148,7 @@ func TestSocketDropsWhatTheSystemHasNoRoomFor(t *testing.T) {
 			s.rw = rw
 			s.txOff.Store(c.joined)
 			pkts := datagrams()
-			if err := s.write(pkts, s.conn.RemoteAddr().(*net.UDPAddr).AddrPort(), local{}); err != nil {
+			if err := writeAll(t, s, pkts); err != nil {
 				t.Fatalf("the write reports %v", err)
 			}
 			want := join(datagrams(), func(i int) bool {
@@ -160,11 +183,57 @@ func TestSocketDropsWhatTheSystemHasNoRoomFor(t *testing.T) {
 		}}
 		s := newSock(conn, true, false)
 		s.rw = rw
-		if err := s.write(datagrams(), s.conn.RemoteAddr().(*net.UDPAddr).AddrPort(), local{}); !errors.Is(err, syscall.ECONNREFUSED) {
+		if err := writeAll(t, s, datagrams()); !errors.Is(err, syscall.ECONNREFUSED) {
 			t.Fatalf("the write reports %v, want the socket's error", err)
 		}
 		if len(rw.took) != 2 || s.refused.Load() != 0 {
 			t.Fatalf("%d messages went out, %d counted as refused", len(rw.took), s.refused.Load())
+		}
+	})
+
+	// A queue that stays full is an interface that has stopped: after
+	// queueFullFor without one datagram taken, the error is reported,
+	// so that the session ends and the client dials again.
+	t.Run("full for too long", func(t *testing.T) {
+		shortQueueFullFor(t, 30*time.Millisecond)
+		conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		var mu sync.Mutex
+		full := true
+		rw := &refusingRW{refuse: func([]byte) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if full {
+				return noRoom()
+			}
+			return nil
+		}}
+		setFull := func(v bool) {
+			mu.Lock()
+			full = v
+			mu.Unlock()
+		}
+		s := newSock(conn, true, false)
+		s.rw = rw
+		if err := writeAll(t, s, datagrams()); err != nil {
+			t.Fatalf("a queue that has just filled up: the write reports %v", err)
+		}
+		// One datagram gets out: the count of time starts again.
+		time.Sleep(2 * queueFullFor)
+		setFull(false)
+		if err := writeAll(t, s, datagrams()[:1]); err != nil {
+			t.Fatal(err)
+		}
+		setFull(true)
+		if err := writeAll(t, s, datagrams()); err != nil {
+			t.Fatalf("a queue that fills up again: the write reports %v", err)
+		}
+		time.Sleep(2 * queueFullFor)
+		if err := writeAll(t, s, datagrams()); !errors.Is(err, syscall.ENOBUFS) {
+			t.Fatalf("a queue that stayed full: the write reports %v, want the system's error", err)
 		}
 	})
 }
@@ -177,6 +246,7 @@ func TestSessionOutlivesAFullSendQueue(t *testing.T) {
 	var mu sync.Mutex
 	full := false
 	sends := 0
+	var stuck atomic.Bool // every send is refused
 	var rw *refusingRW
 	wrapSocket = func(next batchRW) batchRW {
 		// Every third send finds no room while full is set.
@@ -186,7 +256,7 @@ func TestSessionOutlivesAFullSendQueue(t *testing.T) {
 			if !full {
 				return nil
 			}
-			if sends++; sends%3 == 0 {
+			if sends++; sends%3 == 0 || stuck.Load() {
 				return noRoom()
 			}
 			return nil
@@ -197,6 +267,7 @@ func TestSessionOutlivesAFullSendQueue(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	target := w.target()
 	target.NoOffload = true
+	t.Cleanup(func() { wrapSocket = nil })
 	s, err := Dial(ctx, target, &tunnel.Dialer{Shape: w.policy})
 	cancel()
 	wrapSocket = nil
@@ -232,6 +303,11 @@ func TestSessionOutlivesAFullSendQueue(t *testing.T) {
 		mu.Unlock()
 		if tried >= n {
 			break
+		}
+		select {
+		case err := <-ended:
+			t.Fatalf("the session ended after %d of %d packets: %v", tried, n, err)
+		default:
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("the session tried to send %d of %d packets", tried, n)
@@ -270,5 +346,28 @@ func TestSessionOutlivesAFullSendQueue(t *testing.T) {
 	w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, 200, 7)
 	if got := recv(t, cliDev.Out); testkit.Tag(got) != 7 {
 		t.Fatalf("got tag %d from the server", testkit.Tag(got))
+	}
+
+	// A queue that stays full ends the session, so that the device
+	// dials again.
+	shortQueueFullFor(t, 30*time.Millisecond)
+	mu.Lock()
+	full = true
+	mu.Unlock()
+	stuck.Store(true)
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		select {
+		case err := <-ended:
+			if !errors.Is(err, syscall.ENOBUFS) {
+				t.Fatalf("the session ended with %v, want the system's error", err)
+			}
+			return
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the session went on although the system took no datagram")
+		}
+		send(5)
+		time.Sleep(5 * time.Millisecond)
 	}
 }

@@ -2,12 +2,14 @@ package mamba
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
@@ -111,9 +113,22 @@ type udpSock struct {
 	wpool sync.Pool // *writeState
 
 	// refused counts the sends that the system refused because its
-	// send queue was full (see queueFull).
-	refused atomic.Uint64
+	// send queue was full (see queueFull). fullSince is when the first
+	// of them was refused since a send last went out, in ns since
+	// sockStart, or 0.
+	refused   atomic.Uint64
+	fullSince atomic.Int64
 }
+
+// queueFullFor is how long a socket goes on while the system takes no
+// datagram at all. A full queue for a moment is congestion; one that
+// stays full means the interface has stopped sending, and then the
+// error must reach the session, so that a client dials again instead
+// of holding a session that cannot send. Tests shorten it.
+var queueFullFor = 3 * time.Second
+
+// sockStart is the time that udpSock.fullSince counts from.
+var sockStart = time.Now()
 
 type writeState struct {
 	msgs []ipv4.Message
@@ -261,6 +276,9 @@ func (s *udpSock) write(pkts [][]byte, to netip.AddrPort, src local) error {
 			used = n
 		}
 		sent, err := s.send(ws.msgs[:n])
+		if sent > 0 && s.fullSince.Load() != 0 {
+			s.fullSince.Store(0) // the system takes datagrams again
+		}
 		if err != nil && joined && gsoRefused(err) {
 			// The interface cannot segment (no checksum offload):
 			// send these and the rest one datagram each.
@@ -273,7 +291,14 @@ func (s *udpSock) write(pkts [][]byte, to netip.AddrPort, src local) error {
 			// congested link, and the ones after it are tried: an
 			// error here would end the whole session over a moment of
 			// congestion on the device's own interface.
-			s.refused.Add(1)
+			refused := s.refused.Add(1)
+			now := int64(time.Since(sockStart)) + 1 // never 0
+			if since := s.fullSince.Load(); since == 0 {
+				s.fullSince.CompareAndSwap(0, now)
+			} else if now-since > int64(queueFullFor) {
+				return fmt.Errorf("mamba: the system has taken no datagram for %v (%d refused so far): %w",
+					queueFullFor, refused, err)
+			}
 			skip := sent + 1
 			if joined {
 				skip = 0

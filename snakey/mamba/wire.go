@@ -205,8 +205,17 @@ func (k *macKey) open(msg []byte) ([]byte, bool) {
 type keys struct {
 	send, recv noise.Cipher
 	sendCtr    uint64 // next counter to send; atomic
-	window     window // touched only by the receiving goroutine
 	born       int64  // unix nanoseconds
+
+	// win guards window. A server on a bare port reads two sockets (udp4
+	// and udp6), each on its own goroutine, and one session's packets can
+	// arrive on either: a client moving between IPv4 and IPv6, or someone
+	// replaying its packets to the other socket. Checking a counter and
+	// marking it seen must then be one step, or both goroutines could
+	// take the same packet. Uncontended (one socket) it costs a few ns
+	// per packet.
+	win    sync.Mutex
+	window window
 
 	// Server side only. rev is the newest update the parameters in this
 	// handshake's message 2 carried (set before the keys are shared).
@@ -274,8 +283,8 @@ func (k *keys) open(out, pkt []byte) ([]byte, uint64, bool) {
 	if len(pkt) < Overhead {
 		return nil, 0, false
 	}
-	n := decodeCounter(k.window.top, k.window.any, counterOf(pkt))
-	if !k.window.fresh(n) {
+	n, ok := k.counter(counterOf(pkt))
+	if !ok {
 		return nil, 0, false
 	}
 	pt, err := k.decrypt(out, n, pkt)
@@ -283,6 +292,29 @@ func (k *keys) open(out, pkt []byte) ([]byte, uint64, bool) {
 		return nil, 0, false
 	}
 	return pt, n, true
+}
+
+// counter rebuilds a packet's full counter from its low bits and reports
+// whether it was not seen yet. The answer may be stale by the time the
+// packet is opened: keep decides.
+func (k *keys) counter(low uint32) (uint64, bool) {
+	k.win.Lock()
+	n, ok := k.window.check(low)
+	k.win.Unlock()
+	return n, ok
+}
+
+// keep marks counter n as seen, for a packet that opened under these
+// keys. It reports false if n was seen already (another goroutine kept
+// the same packet first): the caller drops the packet.
+func (k *keys) keep(n uint64) bool {
+	k.win.Lock()
+	ok := k.window.fresh(n)
+	if ok {
+		k.window.accept(n)
+	}
+	k.win.Unlock()
+	return ok
 }
 
 // decodeCounter rebuilds a 64-bit counter from its low 31 bits, choosing
@@ -313,6 +345,12 @@ type window struct {
 	top  uint64
 	any  bool
 	bits [32]uint64
+}
+
+// check is decodeCounter and fresh in one.
+func (w *window) check(low uint32) (uint64, bool) {
+	n := decodeCounter(w.top, w.any, low)
+	return n, w.fresh(n)
 }
 
 func (w *window) fresh(n uint64) bool {

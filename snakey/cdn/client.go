@@ -144,8 +144,9 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 // packet into a record of its own. Go's crypto/tls by default cuts the
 // first writes of a connection into records that fit TCP segments (the
 // first at most about 1.2 KiB, each later one a segment larger, until
-// 128 KiB were sent), which would cut a large padded packet in two: a first record of a fixed
-// size that is the mark of this library, and a second with the rest.
+// 128 KiB were sent), which would cut a large padded packet in two: a
+// first record of a fixed size that is the mark of this library, and a
+// second with the rest.
 func clientInner(d *tunnel.Dialer, name string) (*tls.Config, error) {
 	c, err := auth.ClientTLS(d.Identity, d.ServerPin, name, ALPN)
 	if err != nil {

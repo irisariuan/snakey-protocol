@@ -13,8 +13,7 @@ import (
 
 const (
 	maxDatagramSendQueueLen = 32
-	// SNAKEY PATCH: stock quic-go has 128. See SNAKEY-PATCH.md.
-	maxDatagramRcvQueueLen = 512
+	maxDatagramRcvQueueLen  = 128
 )
 
 type datagramQueue struct {

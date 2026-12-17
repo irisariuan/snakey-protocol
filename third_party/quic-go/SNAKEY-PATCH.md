@@ -24,19 +24,32 @@ in the code:
   needs. Taken from apernet/quic-go (commit 08fa30b2, "custom congestion
   control interface") and fitted to v0.66.0.
 
-- Received datagrams wait in longer queues: 512 instead of 128 per
-  connection (`datagram_queue.go`, `maxDatagramRcvQueueLen`) and 512 instead
-  of 32 per HTTP/3 stream (`http3/state_tracking_stream.go`,
-  `streamDatagramQueueLen`). A datagram that finds its queue full is dropped.
-  With 32, every burst that reached the stream faster than the tunnel wrote
-  packets to its device lost packets: the TCP connections inside saw loss on
-  a clean link and slowed down (346 Mbit/s where WireGuard carried 1366 on
-  the same machine; 660 with the longer queues), and a busy machine lost
-  packets that the link had delivered (`TestFastPathKeepsRateUnderLoss`
-  failed now and then). 512 is the length of snakey's own per-session queue
-  (`tunnel.QueueLen`).
+- A received datagram waits for its reader in a queue of 512 per HTTP/3
+  stream instead of 32 (`http3/state_tracking_stream.go`,
+  `streamDatagramQueueLen`), and the queue lets go of a datagram once it has
+  handed it out. A datagram that finds the queue full is dropped. With 32,
+  a burst of more than 32 packets that reached the stream faster than the
+  tunnel wrote them to its device lost packets: the TCP connections inside
+  saw loss on a clean link and slowed down (346 Mbit/s where WireGuard
+  carried 1366 on the same machine; about 660 with the longer queue), and a
+  busy machine lost packets that the link had delivered. The connection's
+  own queue in front of it (`datagram_queue.go`, 128) is emptied without
+  waiting and stays as it is.
 
-Why (congestion control): snakey carries IP packets in QUIC DATAGRAM frames. The TCP connections
+  512 is a budget, not a measured optimum: at the default tunnel MTU of 1280
+  it is about 0.66 MB of packets per stream, or the packets of 8 ms at
+  650 Mbit/s and of 52 ms at 100 Mbit/s when the reader stands still.
+  Memory: quic-go gives every request stream a peer opens such a queue, from
+  before its request is read. snakey therefore allows 4 request streams per
+  connection (`MaxIncomingStreams` in `snakey/transport/fast.go`; quic-go's
+  default is 100) and sets a timeout for reading the request, which bounds
+  what one connection can make the other side hold at about 4 MB (4 queues
+  of up to 1.5 KB per datagram, plus the connection's 128). A program that
+  uses this quic-go for HTTP datagrams with other settings has to do the
+  same sum.
+
+Why (congestion control): snakey carries IP packets in QUIC DATAGRAM frames.
+The TCP connections
 inside the tunnel already run their own congestion control. Stock quic-go
 puts every DATAGRAM frame under its own Reno controller as well, and on a
 link with random loss Reno cuts its window to 70% on every lost packet, so the

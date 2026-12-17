@@ -9,7 +9,8 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
-const streamDatagramQueueLen = 512 // SNAKEY PATCH: stock quic-go has 32
+// SNAKEY PATCH: stock quic-go has 32. See SNAKEY-PATCH.md.
+const streamDatagramQueueLen = 512
 
 // stateTrackingStream is an implementation of quic.Stream that delegates
 // to an underlying stream
@@ -188,6 +189,7 @@ start:
 	s.mx.Lock()
 	if len(s.queue) > 0 {
 		data := s.queue[0]
+		s.queue[0] = nil // SNAKEY PATCH: the array must not keep a datagram that was handed out
 		s.queue = s.queue[1:]
 		s.mx.Unlock()
 		return data, nil

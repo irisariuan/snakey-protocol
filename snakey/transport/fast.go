@@ -41,6 +41,11 @@ const datagramOverhead = 80
 
 const setupTimeout = 10 * time.Second
 
+// maxStreams is how many request streams a peer may have open on one
+// connection: the session's own, and a few to spare for a client that
+// sends a request again before the old stream is fully closed.
+const maxStreams = 4
+
 // Congestion picks the congestion control for what one end of the fast
 // path sends. Each end chooses for its own direction.
 type Congestion string
@@ -95,6 +100,13 @@ func quicConfig(mtu int, cc Congestion) *quic.Config {
 		KeepAlivePeriod:   15 * time.Second,
 		MaxIdleTimeout:    45 * time.Second,
 		Allow0RTT:         false,
+		// A session is one request stream, and a server opens none.
+		// Every stream a peer may open can hold a queue of datagrams
+		// (512 of them, see third_party/quic-go/SNAKEY-PATCH.md), from
+		// before its request is read: quic-go's default of 100
+		// streams would let one device make the server hold 100 such
+		// queues per connection.
+		MaxIncomingStreams: maxStreams,
 		// This field exists only in the patched quic-go in
 		// third_party/; see Congestion.
 		CongestionControl: cc.quic(),
@@ -255,6 +267,9 @@ func ListenFast(addr string, knock [32]byte, ep *tunnel.Endpoint, cc Congestion)
 	s.h3 = &http3.Server{
 		Handler:         fastHandler{ep: ep},
 		EnableDatagrams: true,
+		// A stream whose request never comes does not stay (and keep
+		// its datagram queue) for the life of the connection.
+		ReadHeaderTimeout: setupTimeout,
 	}
 	go func() {
 		defer close(s.done)

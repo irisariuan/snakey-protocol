@@ -602,23 +602,28 @@ func (ss *serverSession) accepted(k *keys, now int64) {
 // before pend is cleared, and senders read pend before cur (see
 // sendKeys): a sender that finds pend cleared then finds cur. In any
 // other order one in between could find neither and drop a new
-// session's packet. The lock lets only one packet
-// promote (packets read by several sockets' goroutines can race here);
-// it is taken once per handshake, not per packet.
+// session's packet. The lock lets only one packet promote (packets read
+// by several sockets' goroutines can race here); it is taken once per
+// handshake, not per packet.
 func (ss *serverSession) promote(p *pendingKeys, k *keys) {
 	ss.promoteMu.Lock()
 	defer ss.promoteMu.Unlock()
 	if ss.pend.Load() != p {
-		// Another packet promoted, or a new handshake replaced p (if k
-		// is still pending there, the next packet under k promotes).
+		// Another packet promoted, or a new handshake replaced p.
 		return
 	}
-	if cur := ss.cur.Load(); cur != k {
-		ss.old.Store(cur)
-		ss.cur.Store(k)
+	if ss.cur.Load() == k {
+		// k is current already: a handshake replaced the pend that
+		// promoted it before that pend could be cleared, and k came
+		// along as the new pend's alt. A packet under the keys in use
+		// confirms nothing; the new pend stays for the client's answer.
+		return
 	}
-	// Fails only if a handshake replaced p just now. k stays current
-	// then, which is right: the client showed it has k.
+	ss.old.Store(ss.cur.Load())
+	ss.cur.Store(k)
+	// Fails only if a handshake replaced p since the check above (it
+	// runs under s.mu, not this lock). k stays current, which is right
+	// (the client showed it has k), and the new pend stays as it is.
 	ss.pend.CompareAndSwap(p, nil)
 }
 

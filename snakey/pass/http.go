@@ -254,9 +254,24 @@ type Client struct {
 	// Port is the service port; 0 means DefaultPort.
 	Port int
 	// HTTP is the client to use. Its transport must reach Gateway
-	// through the tunnel. nil uses a plain client with a 10 s timeout.
+	// through the tunnel. nil uses a client with a 10 s timeout that
+	// never goes through a proxy.
 	HTTP *http.Client
 }
+
+// defaultHTTP is the client used when Client.HTTP is nil. Its transport
+// never uses a proxy: Go's default one sends requests to any non-loopback
+// address through HTTP_PROXY, which would take them out of the tunnel, in
+// plaintext, to be answered by the proxy instead of the server.
+var defaultHTTP = func() *http.Client {
+	tr := &http.Transport{
+		Proxy:           nil,
+		DialContext:     (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		MaxIdleConns:    4,
+		IdleConnTimeout: 90 * time.Second,
+	}
+	return &http.Client{Timeout: 10 * time.Second, Transport: tr}
+}()
 
 func (c *Client) url(path string) string {
 	port := c.Port
@@ -278,7 +293,7 @@ func (c *Client) do(ctx context.Context, path string, in, out any) error {
 	req.Header.Set("Content-Type", "application/json")
 	hc := c.HTTP
 	if hc == nil {
-		hc = &http.Client{Timeout: 10 * time.Second}
+		hc = defaultHTTP
 	}
 	resp, err := hc.Do(req)
 	if err != nil {

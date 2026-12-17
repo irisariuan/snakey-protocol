@@ -46,7 +46,7 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 	if name == "" {
 		name = "snakey"
 	}
-	inner, err := auth.ClientTLS(d.Identity, d.ServerPin, name, ALPN)
+	inner, err := clientInner(d, name)
 	if err != nil {
 		return nil, err
 	}
@@ -135,4 +135,22 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 		return nil, fmt.Errorf("ws: %w", err)
 	}
 	return s, nil
+}
+
+// clientInner and serverInner return the configuration of the inner TLS
+// session. One write to it must be one TLS record, because the record
+// sizes are what an observer between the two ends sees (each record is
+// one WebSocket message), and the shaped start of a session pads each
+// packet into a record of its own. Go's crypto/tls by default cuts the
+// first writes of a connection into records of one TCP segment (the
+// first at most about 1.2 KiB, the second twice that, and so on), which
+// would cut a large padded packet in two: a first record of a fixed
+// size that is the mark of this library, and a second with the rest.
+func clientInner(d *tunnel.Dialer, name string) (*tls.Config, error) {
+	c, err := auth.ClientTLS(d.Identity, d.ServerPin, name, ALPN)
+	if err != nil {
+		return nil, err
+	}
+	c.DynamicRecordSizingDisabled = true
+	return c, nil
 }

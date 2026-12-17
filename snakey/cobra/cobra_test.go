@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -584,5 +586,32 @@ func TestRejoinAfterCloseIsIgnored(t *testing.T) {
 		if j {
 			t.Fatalf("lane %d started joining after close", i)
 		}
+	}
+}
+
+// Close says goodbye and waits a moment before it shuts the session; the
+// server ends its side on the goodbye, so the client's lanes end in that
+// moment. They must not dial again: that would open a TCP connection and
+// send a join token for a session that is going away.
+func TestCloseDoesNotRejoin(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	var dials atomic.Int32
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	d := &tunnel.Dialer{Control: func(string, string, syscall.RawConn) error {
+		dials.Add(1)
+		return nil
+	}}
+	ss, err := Dial(ctx, w.target(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := ss.(*clientSession)
+	waitFor(t, "all lanes", func() bool { return s.LanesUp() == DefaultLanes })
+	before := dials.Load()
+	s.Close()
+	time.Sleep(300 * time.Millisecond)
+	if n := dials.Load() - before; n != 0 {
+		t.Fatalf("%d connections dialed after Close", n)
 	}
 }

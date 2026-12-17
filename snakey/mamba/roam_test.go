@@ -51,8 +51,8 @@ func roamServer(tb testing.TB, n int) (*Server, []roamSenders) {
 			ss.pend.Store(&pendingKeys{next: next, alt: alt})
 		}
 		// The session has been carrying traffic for a while.
-		cur.window.accept(curTop(i))
-		old.window.accept(50000 + 1000*uint64(i))
+		cur.acceptLocked(curTop(i))
+		old.acceptLocked(50000 + 1000*uint64(i))
 		addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}), 5000)
 		ss.setAddr(addr)
 		s.byKey[pub] = ss

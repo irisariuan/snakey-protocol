@@ -399,27 +399,29 @@ type roamCand struct {
 const roamAhead = 1 << 20
 
 // roamDistance reports whether a packet whose counter has these low bits
-// could be from the client of these keys (not seen yet, and at most
-// roamAhead past the newest one seen, or below roamAhead if none was),
-// and how far past the newest one it is (packets a little late count as
-// 1, unused keys count from -1), and whether no packet was taken under
-// these keys yet (unused). It costs no cryptography. It reads the window
-// under k.win: another socket's goroutine may be moving it.
+// could be from the client of these keys (within the replay window or at
+// most roamAhead past the newest one seen, or below roamAhead if none
+// was), and how far past the newest one it is (packets a little late
+// count as 1, unused keys count from -1), and whether no packet was taken
+// under these keys yet (unused). It costs no cryptography and no lock.
 func (k *keys) roamDistance(low uint32) (d uint64, unused, ok bool) {
-	k.win.Lock()
-	defer k.win.Unlock()
-	w := &k.window
-	n, fresh := w.check(low)
-	if !fresh {
-		return 0, !w.any, false
+	// Without win: this runs for every key set of every session, for
+	// packets anyone can send. A stale copy only changes which key sets
+	// are tried; k.open checks the counter again under win, and a packet
+	// it already saw costs no decryption.
+	seen := k.seen.Load()
+	if seen == 0 {
+		return uint64(low) + 1, true, uint64(low) < roamAhead
 	}
+	top := seen - 1
+	n := decodeCounter(top, true, low)
 	switch {
-	case !w.any:
-		return n + 1, true, n < roamAhead
-	case n <= w.top:
-		return 1, false, true
+	case n > top:
+		return n - top, false, n-top <= roamAhead
+	case top-n >= windowSize:
+		return 0, false, false
 	default:
-		return n - w.top, false, n-w.top <= roamAhead
+		return 1, false, true
 	}
 }
 

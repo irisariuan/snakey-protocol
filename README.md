@@ -74,7 +74,7 @@ Details in [docs/USAGE.md](docs/USAGE.md).
 
 ## Build and test
 
-Needs Go 1.26 or newer.
+Needs Go 1.26.12 or newer (the latest 1.26 patch; Go 1.26.0 and 1.26.1 corrupt memory on Windows UDP reads).
 
 ```
 go build ./cmd/snakey
@@ -93,5 +93,8 @@ snakey must add the same line to its own `go.mod`:
 ```
 replace github.com/quic-go/quic-go => <path to a copy of snakey>/third_party/quic-go
 ```
+
+The copy of connect-ip-go in `third_party/connect-ip-go` (one added method,
+see `SNAKEY-PATCH.md` there) is part of the snakey module and needs no line.
 
 Speed against WireGuard and OpenVPN on emulated links: [docs/BENCHMARK.md](docs/BENCHMARK.md).

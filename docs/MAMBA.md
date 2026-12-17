@@ -49,7 +49,14 @@ server -> client  msg2 = e (32) | payload (params JSON, +16) | mac1 (16)
   server runs. A server forgets timestamps when it restarts, so the IP packet
   inside message 1 is passed on only if the timestamp is within a minute of
   the server's clock; an older message 1 still starts a session (a device
-  with a wrong clock can still connect) but its packet is dropped.
+  with a wrong clock can still connect) but its packet is dropped. Every
+  retry of message 1 carries the same packet, so a packet equal to the last
+  one passed on, in a message 1 less than 3 s newer than the one before (one
+  lost try allowed), is a retry's copy and is dropped too.
+- A message 1 that arrives after the device already finished with another
+  try changes nothing until the device uses its keys: what the device said
+  it understands (passthrough) and which updates it confirmed stay as they
+  were.
 - **What zero-RTT costs** (Noise's own terms): the first packet has no
   forward secrecy against a later theft of the *server's* Mamba private key,
   and it is open to key-compromise impersonation if the *server's* key is

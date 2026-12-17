@@ -29,6 +29,7 @@ type datagramStream interface {
 	TryWriteAll([]byte) error
 	SendDatagram(b []byte) error
 	ReceiveDatagram(ctx context.Context) ([]byte, error)
+	ReceiveDatagramNow() ([]byte, bool) // SNAKEY PATCH
 
 	QUICStream() *quic.Stream
 }
@@ -437,6 +438,13 @@ func (s *Stream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 	return b, maybeReplaceError(err)
 }
 
+// ReceiveDatagramNow returns an HTTP Datagram that is already waiting,
+// without blocking. ok is false if there is none.
+// SNAKEY PATCH.
+func (s *Stream) ReceiveDatagramNow() (b []byte, ok bool) {
+	return s.datagramStream.ReceiveDatagramNow()
+}
+
 // A RequestStream is a low-level abstraction representing an HTTP/3 request stream.
 // It decouples sending of the HTTP request from reading the HTTP response, allowing
 // the application to optimistically use the stream (and, for example, send datagrams)
@@ -572,6 +580,13 @@ func (s *RequestStream) SendDatagram(b []byte) error {
 // It is only possible if HTTP Datagram support was enabled using [Transport.EnableDatagrams].
 func (s *RequestStream) ReceiveDatagram(ctx context.Context) ([]byte, error) {
 	return s.str.ReceiveDatagram(ctx)
+}
+
+// ReceiveDatagramNow returns an HTTP Datagram that is already waiting,
+// without blocking. ok is false if there is none.
+// SNAKEY PATCH.
+func (s *RequestStream) ReceiveDatagramNow() (b []byte, ok bool) {
+	return s.str.ReceiveDatagramNow()
 }
 
 // SendRequestHeader sends the HTTP request.

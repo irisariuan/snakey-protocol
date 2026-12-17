@@ -189,13 +189,14 @@ type routeSession struct {
 	*fakeSession
 	mu     sync.Mutex
 	routes []netip.Prefix
+	dns    []netip.Addr
 }
 
 func (s *routeSession) Params() tunnel.Params {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.params
-	p.Routes = s.routes
+	p.Routes, p.DNS = s.routes, s.dns
 	return p
 }
 
@@ -214,11 +215,11 @@ func (h countWarns) WithGroup(string) slog.Handler      { return h }
 
 // startFollow runs follow on a session whose routes change at once to
 // routes an interface that fails every change cannot take.
-func startFollow(t *testing.T, warns *atomic.Int32) (*clientRunner, *routeSession, *fakeTUN, func()) {
+func startFollow(t *testing.T, warns *atomic.Int32, dns *systemDNS) (*clientRunner, *routeSession, *fakeTUN, func()) {
 	t.Helper()
 	o := &fakeOpener{}
 	r := &clientRunner{openTUN: o.open, log: slog.New(countWarns{warns}),
-		dialer: &tunnel.Dialer{}, statePath: filepath.Join(t.TempDir(), "client.state.json")}
+		dialer: &tunnel.Dialer{}, statePath: filepath.Join(t.TempDir(), "client.state.json"), dns: dns}
 	s := &routeSession{fakeSession: newFakeSession(), routes: []netip.Prefix{pfx("10.0.0.0/8")}}
 	start := s.Params()
 	if _, err := r.apply(r.settings(start, netip.Addr{})); err != nil {
@@ -247,7 +248,7 @@ func TestFollowRetriesRoutesThatFailed(t *testing.T) {
 	defer func(d time.Duration) { followRetry = d }(followRetry)
 	followRetry = 10 * time.Millisecond
 	var warns atomic.Int32
-	r, s, dev, stop := startFollow(t, &warns)
+	r, s, dev, stop := startFollow(t, &warns, nil)
 	defer stop()
 	for deadline := time.Now().Add(5 * time.Second); dev.configured() < 4; { // 1 at the start + 3 failed
 		if time.Now().After(deadline) {
@@ -279,7 +280,7 @@ func TestFollowBacksOffFailedRoutes(t *testing.T) {
 	defer func(d time.Duration) { followRetry = d }(followRetry)
 	followRetry = 2 * time.Second
 	var warns atomic.Int32
-	_, _, dev, stop := startFollow(t, &warns)
+	_, _, dev, stop := startFollow(t, &warns, nil)
 	defer stop()
 	time.Sleep(900 * time.Millisecond) // 4 ticks
 	if n := dev.configured() - 1; n != 1 {
@@ -294,7 +295,7 @@ func TestFollowCleansUpWhenRoutesGoBack(t *testing.T) {
 	defer func(d time.Duration) { followRetry = d }(followRetry)
 	followRetry = 10 * time.Millisecond
 	var warns atomic.Int32
-	r, s, dev, stop := startFollow(t, &warns)
+	r, s, dev, stop := startFollow(t, &warns, nil)
 	defer stop()
 	for deadline := time.Now().Add(5 * time.Second); dev.configured() < 2; {
 		if time.Now().After(deadline) {

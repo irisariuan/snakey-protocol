@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -586,6 +588,63 @@ func TestRejoinAfterCloseIsIgnored(t *testing.T) {
 		if j {
 			t.Fatalf("lane %d started joining after close", i)
 		}
+	}
+}
+
+// Close says goodbye and waits a moment before it shuts the session; the
+// server ends its side on the goodbye, so the client's lanes end in that
+// moment. They must not dial again: that would open a TCP connection and
+// send a join token for a session that is going away.
+func TestCloseDoesNotRejoin(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	var dials atomic.Int32
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	d := &tunnel.Dialer{Control: func(string, string, syscall.RawConn) error {
+		dials.Add(1)
+		return nil
+	}}
+	ss, err := Dial(ctx, w.target(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := ss.(*clientSession)
+	waitFor(t, "all lanes", func() bool { return s.LanesUp() == DefaultLanes })
+	before := dials.Load()
+	s.Close()
+	time.Sleep(300 * time.Millisecond)
+	if n := dials.Load() - before; n != 0 {
+		t.Fatalf("%d connections dialed after Close", n)
+	}
+}
+
+// A session that ended itself over a params change gives that reason on
+// writes too, not only reads: tunnel.Pump reports whichever side fails
+// first, and a caller that sees only "closed pipe" would not fetch the
+// new parameters. A session closed for no reason still says closed.
+func TestEndedSessionGivesReasonOnWrites(t *testing.T) {
+	pkt := testkit.UDP4(clientAddr, lanHost, 100, 1)
+	c := newCore(1, shape.Policy{}, 0)
+	c.fail(tunnel.ErrParamsChanged)
+	c.shutdown()
+	if _, err := c.WritePacket(pkt); !errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Errorf("WritePacket: %v, want ErrParamsChanged", err)
+	}
+	if err := c.WritePackets([][]byte{pkt}); !errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Errorf("WritePackets: %v, want ErrParamsChanged", err)
+	}
+	if _, err := c.ReadPacket(make([]byte, 1500)); !errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Errorf("ReadPacket: %v, want ErrParamsChanged", err)
+	}
+	// A later reason of another type neither panics nor replaces the first.
+	c.fail(fmt.Errorf("later: %w", io.EOF))
+	if _, err := c.WritePacket(pkt); !errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Errorf("after a second fail: %v, want ErrParamsChanged", err)
+	}
+	closed := newCore(1, shape.Policy{}, 0)
+	closed.shutdown()
+	if _, err := closed.WritePacket(pkt); !errors.Is(err, tunnel.ErrClosed) {
+		t.Errorf("closed WritePacket: %v, want ErrClosed", err)
 	}
 }
 

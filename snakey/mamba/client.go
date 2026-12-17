@@ -169,6 +169,7 @@ type clientSession struct {
 	mtu           int         // params.MTU, the same for the whole session
 	ptServer      atomic.Bool // the server understands passthrough
 	lastRev       atomic.Uint64
+	srvSID        string // the server's MambaSession; readLoop only after start
 	rekey         time.Duration
 
 	cur, prev atomic.Pointer[keys]
@@ -276,12 +277,17 @@ func (s *clientSession) handshake(ctx context.Context, early []byte) error {
 				if !ok {
 					continue
 				}
-				var p tunnel.Params
-				if err := json.Unmarshal(payload, &p); err != nil || len(p.Addresses) == 0 {
+				var m msg2Params
+				if err := json.Unmarshal(payload, &m); err != nil || len(m.Addresses) == 0 {
 					return errors.New("server sent bad session parameters")
 				}
+				p := m.Params
 				if p.MTU <= 0 {
 					p.MTU = tunnel.DefaultMTU
+				}
+				if m.MambaSession != "" && m.MambaRev != nil {
+					s.srvSID = m.MambaSession
+					s.lastRev.Store(*m.MambaRev)
 				}
 				s.params.Store(p)
 				s.mtu = p.MTU
@@ -385,11 +391,12 @@ func (s *clientSession) slow(pkt []byte, tried *keys) {
 		// Message 2 carries the server's parameters as they are now: it
 		// may have restarted with other settings, or changed them while
 		// it could not reach this client.
-		var p tunnel.Params
-		if err := json.Unmarshal(payload, &p); err != nil || len(p.Addresses) == 0 {
+		var m msg2Params
+		if err := json.Unmarshal(payload, &m); err != nil || len(m.Addresses) == 0 {
 			s.fail(errors.New("mamba: server sent bad session parameters"))
 			return
 		}
+		p := m.Params
 		if p.MTU <= 0 {
 			p.MTU = tunnel.DefaultMTU
 		}
@@ -397,10 +404,41 @@ func (s *clientSession) slow(pkt []byte, tried *keys) {
 			s.fail(tunnel.ErrParamsChanged)
 			return
 		}
-		s.params.Store(p)
+		// A server that names its updates says which one these
+		// parameters carry. In the same numbering, an update this client
+		// already took that is newer than that stays; a new numbering
+		// (the server restarted or replaced the session) starts over, so
+		// its updates are taken from the first.
+		// Updates up to the one message 2 carries are then done: a late
+		// copy of an older one must not undo these parameters. A server
+		// that named its numbering before and now sends no name was
+		// replaced by an older build, which numbers from 1 again.
+		older, renumbered := false, false
+		switch {
+		case m.MambaSession != "" && m.MambaRev != nil:
+			if m.MambaSession == s.srvSID && *m.MambaRev < s.lastRev.Load() {
+				older = true
+			} else {
+				renumbered = m.MambaSession != s.srvSID
+				s.srvSID = m.MambaSession
+				s.lastRev.Store(*m.MambaRev)
+			}
+		case s.srvSID != "":
+			renumbered = true
+			s.srvSID = ""
+			s.lastRev.Store(0)
+		}
+		if !older {
+			s.params.Store(p)
+		}
 		s.ptServer.Store(p.Passthrough)
-		if old := s.cur.Load(); old != nil {
+		if old := s.cur.Load(); old != nil && !renumbered {
 			s.prev.Store(old)
+		} else {
+			// A new numbering is another server session: what still
+			// comes under the old keys (a late update of the old
+			// numbering) must not count in the new one.
+			s.prev.Store(nil)
 		}
 		s.cur.Store(k)
 		s.heard(time.Now().UnixNano())

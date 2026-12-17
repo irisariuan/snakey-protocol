@@ -60,9 +60,11 @@ func newRestartWorld(t *testing.T) *restartWorld {
 // process) and starts it again on the same port.
 func (w *restartWorld) restart() {
 	addr := w.srv.Addr().String()
+	w.srv.mu.Lock()
 	for _, ss := range w.srv.byKey {
-		ss.peerUpdates.Store(false) // no goodbye: the process just stopped
+		ss.noBye.Store(true) // no goodbye: the process just stopped
 	}
+	w.srv.mu.Unlock()
 	w.srv.Close()
 	w.srv = w.listen(addr)
 }
@@ -138,17 +140,16 @@ func TestRestartWithNewRoutesKeepsSession(t *testing.T) {
 }
 
 // An update reaches only a client that said it takes updates; for any
-// other, Update refuses, so the caller cuts the session.
+// other (once its notice can no longer be on its way), Update refuses, so
+// the caller cuts the session.
 func TestUpdateNeedsTheClientsNotice(t *testing.T) {
 	w := newRestartWorld(t)
 	w.dial(t)
-	var ss *serverSession
-	for _, v := range w.srv.byKey {
-		ss = v
-	}
+	ss := w.serverSessionOf(t)
 	p := ss.Params()
 	p.Routes = []netip.Prefix{netip.MustParsePrefix("192.168.70.0/24")}
 	ss.peerUpdates.Store(false)
+	ss.hsAt.Store(monoNow() - int64(noticeWait))
 	if ss.Update(p) {
 		t.Fatal("Update went to a client that never said it takes updates")
 	}
@@ -156,5 +157,130 @@ func TestUpdateNeedsTheClientsNotice(t *testing.T) {
 	p.Addresses = []netip.Prefix{netip.MustParsePrefix("10.99.0.9/32")}
 	if ss.Update(p) {
 		t.Fatal("Update took an address change in place")
+	}
+}
+
+// serverSessionOf returns the server's one session.
+func (w *restartWorld) serverSessionOf(t *testing.T) *serverSession {
+	t.Helper()
+	w.srv.mu.Lock()
+	defer w.srv.mu.Unlock()
+	for _, ss := range w.srv.byKey {
+		return ss
+	}
+	t.Fatal("no server session")
+	return nil
+}
+
+func holdUpdatesNotice(t *testing.T) {
+	dropUpdatesNotice.Store(true)
+	t.Cleanup(func() { dropUpdatesNotice.Store(false) })
+}
+
+// A rekey used to make the server forget that the client takes updates
+// until the client's notice came back, so a change in that round trip cut
+// the session. Now the session keeps it, even if the notice is lost.
+func TestRekeyKeepsUpdates(t *testing.T) {
+	w := newRestartWorld(t)
+	rekeyAfter = 700 * time.Millisecond
+	s, _, ended := w.dial(t)
+	rekeyAfter = RekeyAfter
+	ss := w.serverSessionOf(t)
+	if !ss.peerUpdates.Load() {
+		t.Fatal("the client never said it takes updates")
+	}
+	holdUpdatesNotice(t) // the rekey's notice is lost
+	first := ss.hsAt.Load()
+	deadline := time.Now().Add(5 * time.Second)
+	for ss.hsAt.Load() == first && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ss.hsAt.Load() == first {
+		t.Fatal("no rekey")
+	}
+	if !ss.peerUpdates.Load() {
+		t.Fatal("the rekey made the server forget that the client takes updates")
+	}
+	changed := s.Changed()
+	newRoutes := []netip.Prefix{netip.MustParsePrefix("192.168.61.0/24")}
+	w.routes.Store(newRoutes)
+	if up, cut := w.srv.ep.Refresh(); up != 1 || cut != 0 {
+		t.Fatalf("Refresh updated %d, cut %d; want 1, 0", up, cut)
+	}
+	select {
+	case <-changed:
+		if got := s.Params().Routes; !slices.Equal(got, newRoutes) {
+			t.Fatalf("routes %v, want %v", got, newRoutes)
+		}
+	case err := <-ended:
+		t.Fatalf("session ended: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the new routes never arrived")
+	}
+}
+
+// A change that lands between message 2 and the client's notice waits
+// for the notice instead of cutting the session.
+func TestUpdateWaitsForTheNotice(t *testing.T) {
+	w := newRestartWorld(t)
+	holdUpdatesNotice(t)
+	s, _, ended := w.dial(t)
+	ss := w.serverSessionOf(t)
+	if ss.peerUpdates.Load() {
+		t.Fatal("the notice arrived although it was held back")
+	}
+	changed := s.Changed()
+	newRoutes := []netip.Prefix{netip.MustParsePrefix("192.168.62.0/24")}
+	w.routes.Store(newRoutes)
+	if up, cut := w.srv.ep.Refresh(); up != 1 || cut != 0 {
+		t.Fatalf("Refresh updated %d, cut %d; want 1, 0", up, cut)
+	}
+	select {
+	case <-changed:
+		t.Fatal("the update went out before the client said it takes updates")
+	case <-time.After(300 * time.Millisecond):
+	}
+	s.control(updatesNotice) // the notice arrives late
+	select {
+	case <-changed:
+		if got := s.Params().Routes; !slices.Equal(got, newRoutes) {
+			t.Fatalf("routes %v, want %v", got, newRoutes)
+		}
+	case err := <-ended:
+		t.Fatalf("session ended: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("the new routes never arrived")
+	}
+}
+
+// A client whose notice never comes is cut once noticeWait is over, and,
+// like any client the server cuts, is told at once, so it connects again
+// without waiting for unanswered packets.
+func TestNoNoticeCutsWithGoodbye(t *testing.T) {
+	noticeWait = 300 * time.Millisecond
+	t.Cleanup(func() { noticeWait = 5 * time.Second })
+	for _, late := range []bool{false, true} {
+		w := newRestartWorld(t)
+		holdUpdatesNotice(t)
+		_, _, ended := w.dial(t)
+		if late {
+			time.Sleep(noticeWait) // the change comes after the wait
+		}
+		w.routes.Store([]netip.Prefix{netip.MustParsePrefix("192.168.63.0/24")})
+		start := time.Now()
+		if up, cut := w.srv.ep.Refresh(); late && cut != 1 || !late && up != 1 {
+			t.Fatalf("late %v: Refresh updated %d, cut %d", late, up, cut)
+		}
+		select {
+		case err := <-ended:
+			if !errors.Is(err, ErrServerEnded) {
+				t.Fatalf("late %v: session ended with %v, want ErrServerEnded", late, err)
+			}
+			if d := time.Since(start); d > noticeWait+time.Second {
+				t.Fatalf("late %v: cut took %v", late, d)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("late %v: the client never heard it was cut", late)
+		}
 	}
 }

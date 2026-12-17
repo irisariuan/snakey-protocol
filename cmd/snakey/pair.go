@@ -46,8 +46,12 @@ func sayIcons(w *wizard, icons [pair.IconCount]int) {
 	w.say("")
 }
 
-// pairListen is where "snakey device pair" listens; tests change it.
-var pairListen = ":" + strconv.Itoa(pair.Port)
+// pairListen opens the port "snakey device pair" waits on. Tests swap it
+// for a listener they already hold, so no other code can take the port
+// between picking it and the server using it.
+var pairListen = func() (net.Listener, error) {
+	return net.Listen("tcp", ":"+strconv.Itoa(pair.Port))
+}
 
 // pair runs "snakey device pair": wait for one device, show the icons, and
 // on a match on both sides add it and hand it the invite.
@@ -61,9 +65,9 @@ func (d *deviceCmd) pair(name string) error {
 			return err
 		}
 	}
-	ln, err := net.Listen("tcp", pairListen)
+	ln, err := pairListen()
 	if err != nil {
-		return fmt.Errorf("cannot wait for a device on %s: %w", pairListen, err)
+		return fmt.Errorf("cannot wait for a device on TCP port %d: %w", pair.Port, err)
 	}
 	defer ln.Close()
 	port := ln.Addr().(*net.TCPAddr).Port

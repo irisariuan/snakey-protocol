@@ -466,7 +466,7 @@ func TestRecoversFromServerRestart(t *testing.T) {
 	// TestServerCloseTellsClient).
 	w.srv.mu.Lock()
 	for _, ss := range w.srv.byKey {
-		ss.peerUpdates.Store(false)
+		ss.noBye.Store(true)
 	}
 	w.srv.mu.Unlock()
 	w.srv.Close()

@@ -147,23 +147,19 @@ func (d *Device) Protect(a netip.Addr) error {
 	}
 	p.checked = time.Now()
 	d.pins[a] = p
-	stale, def := d.pinStaleLocked(a, p)
-	if !stale {
+	if !d.pinStaleLocked(a, p) {
 		return nil
 	}
 	// The network changed under the pin (another Wi-Fi, a cable): it
 	// still leads to the old network's gateway or interface.
-	if p.viaDefault && d.onLinkIface(a) == "" {
-		// Move it to the new default route in place, so there is no
-		// moment without it.
-		if run("route", append([]string{"-n", "change", family(a), "-host", a.String()}, def.via()...)...) == nil {
-			p.gateway, p.iface = def.gateway, def.iface
-			d.pins[a] = p
-			return nil
-		}
-	}
 	// Remove it and decide again: at home the server may now be on a
-	// directly connected network and need no pin at all.
+	// directly connected network and need no pin at all. Not moved with
+	// "route change": without a mask the kernel changes whatever the
+	// longest match finds (xnu rtsock.c RTM_CHANGE -> rt_lookup with no
+	// netmask), and if the pin vanished meanwhile (in_ifadown on a link
+	// going down) that is the tunnel's 0.0.0.0/1, which would then leave
+	// the tunnel. Between delete and add the server's packets go into
+	// the tunnel, which fails closed.
 	d.deletePinRoutes(a)
 	cur, err = routeGet(a, a.String())
 	if err != nil || cur.iface == d.name {
@@ -176,29 +172,29 @@ func (d *Device) Protect(a netip.Addr) error {
 // (each check runs the route program).
 const pinCheckEvery = time.Second
 
-// pinStaleLocked reports whether a pin of ours no longer fits the network,
-// and for a pin on the default route, that route now. When it cannot be
+// pinStaleLocked reports whether a pin of ours no longer fits the network.
+// When it cannot be
 // told (no default route, or the interface without an address for a
 // moment while the Mac roams), the pin is kept. d.pmu is held.
-func (d *Device) pinStaleLocked(a netip.Addr, p pinRoute) (bool, routeInfo) {
+func (d *Device) pinStaleLocked(a netip.Addr, p pinRoute) bool {
 	switch {
 	case p.onLink:
 		now := d.onLinkIface(a)
-		return now != p.iface && (now != "" || hasAddr(p.iface, a.Is4())), routeInfo{}
+		return now != p.iface && (now != "" || hasAddr(p.iface, a.Is4()))
 	case p.viaDefault:
 		def, err := d.defaultRoute(a)
-		return err == nil && (def.gateway != p.gateway || def.iface != p.iface), def
+		return err == nil && (def.gateway != p.gateway || def.iface != p.iface)
 	case p.gateway != "":
 		// Copied from a more specific route: stale once its gateway
 		// is no longer a neighbour on the same interface.
 		g, err := netip.ParseAddr(strings.Split(p.gateway, "%")[0])
 		if err != nil {
-			return false, routeInfo{}
+			return false
 		}
 		r, err := routeGet(a, g.String())
-		return err == nil && (r.iface != p.iface || r.gateway != ""), routeInfo{}
+		return err == nil && (r.iface != p.iface || r.gateway != "")
 	default:
-		return false, routeInfo{}
+		return false
 	}
 }
 

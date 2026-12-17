@@ -216,24 +216,24 @@ func TestDarwinServerStaysOutside(t *testing.T) {
 	}
 	// A pin copied from a more specific route is stale once its
 	// gateway is no longer a neighbour on that interface.
-	if stale, _ := d.pinStaleLocked(other, pinRoute{gateway: old.String(), iface: def.iface}); stale {
+	if d.pinStaleLocked(other, pinRoute{gateway: old.String(), iface: def.iface}) {
 		t.Fatal("pin through a neighbour on its interface taken as stale")
 	}
-	if stale, _ := d.pinStaleLocked(other, pinRoute{gateway: old.String(), iface: "bogus0"}); !stale {
+	if !d.pinStaleLocked(other, pinRoute{gateway: old.String(), iface: "bogus0"}) {
 		t.Fatal("pin through a gateway on another interface not taken as stale")
 	}
-	if stale, _ := d.pinStaleLocked(other, pinRoute{gateway: "198.51.100.1", iface: def.iface}); !stale {
+	if !d.pinStaleLocked(other, pinRoute{gateway: "198.51.100.1", iface: def.iface}) {
 		t.Fatal("pin through a gateway that is not a neighbour not taken as stale")
 	}
 	// An on-link pin is stale once the server is not on that interface's
 	// network, but kept while the interface has no address at all.
-	if stale, _ := d.pinStaleLocked(old, pinRoute{iface: def.iface, onLink: true}); stale {
+	if d.pinStaleLocked(old, pinRoute{iface: def.iface, onLink: true}) {
 		t.Fatal("on-link pin on the right interface taken as stale")
 	}
-	if stale, _ := d.pinStaleLocked(other, pinRoute{iface: def.iface, onLink: true}); !stale {
+	if !d.pinStaleLocked(other, pinRoute{iface: def.iface, onLink: true}) {
 		t.Fatal("on-link pin for an address off that network not taken as stale")
 	}
-	if stale, _ := d.pinStaleLocked(other, pinRoute{iface: "bogus0", onLink: true}); stale {
+	if d.pinStaleLocked(other, pinRoute{iface: "bogus0", onLink: true}) {
 		t.Fatal("on-link pin on an interface without addresses taken as stale")
 	}
 

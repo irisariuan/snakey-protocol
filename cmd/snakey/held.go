@@ -41,24 +41,33 @@ func hold(dev tunnel.Device) *heldDevice {
 	return h
 }
 
-// view returns the device as one session sees it. Packets that queued up
-// before the session existed are discarded first: they belong to a tunnel
-// that is gone.
+// view returns the device as one session sees it. With drop, packets
+// that queued up before the session existed are discarded first: they
+// belong to a tunnel that is gone. Without it they are kept, for an
+// interface created for this session, where nothing predates it.
 //
 // v4 and v6 say which IP versions the session has an address for. Packets
 // of the other version are dropped here: they are in the interface only
 // because the kill switch routes them there.
-func (h *heldDevice) view(ctx context.Context, v4, v6 bool) tunnel.Device {
+func (h *heldDevice) view(ctx context.Context, v4, v6, drop bool) tunnel.Device {
+	if drop {
+		h.discard()
+	}
+	return &deviceView{h: h, ctx: ctx, v4: v4, v6: v6}
+}
+
+// discard throws away every packet queued so far.
+func (h *heldDevice) discard() {
 	for {
 		select {
 		case p, ok := <-h.pkts:
-			if ok {
-				h.pool.Put(p)
-				continue
+			if !ok {
+				return
 			}
+			h.pool.Put(p)
 		default:
+			return
 		}
-		return &deviceView{h: h, ctx: ctx, v4: v4, v6: v6}
 	}
 }
 

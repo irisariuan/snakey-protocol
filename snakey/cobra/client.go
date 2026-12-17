@@ -60,6 +60,10 @@ const (
 // noLaneFor is NoLaneFor; tests shorten it.
 var noLaneFor = NoLaneFor
 
+// afterHandshake, if set, runs in Dial between the handshake and start;
+// tests use it to fail a session in that gap.
+var afterHandshake func(*clientSession)
+
 // Dial runs the handshake on one TCP connection, opens the other lanes
 // and returns the session. If d.Early is set, the packet it returns rides
 // in the handshake's first message.
@@ -107,7 +111,17 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 		}
 		s.peer = t.Addr
 		s.under = a
+		if afterHandshake != nil {
+			afterHandshake(s)
+		}
 		s.start()
+		if s.closed() {
+			// The server ended the session on lane 0 before Dial could
+			// return it (fromServer failed it: new parameters on another
+			// network). Its reads would only fail, so report that now and
+			// let the caller run a new handshake.
+			return nil, fmt.Errorf("cobra: %w", s.ended())
+		}
 		return s, nil
 	}
 	if lastErr == nil {

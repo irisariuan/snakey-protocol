@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -782,4 +783,33 @@ func TestCloseEndsConnectionsBeingServed(t *testing.T) {
 		}
 	}
 	waitFor(t, "pending to drain", func() bool { return len(w.srv.pending) == 0 })
+}
+
+// The server can end a session right after message 2, before Dial
+// returns: here it sends parameters for another network on lane 0, which
+// fails the session. Dial must report that, not return a dead session
+// whose first read fails.
+func TestDialReportsSessionThatFailedBeforeStart(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	afterHandshake = func(s *clientSession) {
+		p := s.params.Load()
+		p.Addresses = []netip.Prefix{netip.MustParsePrefix("10.99.0.3/32")}
+		body, err := json.Marshal(p)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		s.fromServer(updateMessage(1, body))
+	}
+	defer func() { afterHandshake = nil }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s, err := Dial(ctx, w.target(), &tunnel.Dialer{})
+	if err == nil {
+		s.Close()
+		t.Fatal("Dial returned a session that had already failed")
+	}
+	if !errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Fatalf("Dial error = %v, want %v", err, tunnel.ErrParamsChanged)
+	}
 }

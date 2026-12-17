@@ -81,6 +81,7 @@ type streamWrite struct {
 type Conn struct {
 	str         http3Stream
 	closeConn   func() error
+	drops       dropLog // SNAKEY PATCH
 	writeNotify chan struct{}
 	writeDone   chan error
 
@@ -104,6 +105,42 @@ type Conn struct {
 	qlogger          qlogwriter.Recorder
 	qloggerMx        sync.Mutex
 	qloggerProducers int // the open connection, and calls that may produce qlog events
+}
+
+// dropLogInterval is the least time between two log lines of one Conn
+// about dropped packets.
+const dropLogInterval = 10 * time.Second
+
+// dropLog writes the log lines about dropped packets, one per
+// dropLogInterval at most. SNAKEY PATCH: stock connect-ip-go writes a
+// line for every dropped packet. The peer decides how many packets are
+// dropped on the way in, and any host that can send packets towards the
+// tunnel decides it on the way out (a packet with a hop limit of 1 is
+// enough), so either could fill the log, and a log on a router's flash
+// with it.
+type dropLog struct {
+	mu      sync.Mutex
+	next    time.Time // no line before this time
+	skipped int       // packets dropped without a line since the last one
+}
+
+func (d *dropLog) printf(format string, args ...any) {
+	d.mu.Lock()
+	now := time.Now()
+	if now.Before(d.next) {
+		d.skipped++
+		d.mu.Unlock()
+		return
+	}
+	skipped := d.skipped
+	d.skipped = 0
+	d.next = now.Add(dropLogInterval)
+	d.mu.Unlock()
+	msg := fmt.Sprintf(format, args...)
+	if skipped > 0 {
+		msg += fmt.Sprintf(" (and %d more dropped packets since the last such line)", skipped)
+	}
+	log.Print(msg)
 }
 
 func newProxiedConn(str http3Stream, closeConn func() error) *Conn {
@@ -618,7 +655,7 @@ start:
 		goto start
 	}
 	if err := c.handleIncomingProxiedPacket(data[n:]); err != nil {
-		log.Printf("dropping proxied packet: %s", err)
+		c.drops.printf("dropping proxied packet: %s", err)
 		goto start
 	}
 	return copy(b, data[n:]), nil
@@ -627,8 +664,7 @@ start:
 // ReadPackets reads at least one packet, and every further packet that
 // has already arrived, into bufs, and sets sizes[i] to the length of
 // packet i. It returns how many packets it read. bufs must not be empty.
-// SNAKEY PATCH: one wake-up of the reader takes a whole burst. A packet
-// dropped here is not logged (ReadPacket writes a log line for each).
+// SNAKEY PATCH: one wake-up of the reader takes a whole burst.
 func (c *Conn) ReadPackets(bufs [][]byte, sizes []int) (int, error) {
 	// Every packet of the batch may write to the qlog.
 	if c.qlogger != nil && c.addQlogProducer() {
@@ -662,6 +698,7 @@ func (c *Conn) ReadPackets(bufs [][]byte, sizes []int) (int, error) {
 			continue
 		}
 		if err := c.handleIncomingProxiedPacket(data[n:]); err != nil {
+			c.drops.printf("dropping proxied packet: %s", err)
 			continue
 		}
 		sizes[count] = copy(bufs[count], data[n:])
@@ -757,7 +794,7 @@ func (c *Conn) WritePacket(b []byte) (icmp []byte, err error) {
 
 	data, qlogPacket, err := c.composeDatagram(b)
 	if err != nil {
-		log.Printf("dropping proxied packet (%d bytes) that can't be proxied: %s", len(b), err)
+		c.drops.printf("dropping proxied packet (%d bytes) that can't be proxied: %s", len(b), err)
 		return nil, nil
 	}
 	if err := c.str.SendDatagram(data); err != nil {

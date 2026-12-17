@@ -3,10 +3,13 @@ package connectip
 // SNAKEY PATCH: tests of what snakey added to this copy (ReadPackets).
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
+	"log"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -244,5 +247,74 @@ func TestReadPacketsEndsOnClose(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the read did not end")
+	}
+}
+
+// However many packets are dropped, in whichever direction and by
+// whichever read, the log gets one line per dropLogInterval, and the
+// next line says how many went without one.
+func TestDroppedPacketsDoNotFloodTheLog(t *testing.T) {
+	var out bytes.Buffer
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(&out)
+	lines := func() []string {
+		text := strings.TrimSpace(out.String())
+		if text == "" {
+			return nil
+		}
+		return strings.Split(text, "\n")
+	}
+
+	c, str := newTestConn(t)
+	other := netip.MustParseAddr("10.99.0.3")
+	const each = 500
+	bufs := make([][]byte, 8)
+	for i := range bufs {
+		bufs[i] = make([]byte, 1500)
+	}
+	sizes := make([]int, len(bufs))
+	flood := func() {
+		// On the way in: packets from an address the peer does not
+		// have, through the single read and through the batch read.
+		for range each {
+			str.datagrams <- datagram(0, udpPacket(other, testLAN, 64, 0))
+		}
+		str.datagrams <- datagram(0, udpPacket(testPeer, testLAN, 64, 1))
+		if _, err := c.ReadPacket(bufs[0]); err != nil {
+			t.Fatal(err)
+		}
+		str.datagrams <- datagram(0, udpPacket(testPeer, testLAN, 64, 2))
+		for range each {
+			str.datagrams <- datagram(0, udpPacket(other, testLAN, 64, 0))
+		}
+		str.datagrams <- datagram(0, udpPacket(testPeer, testLAN, 64, 3))
+		if n, err := c.ReadPackets(bufs, sizes); err != nil || n != 2 {
+			t.Fatalf("read %d packets, error %v", n, err)
+		}
+		// On the way out: packets at the end of their hop count.
+		for range each {
+			p := udpPacket(testLAN, testPeer, 64, 0)
+			p[8] = 1
+			if _, err := c.WritePacket(p); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	flood()
+	if got := lines(); len(got) != 1 {
+		t.Fatalf("%d log lines for %d dropped packets, want 1", len(got), 3*each)
+	}
+	// The interval is over: the next dropped packet gets a line with
+	// the count of those before it.
+	c.drops.mu.Lock()
+	c.drops.next = time.Time{}
+	c.drops.mu.Unlock()
+	flood()
+	got := lines()
+	if len(got) != 2 {
+		t.Fatalf("%d log lines after the interval, want 2", len(got))
+	}
+	if want := "and 1499 more dropped packets"; !strings.Contains(got[1], want) {
+		t.Fatalf("the second line does not count the packets before it: %q", got[1])
 	}
 }

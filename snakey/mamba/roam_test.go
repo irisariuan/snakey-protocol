@@ -382,3 +382,39 @@ func TestMoveToMarksPreviousOwner(t *testing.T) {
 		t.Fatal("a turning up did not clear its mark")
 	}
 }
+
+// TestRoamOlderTryFromOtherAddress: the client sent its two tries from
+// two addresses and took the answer to the first; its packets under those
+// keys come from the second try's address and are still tried first.
+func TestRoamOlderTryFromOtherAddress(t *testing.T) {
+	s, _ := roamServer(t, 64)
+	for _, ss := range s.byKey {
+		if ss.pend.Load() == nil {
+			_, next := rawKeys(t)
+			_, alt := rawKeys(t)
+			ss.pend.Store(&pendingKeys{next: next, alt: alt})
+		}
+	}
+	pt := testkit.UDP4(clientAddr, lanHost, 100, 1)
+	for i := 0; i < 64; i += 7 {
+		var pub Key
+		pub[0] = byte(i)
+		ss := s.byKey[pub]
+		a := netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 51, 100, byte(i)}), 7000)
+		b := netip.AddrPortFrom(netip.AddrFrom4([4]byte{203, 0, 113, byte(i)}), 7000)
+		send, alt := rawKeys(t)
+		alt.from = a
+		_, next := rawKeys(t)
+		next.from = b
+		ss.pend.Store(&pendingKeys{next: next, alt: alt})
+		for c := uint64(0); c < 3; c++ {
+			if !s.roam(nil, send.seal(nil, c, pt), b, local{}, nil) {
+				t.Fatalf("session %d: packet %d under the older try's keys not found", i, c)
+			}
+			if ss.addr() != b {
+				t.Fatalf("session %d did not move", i)
+			}
+		}
+	}
+	drain(s)
+}

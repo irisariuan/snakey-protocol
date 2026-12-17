@@ -31,9 +31,11 @@ const (
 	// readBuffer holds what one read of the inner TLS stream returns: at
 	// most one TLS record (16 KiB of frames).
 	readBuffer = 32 << 10
-	// batchBytes bounds the frames written in one call: four full TLS
-	// records.
-	batchBytes = 64 << 10
+	// batchBytes bounds the frames written in one call: one full TLS
+	// record (2^14 bytes, RFC 8446 section 5.1). TLS cuts a longer write
+	// into records of that size anyway, and each record is one
+	// WebSocket message and one write to the network.
+	batchBytes = 16384
 )
 
 func fillPad(b []byte) { shape.Fill(b) }
@@ -162,12 +164,9 @@ func (s *session) Underlay() netip.Addr { return s.underlay }
 
 func (s *session) ReadPacket(b []byte) (int, error) {
 	for {
-		body, err := s.next()
-		if err != nil {
-			return 0, err
-		}
-		if body != nil {
-			return copy(b, body), nil
+		n, err := s.next(b)
+		if n > 0 || err != nil {
+			return n, err
 		}
 	}
 }
@@ -177,10 +176,10 @@ func (s *session) ReadPacket(b []byte) (int, error) {
 func (s *session) ReadPackets(bufs [][]byte, sizes []int) (int, error) {
 	n := 0
 	for n < len(bufs) {
-		if n > 0 && !s.frameBuffered() {
+		if n > 0 && s.buffered() < 0 {
 			break
 		}
-		body, err := s.next()
+		k, err := s.next(bufs[n])
 		if err != nil {
 			if n > 0 {
 				// The packets read so far are good; the next call
@@ -190,72 +189,90 @@ func (s *session) ReadPackets(bufs [][]byte, sizes []int) (int, error) {
 			}
 			return 0, err
 		}
-		if body != nil {
-			sizes[n] = copy(bufs[n], body)
+		if k > 0 {
+			sizes[n] = k
 			n++
 		}
 	}
 	return n, nil
 }
 
-// frameBuffered reports whether a whole frame is waiting in the read
-// buffer, so that reading it cannot block.
-func (s *session) frameBuffered() bool {
+// buffered returns the size of the frame at the front of the read
+// buffer if all of it is there, so that reading it cannot block, and -1
+// otherwise.
+func (s *session) buffered() int {
 	if s.br.Buffered() < frameHeader {
-		return false
+		return -1
 	}
 	hdr, err := s.br.Peek(frameHeader)
 	if err != nil {
-		return false
+		return -1
 	}
-	return s.br.Buffered() >= frameHeader+int(hdr[1])<<8+int(hdr[2])
+	size := frameHeader + int(hdr[1])<<8 + int(hdr[2])
+	if s.br.Buffered() < size {
+		return -1
+	}
+	return size
 }
 
-// next reads one frame. It returns the IP packet of a packet frame (a
-// slice of the read buffer, valid until the next call), or nil for a
-// frame that carried none.
-func (s *session) next() ([]byte, error) {
+// next reads one frame. If it carries an IP packet, the packet is copied
+// to dst and its length returned; 0 means the frame carried none.
+func (s *session) next(dst []byte) (int, error) {
 	if err := s.rerr; err != nil {
-		return nil, err
+		return 0, err
 	}
-	if !s.frameBuffered() {
+	var (
+		typ  byte
+		body []byte
+		err  error
+	)
+	if size := s.buffered(); size >= 0 {
+		// The whole frame is in the read buffer: take it from there,
+		// with no copy in between.
+		raw, _ := s.br.Peek(size)
+		typ = raw[0]
+		body, err = frameBody(typ, raw[frameHeader:])
+		// body stays valid until the next read from br, which is
+		// after this function is done with it.
+		defer s.br.Discard(size)
+	} else {
 		// This read waits for the network: any frame within
 		// idleTimeout (the peer's keepalives at least) keeps the
 		// session.
 		s.tls.SetReadDeadline(time.Now().Add(idleTimeout))
+		typ, body, err = readFrame(s.br, s.rbuf)
 	}
-	typ, body, err := readFrame(s.br, s.rbuf)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	switch typ {
 	case framePacket, framePadded:
-		if len(body) == 0 || len(body) > s.mtu {
-			return nil, nil
+		if len(body) > s.mtu {
+			return 0, nil
 		}
-		return body, nil
+		return copy(dst, body), nil
 	case frameUpdates:
 		if s.server {
 			s.peerUpdates.Store(true)
 		}
 	case frameUpdate:
 		if s.server {
-			return nil, nil
+			return 0, nil
 		}
 		p, err := fromWire(body)
 		if err != nil {
-			return nil, nil
+			return 0, nil
 		}
 		if !tunnel.SameNetwork(s.params.Load(), p) {
 			s.Close()
 			s.rerr = tunnel.ErrParamsChanged
-			return nil, s.rerr
+			return 0, s.rerr
 		}
 		s.params.Store(p)
 	default:
 		// Keepalives, and frame types a newer peer may send.
 	}
-	return nil, nil
+	return 0, nil
 }
 
 func (s *session) WritePacket(b []byte) ([]byte, error) {
@@ -291,6 +308,7 @@ func (s *session) WritePackets(pkts [][]byte) error {
 		s.bbuf = make([]byte, 0, batchBytes+frameHeader+s.mtu)
 	}
 	buf := s.bbuf[:0]
+	wrote := false
 	flush := func() error {
 		if len(buf) == 0 {
 			return nil
@@ -298,6 +316,7 @@ func (s *session) WritePackets(pkts [][]byte) error {
 		s.tls.SetWriteDeadline(time.Now().Add(idleTimeout))
 		_, err := s.tls.Write(buf)
 		buf = buf[:0]
+		wrote = true
 		return err
 	}
 	for _, b := range pkts {
@@ -324,7 +343,9 @@ func (s *session) WritePackets(pkts [][]byte) error {
 	if err := flush(); err != nil {
 		return err
 	}
-	s.lastSent.Store(time.Now().UnixNano())
+	if wrote {
+		s.lastSent.Store(time.Now().UnixNano())
+	}
 	return nil
 }
 

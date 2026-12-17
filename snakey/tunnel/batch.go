@@ -9,14 +9,16 @@ import (
 const BatchSize = 128
 
 // BatchSession is a Session that can move many packets per call. A
-// transport that sends and receives packets in batches (Mamba) implements
-// it; Pump and Router use it when both ends support batches, because one
-// system call per batch costs far less than one per packet.
+// transport that sends and receives packets in batches (Mamba, Cobra,
+// Boa) implements it; Pump and Router use it when both ends support
+// batches, because one system call per batch costs far less than one per
+// packet.
 type BatchSession interface {
 	Session
 	// ReadPackets reads at least one packet, and as many more as are
-	// already waiting, into bufs. sizes[i] is set to the length of
-	// packet i. It returns how many packets were read.
+	// already waiting, into bufs, which must not be empty. sizes[i] is
+	// set to the length of packet i. It returns how many packets were
+	// read.
 	ReadPackets(bufs [][]byte, sizes []int) (int, error)
 	// WritePackets sends the packets in order. It may modify them.
 	WritePackets(pkts [][]byte) error

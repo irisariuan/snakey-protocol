@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -410,37 +412,61 @@ func TestWSBatches(t *testing.T) {
 		}
 
 		// Down: the router sends what queued up as batches; the
-		// client reads them as batches.
+		// client reads them as batches. The sender never runs more
+		// than 256 packets ahead of the reader: the router drops
+		// what does not fit a session's queue (tunnel.QueueLen).
 		want = want[:0]
 		for i := range total {
-			if i > 0 && i%200 == 0 {
-				// The router's queue for one session holds 512.
-				time.Sleep(50 * time.Millisecond)
+			want = append(want, mk(lanHost, clientAddr, i))
+		}
+		stuck := time.AfterFunc(20*time.Second, func() { s.Close() })
+		defer stuck.Stop()
+		type result struct {
+			largest int
+			err     error
+		}
+		done := make(chan result, 1)
+		var read atomic.Int64
+		go func() {
+			bufs, sizes := make([][]byte, 64), make([]int, 64)
+			for i := range bufs {
+				bufs[i] = make([]byte, tunnel.MaxMTU)
 			}
-			p := mk(lanHost, clientAddr, i)
-			want = append(want, p)
+			got, largest := 0, 0
+			for got < total {
+				n, err := bs.ReadPackets(bufs, sizes)
+				if err != nil {
+					done <- result{err: fmt.Errorf("after %d packets: %w", got, err)}
+					return
+				}
+				read.Add(int64(n))
+				largest = max(largest, n)
+				for k := range n {
+					if !bytes.Equal(bufs[k][:sizes[k]], want[got]) {
+						done <- result{err: fmt.Errorf("down packet %d changed in transit or came out of order", got)}
+						return
+					}
+					got++
+				}
+			}
+			done <- result{largest: largest}
+		}()
+		for i, p := range want {
+			for int64(i)-read.Load() >= 256 && !t.Failed() {
+				select {
+				case r := <-done:
+					t.Fatal(r.err)
+				case <-time.After(time.Millisecond):
+				}
+			}
 			w.srvDev.In <- p
 		}
-		bufs, sizes := make([][]byte, 64), make([]int, 64)
-		for i := range bufs {
-			bufs[i] = make([]byte, tunnel.MaxMTU)
+		r := <-done
+		if r.err != nil {
+			t.Fatal(r.err)
 		}
-		got, largest := 0, 0
-		for got < total {
-			n, err := bs.ReadPackets(bufs, sizes)
-			if err != nil {
-				t.Fatal(err)
-			}
-			largest = max(largest, n)
-			for k := range n {
-				if !bytes.Equal(bufs[k][:sizes[k]], want[got]) {
-					t.Fatalf("down packet %d changed in transit or came out of order", got)
-				}
-				got++
-			}
-		}
-		if largest < 2 {
-			t.Fatalf("the client read at most %d packet per call", largest)
+		if r.largest < 2 {
+			t.Fatalf("the client read at most %d packet per call", r.largest)
 		}
 
 		w.tap.mu.Lock()
@@ -452,15 +478,13 @@ func TestWSBatches(t *testing.T) {
 	}
 }
 
-// A peer that sends one packet per record (every version before batches)
-// and one that sends batches understand each other: both read frames from
-// the same stream.
-func TestWSBatchReaderTakesSinglePackets(t *testing.T) {
+// Packets sent one at a time arrive one at a time: a batch read returns
+// the one packet that is there and does not wait for more.
+func TestWSBatchReadDoesNotWait(t *testing.T) {
 	w := newWorld(t, shape.Off)
 	s := w.dial(t, shape.Off)
 	bs := s.(tunnel.BatchSession)
 	for i := range 50 {
-		// One by one, as an older client sends them.
 		if _, err := s.WritePacket(testkit.UDP4(clientAddr, lanHost, 300, uint32(i+1))); err != nil {
 			t.Fatal(err)
 		}
@@ -474,6 +498,169 @@ func TestWSBatchReaderTakesSinglePackets(t *testing.T) {
 		n, err := bs.ReadPackets(bufs, sizes)
 		if err != nil || n != 1 || testkit.Tag(bufs[0][:sizes[0]]) != uint32(i+1) {
 			t.Fatalf("packet %d: n=%d err=%v", i, n, err)
+		}
+	}
+}
+
+// writeSizes notes the size of every write to a connection once on is
+// set: under a tls.Conn that is one TLS record per write.
+type writeSizes struct {
+	net.Conn
+	mu    sync.Mutex
+	on    bool
+	sizes []int
+}
+
+func (c *writeSizes) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	if c.on {
+		c.sizes = append(c.sizes, len(b))
+	}
+	c.mu.Unlock()
+	return c.Conn.Write(b)
+}
+
+// oldFrame is what a reader from before batches gets from the stream.
+type oldFrame struct {
+	typ  byte
+	body []byte
+}
+
+// writerAndOldReader returns a session that writes into an inner TLS
+// stream, the sizes of the TLS records it writes, and the frames a peer
+// reads from that stream the way every version before batches does: one
+// readFrame after another, straight from the TLS connection.
+func writerAndOldReader(t *testing.T, policy shape.Policy) (*session, *writeSizes, <-chan oldFrame) {
+	t.Helper()
+	serverID, serverPin := testkit.Identity(t, "server")
+	clientID, clientPin := testkit.Identity(t, "phone")
+	allow, err := auth.NewAllowList([]auth.Device{{Name: "phone", Pin: clientPin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	frames := make(chan oldFrame, 1024)
+	go func() {
+		defer close(frames)
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		tc := tls.Server(c, auth.ServerTLS(serverID, allow, ALPN))
+		buf := make([]byte, maxFrameBody)
+		for {
+			typ, body, err := readFrame(tc, buf)
+			if err != nil {
+				return
+			}
+			frames <- oldFrame{typ, bytes.Clone(body)}
+		}
+	}()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf, err := auth.ClientTLS(clientID, serverPin, "snakey", ALPN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &writeSizes{Conn: c}
+	tc := tls.Client(rec, conf)
+	if err := tc.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	rec.mu.Lock()
+	rec.on = true
+	rec.mu.Unlock()
+	s := newSession(tc, tunnel.Params{MTU: tunnel.DefaultMTU}, "test", policy, nil)
+	t.Cleanup(func() { s.Close() })
+	return s, rec, frames
+}
+
+// The shaped start of a session survives batches: each of the first
+// packets is its own padded TLS record, however the packets are handed
+// over, and only the packets after them are joined. A reader from before
+// batches reads all of it.
+func TestWSBatchKeepsShapedStart(t *testing.T) {
+	policy := shape.Policy{Packets: 10, MaxPad: 300}
+	s, rec, frames := writerAndOldReader(t, policy)
+	// Packets small enough that a padded one always fits the first
+	// TLS records, which Go keeps to one TCP segment each (crypto/tls
+	// maxPayloadSizeForWrite).
+	const size, total = 300, 64
+	var want [][]byte
+	for i := range total {
+		want = append(want, testkit.UDP4(clientAddr, lanHost, size, uint32(i+1)))
+	}
+	clone := func(pkts [][]byte) [][]byte {
+		out := make([][]byte, len(pkts))
+		for i, p := range pkts {
+			out[i] = bytes.Clone(p)
+		}
+		return out
+	}
+	// Four packets one by one, then two batches: the shaped start
+	// ends in the middle of the first batch.
+	for _, p := range want[:4] {
+		if _, err := s.WritePacket(bytes.Clone(p)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.WritePackets(clone(want[4:20])); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WritePackets(clone(want[20:])); err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range want {
+		var f oldFrame
+		select {
+		case f = <-frames:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("frame %d did not arrive", i)
+		}
+		wantTyp := byte(framePacket)
+		if i < policy.Packets {
+			wantTyp = framePadded
+		}
+		if f.typ != wantTyp || !bytes.Equal(f.body, p) {
+			t.Fatalf("frame %d: type %d (want %d), packet intact: %v", i, f.typ, wantTyp, bytes.Equal(f.body, p))
+		}
+	}
+	rec.mu.Lock()
+	sizes := append([]int(nil), rec.sizes...)
+	rec.mu.Unlock()
+	// A TLS 1.3 record adds a 5-byte header, one type byte and a
+	// 16-byte tag (RFC 8446 section 5.2) to what it carries.
+	const recordOverhead = 5 + 1 + 16
+	lo := recordOverhead + frameHeader + 2 + size
+	if len(sizes) < policy.Packets {
+		t.Fatalf("only %d records for %d shaped packets", len(sizes), policy.Packets)
+	}
+	seen := map[int]bool{}
+	for i, n := range sizes[:policy.Packets] {
+		if n < lo || n > lo+policy.MaxPad {
+			t.Fatalf("record %d is %d bytes: not one padded packet (%d to %d)", i, n, lo, lo+policy.MaxPad)
+		}
+		seen[n] = true
+	}
+	if len(seen) < 3 {
+		t.Fatalf("the %d shaped records have only %d different sizes", policy.Packets, len(seen))
+	}
+	// The rest was joined: fewer records than packets, none longer
+	// than a TLS record may be.
+	rest := sizes[policy.Packets:]
+	if len(rest) == 0 || len(rest) >= total-policy.Packets {
+		t.Fatalf("%d records for the %d packets after the shaped start", len(rest), total-policy.Packets)
+	}
+	for _, n := range rest {
+		if n > recordOverhead+16384 {
+			t.Fatalf("a record of %d bytes", n)
 		}
 	}
 }

@@ -24,6 +24,31 @@ type BatchSession interface {
 	WritePackets(pkts [][]byte) error
 }
 
+// Answerer is a BatchSession that can answer a packet instead of
+// carrying it, as Session.WritePacket does with the packet it returns.
+// Viper is one: a packet too large for a QUIC datagram gets an ICMP
+// "packet too large" back, without which the sender would never learn
+// to send smaller ones.
+type Answerer interface {
+	// Answers returns the answers to the packets of the WritePackets
+	// calls since it was last called. They belong on the device that
+	// the packets came from. Call it from the goroutine that calls
+	// WritePackets.
+	Answers() [][]byte
+}
+
+// writeAnswers gives a session's answers to the last batch to the
+// device.
+func writeAnswers(dev Device, s BatchSession) {
+	a, ok := s.(Answerer)
+	if !ok {
+		return
+	}
+	for _, p := range a.Answers() {
+		dev.Write(p)
+	}
+}
+
 // BatchDevice is a Device that can move many packets per call.
 type BatchDevice interface {
 	Device
@@ -67,6 +92,7 @@ func pumpBatches(ctx context.Context, cancel context.CancelCauseFunc, dev BatchD
 				cancel(fmt.Errorf("tunnel write: %w", err))
 				return
 			}
+			writeAnswers(dev, s)
 		}
 	}()
 	go func() {

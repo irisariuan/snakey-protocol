@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -585,4 +586,107 @@ func TestRejoinAfterCloseIsIgnored(t *testing.T) {
 			t.Fatalf("lane %d started joining after close", i)
 		}
 	}
+}
+
+// A handshake that is past message 2 when the server closes must not leave
+// a session behind: nothing would ever end it, since the timers stop too.
+func TestCloseEndsHandshakeInFlight(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	w := newWorld(t, shape.Off)
+	w.srv.Close()
+	w.afterReply = func() {
+		close(entered)
+		<-release
+	}
+	w.srv = w.listen(t, "127.0.0.1:0")
+	// One lane: a join still in flight at Close would sit in silent() and
+	// keep pending up for seconds.
+	dialInBackground(t, w, 1)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handshake never reached message 2")
+	}
+	w.srv.Close()
+	close(release)
+	waitFor(t, "handshakes to finish", func() bool { return len(w.srv.pending) == 0 })
+	w.srv.mu.Lock()
+	left := len(w.srv.byKey)
+	w.srv.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d session(s) left after Close", left)
+	}
+	select {
+	case s := <-w.sessions:
+		ss := s.(*serverSession)
+		select {
+		case <-ss.done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("session served after Close is still running")
+		}
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// Two handshakes from the same device that finish out of order: the one
+// with the newer timestamp must keep the session, whichever one gets to
+// the session table last.
+func TestNewerHandshakeWinsWhenOlderFinishesLast(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	w := newWorld(t, shape.Off)
+	w.srv.Close()
+	w.afterReply = func() {
+		if calls.Add(1) == 1 { // the older handshake waits for the newer one
+			close(entered)
+			<-release
+		}
+	}
+	w.srv = w.listen(t, "127.0.0.1:0")
+	dialInBackground(t, w, 1)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("older handshake never reached message 2")
+	}
+	w.dial(t, nil)
+	newer := (<-w.sessions).(*serverSession)
+	close(release)
+	// The older handshake decides within microseconds of its release; its
+	// client keeps redialing afterwards, so pending never drains to wait on.
+	time.Sleep(300 * time.Millisecond)
+	if newer.closed() {
+		t.Fatal("older handshake replaced the newer session")
+	}
+	w.srv.mu.Lock()
+	cur := w.srv.byKey[w.cliPub]
+	w.srv.mu.Unlock()
+	if cur != newer {
+		t.Fatal("session table does not hold the newer session")
+	}
+}
+
+// dialInBackground dials w's server without waiting, and keeps the client
+// session open until the test ends.
+func dialInBackground(t *testing.T, w *world, lanes int) {
+	got := make(chan tunnel.Session, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	go func() {
+		defer cancel()
+		tg := w.target()
+		tg.Lanes = lanes
+		s, err := Dial(ctx, tg, &tunnel.Dialer{Shape: w.policy})
+		if err != nil {
+			s = nil
+		}
+		got <- s
+	}()
+	t.Cleanup(func() {
+		cancel()
+		if s := <-got; s != nil {
+			s.Close()
+		}
+	})
 }

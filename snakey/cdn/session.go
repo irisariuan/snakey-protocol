@@ -34,9 +34,9 @@ const (
 	// batchBytes bounds the frames joined in one write: at most one full
 	// TLS record (2^14 bytes, RFC 8446 section 5.1). TLS cuts a longer
 	// write into records anyway, and each record is one WebSocket
-	// message and one write to the network. Early in a connection Go
-	// keeps records to one TCP segment (about 1.2 KiB), so the first
-	// batches still leave as several records.
+	// message and one write to the network. A batch is one record from
+	// the first write on: the inner TLS session does not start with
+	// small records (see clientInner).
 	batchBytes = 16384
 )
 
@@ -108,6 +108,10 @@ type session struct {
 	// writeFailed is set by the first write that fails, which starts
 	// the close.
 	writeFailed atomic.Bool
+	// endErr is why the session ended, if it ended itself (fail).
+	// A pointer, not an atomic.Value, which panics when reasons of
+	// different concrete types meet.
+	endErr atomic.Pointer[error]
 }
 
 func newSession(tc *tls.Conn, p tunnel.Params, peer string, policy shape.Policy, closeFn func()) *session {
@@ -269,7 +273,7 @@ func (s *session) next(dst []byte) (int, error) {
 			return 0, nil
 		}
 		if !tunnel.SameNetwork(s.params.Load(), p) {
-			s.Close()
+			s.fail(tunnel.ErrParamsChanged)
 			s.rerr = tunnel.ErrParamsChanged
 			return 0, s.rerr
 		}
@@ -286,7 +290,7 @@ func (s *session) WritePacket(b []byte) ([]byte, error) {
 	}
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	return nil, s.writeOneLocked(b)
+	return nil, s.writeErr(s.writeOneLocked(b))
 }
 
 // writeOneLocked sends one packet as one frame in its own TLS record,
@@ -309,6 +313,10 @@ func (s *session) writeOneLocked(b []byte) error {
 func (s *session) WritePackets(pkts [][]byte) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
+	return s.writeErr(s.writePacketsLocked(pkts))
+}
+
+func (s *session) writePacketsLocked(pkts [][]byte) error {
 	if s.bbuf == nil {
 		s.bbuf = make([]byte, 0, batchBytes+frameHeader+s.mtu)
 	}
@@ -411,6 +419,31 @@ func (s *session) keepalive() {
 			return
 		}
 	}
+}
+
+// fail ends the session with err as the reason: writes that fail because
+// of it return err, so a caller that first sees the end on the write side
+// (tunnel.Pump takes whichever side fails first) learns the same reason
+// as the reader, such as tunnel.ErrParamsChanged.
+func (s *session) fail(err error) {
+	s.endErr.CompareAndSwap(nil, &err)
+	s.Close()
+}
+
+// writeErr turns a write error that came from the session ending itself
+// into the reason it ended. Other errors are returned as they are.
+func (s *session) writeErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	select {
+	case <-s.closed:
+		if reason := s.endErr.Load(); reason != nil {
+			return *reason
+		}
+	default:
+	}
+	return err
 }
 
 func (s *session) Close() error {

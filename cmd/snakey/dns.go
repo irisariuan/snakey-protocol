@@ -21,6 +21,8 @@ type systemDNS struct {
 	backup string // file holding what to restore
 	iface  string
 	now    []netip.Addr // servers in place, nil when nothing is changed
+	// change replaces setDNS in tests.
+	change func(d *systemDNS, servers []netip.Addr) error
 }
 
 // dnsBackup is what was changed. Only the fields of the method used are
@@ -42,7 +44,11 @@ func (d *systemDNS) set(servers []netip.Addr) error {
 	if len(servers) == 0 || slices.Equal(d.now, servers) {
 		return nil
 	}
-	if err := setDNS(d, servers); err != nil {
+	change := d.change
+	if change == nil {
+		change = setDNS
+	}
+	if err := change(d, servers); err != nil {
 		return err
 	}
 	d.now = slices.Clone(servers)

@@ -95,15 +95,30 @@ func (d *systemDNS) restoreLocked() error {
 		return err
 	}
 	var bk dnsBackup
-	if err := json.Unmarshal(b, &bk); err != nil {
-		os.Remove(d.backup)
-		return err
-	}
-	if err := restoreDNS(d, bk); err != nil {
+	if perr := json.Unmarshal(b, &bk); perr != nil {
+		// What to put back is lost. Put the system's default in place
+		// where there is one; the file stays until that worked, so the
+		// next try does not take a missing file for "nothing changed".
+		if err := restoreDefaultDNS(d); err != nil {
+			return fmt.Errorf("the DNS backup %s cannot be read (%v), and the system's default DNS could not be put back: %w", d.backup, perr, err)
+		}
+	} else if err := restoreDNS(d, bk); err != nil {
 		return err
 	}
 	d.now = nil
 	return os.Remove(d.backup)
+}
+
+// dropUnreadableBackup removes the backup at path if it cannot be parsed.
+func dropUnreadableBackup(path string) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var bk dnsBackup
+	if json.Unmarshal(b, &bk) != nil {
+		os.Remove(path)
+	}
 }
 
 // saveBackup writes the backup unless one exists already: then it holds
@@ -112,7 +127,9 @@ func (d *systemDNS) saveBackup(bk dnsBackup) error {
 	if _, err := os.Stat(d.backup); err == nil {
 		return nil
 	}
-	return writeJSON(d.backup, bk, 0o600)
+	// Atomic: a crash while writing must not leave half a backup,
+	// whose settings could then not be put back.
+	return writeJSONAtomic(d.backup, bk, 0o600)
 }
 
 func addrStrings(a []netip.Addr) []string {

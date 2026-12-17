@@ -45,6 +45,22 @@ func restoreDNS(d *systemDNS, bk dnsBackup) error {
 	return first
 }
 
+// restoreDefaultDNS is for a backup that cannot be read: every service
+// goes back to the DNS servers its network hands out ("Empty").
+func restoreDefaultDNS(*systemDNS) error {
+	services, err := networkServices()
+	if err != nil {
+		return err
+	}
+	var first error
+	for _, s := range services {
+		if _, err := command("networksetup", "-setdnsservers", s, "Empty"); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
 // networkServices lists the services networksetup knows. The first line
 // of its output is a note; a leading "*" marks a disabled service.
 func networkServices() ([]string, error) {

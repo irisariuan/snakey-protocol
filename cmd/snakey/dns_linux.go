@@ -2,11 +2,15 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"strings"
 )
+
+// resolvConfHeader starts a resolv.conf that snakey wrote.
+const resolvConfHeader = "# Written by snakey while its tunnel is up; the old file comes back when it stops.\n"
 
 // resolvConf is a variable so tests can point it elsewhere.
 var resolvConf = "/etc/resolv.conf"
@@ -68,11 +72,17 @@ func setDNS(d *systemDNS, servers []netip.Addr) error {
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	if !strings.HasPrefix(string(old), resolvConfHeader) {
+		// resolv.conf is the system's own again (rewritten by hand or
+		// by the network manager): a backup left that cannot be read
+		// gives way to one of it.
+		dropUnreadableBackup(d.backup)
+	}
 	if err := d.saveBackup(dnsBackup{Method: "resolv.conf", ResolvConf: string(old)}); err != nil {
 		return err
 	}
 	var b strings.Builder
-	b.WriteString("# Written by snakey while its tunnel is up; the old file comes back when it stops.\n")
+	b.WriteString(resolvConfHeader)
 	for _, s := range servers {
 		fmt.Fprintf(&b, "nameserver %s\n", s)
 	}
@@ -82,11 +92,43 @@ func setDNS(d *systemDNS, servers []netip.Addr) error {
 func restoreDNS(d *systemDNS, bk dnsBackup) error {
 	switch bk.Method {
 	case "resolved":
-		// The interface may be gone already, which also clears it.
-		command("resolvectl", "revert", d.iface)
-		return nil
+		return revertResolved(d.iface)
 	case "resolv.conf":
 		return os.WriteFile(resolvConf, []byte(bk.ResolvConf), 0o644)
 	}
 	return fmt.Errorf("unknown DNS backup method %q", bk.Method)
+}
+
+// restoreDefaultDNS is for a backup that cannot be read. resolved forgets
+// the interface's servers on revert. A resolv.conf snakey wrote has no
+// default to go back to: that is an error, and the file stays as it is.
+func restoreDefaultDNS(d *systemDNS) error {
+	// Only where resolved serves the system (resolv.conf names its stub):
+	// resolvectl may be installed with resolved not running.
+	if d.iface != "" && usesResolved() {
+		if err := revertResolved(d.iface); err != nil {
+			return err
+		}
+	}
+	b, err := os.ReadFile(resolvConf)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if strings.HasPrefix(string(b), resolvConfHeader) {
+		return fmt.Errorf("%s still names the server's DNS and its old content is lost: restore it by hand (or let the network manager rewrite it)", resolvConf)
+	}
+	return nil
+}
+
+// revertResolved makes resolved forget iface's DNS servers. The interface
+// may be gone already, which also clears them: only a failure while it is
+// still there counts.
+func revertResolved(iface string) error {
+	_, err := command("resolvectl", "revert", iface)
+	if err != nil {
+		if _, ierr := net.InterfaceByName(iface); ierr != nil {
+			return nil
+		}
+	}
+	return err
 }

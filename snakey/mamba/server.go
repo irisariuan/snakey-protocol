@@ -52,9 +52,10 @@ type Server struct {
 	byKey  map[Key]*serverSession
 	lastTS map[Key]uint64 // newest message 1 timestamp per device
 
-	dropped atomic.Uint64
-	done    chan struct{}
-	once    sync.Once
+	dropped  atomic.Uint64
+	done     chan struct{}
+	once     sync.Once
+	closeErr error // what the first Close returned
 }
 
 // Listen starts a Mamba server on a UDP address.
@@ -145,10 +146,16 @@ func (s *Server) Dropped() uint64 { return s.dropped.Load() }
 // Close stops the server and ends its sessions. The sessions end first,
 // while the sockets are still open, so each can tell its client (a
 // client that takes updates then connects again at once).
+// Every call waits for the first to finish and returns its result.
 func (s *Server) Close() error {
-	s.once.Do(func() { close(s.done) })
-	// No session starts once done is closed (handshake checks it under
-	// mu), so this list has them all.
+	s.once.Do(func() { s.closeErr = s.shutdown() })
+	return s.closeErr
+}
+
+func (s *Server) shutdown() error {
+	close(s.done)
+	// No handshake goes on once done is closed (handshake checks it
+	// under mu), so this list has every session.
 	s.mu.Lock()
 	all := make([]*serverSession, 0, len(s.byKey))
 	for _, ss := range s.byKey {
@@ -323,6 +330,15 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	out = peerMac.seal(out)
 
 	s.mu.Lock()
+	select {
+	case <-s.done:
+		// The server is closing: Close may already have listed the
+		// sessions it ends, so no handshake goes on (a renewed one
+		// would race with the session's goodbye).
+		s.mu.Unlock()
+		return
+	default:
+	}
 	ss := s.byKey[pub]
 	if ss != nil && (ss.dev != dev || !tunnel.SameNetwork(ss.Params(), p)) {
 		// The device's address or MTU changed (or the key now belongs to
@@ -340,14 +356,6 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	}
 	fresh := ss == nil
 	if fresh {
-		select {
-		case <-s.done:
-			// The server is closing: Close may already have ended
-			// the sessions it knows, so none starts now.
-			s.mu.Unlock()
-			return
-		default:
-		}
 		ss = &serverSession{srv: s, key: pub, dev: dev, mtu: p.MTU,
 			in: make(chan *[]byte, queueLen), done: make(chan struct{})}
 		ss.params.Store(p)

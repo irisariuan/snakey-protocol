@@ -7,8 +7,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -459,6 +462,76 @@ func TestPassNoGrace(t *testing.T) {
 	}
 	if _, ok := b.Params(dev); ok {
 		t.Fatal("second session allowed")
+	}
+}
+
+// TestClientSkipsProxy checks that the default pass client talks to the
+// gateway directly. Go's default transport would send a request to any
+// non-loopback address through HTTP_PROXY: outside the tunnel, in
+// plaintext, and answered by the proxy instead of the server. The proxy
+// settings are read once per process, so the check runs in a child
+// process with HTTP_PROXY set.
+func TestClientSkipsProxy(t *testing.T) {
+	if os.Getenv("SNAKEY_PASS_PROXY_CHILD") == "1" {
+		gw := netip.MustParseAddrPort(os.Getenv("SNAKEY_PASS_GW"))
+		cl := &Client{Gateway: gw.Addr(), Port: int(gw.Port())}
+		if err := cl.Cancel(context.Background(), "x"); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	// The gateway needs an address that is not loopback (loopback is
+	// never proxied): any of this machine's own.
+	var local netip.Addr
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok {
+			if ip, ok := netip.AddrFromSlice(n.IP); ok && ip.Unmap().Is4() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+				local = ip.Unmap()
+				break
+			}
+		}
+	}
+	if !local.IsValid() {
+		t.Skip("no non-loopback IPv4 address on this machine")
+	}
+	var proxied, direct atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied.Add(1)
+		w.Write([]byte(`{}`))
+	}))
+	defer proxy.Close()
+	ln, err := net.Listen("tcp", netip.AddrPortFrom(local, 0).String())
+	if err != nil {
+		t.Skipf("cannot listen on %s: %v", local, err)
+	}
+	gw := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		direct.Add(1)
+		w.Write([]byte(`{}`))
+	}))
+	gw.Listener.Close()
+	gw.Listener = ln
+	gw.Start()
+	defer gw.Close()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestClientSkipsProxy$", "-test.count=1")
+	cmd.Env = append(os.Environ(),
+		"SNAKEY_PASS_PROXY_CHILD=1",
+		"SNAKEY_PASS_GW="+ln.Addr().String(),
+		"HTTP_PROXY="+proxy.URL, "http_proxy="+proxy.URL,
+		"NO_PROXY=", "no_proxy=",
+		// Go ignores HTTP_PROXY when this is set (CGI).
+		"REQUEST_METHOD=",
+	)
+	out, err := cmd.CombinedOutput()
+	if proxied.Load() != 0 {
+		t.Fatalf("the request went through HTTP_PROXY (%d times)", proxied.Load())
+	}
+	if err != nil {
+		t.Fatalf("child: %v\n%s", err, out)
+	}
+	if direct.Load() != 1 {
+		t.Fatalf("gateway got %d requests", direct.Load())
 	}
 }
 

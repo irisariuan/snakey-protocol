@@ -71,6 +71,12 @@ func setDNS(d *systemDNS, servers []netip.Addr) error {
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	if !strings.HasPrefix(string(old), resolvConfHeader) {
+		// resolv.conf is the system's own again (rewritten by hand or
+		// by the network manager): a backup left that cannot be read
+		// gives way to one of it.
+		dropUnreadableBackup(d.backup)
+	}
 	if err := d.saveBackup(dnsBackup{Method: "resolv.conf", ResolvConf: string(old)}); err != nil {
 		return err
 	}

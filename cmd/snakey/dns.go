@@ -109,13 +109,27 @@ func (d *systemDNS) restoreLocked() error {
 	return os.Remove(d.backup)
 }
 
+// dropUnreadableBackup removes the backup at path if it cannot be parsed.
+func dropUnreadableBackup(path string) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var bk dnsBackup
+	if json.Unmarshal(b, &bk) != nil {
+		os.Remove(path)
+	}
+}
+
 // saveBackup writes the backup unless one exists already: then it holds
 // the settings from before snakey, which must win over snakey's own.
 func (d *systemDNS) saveBackup(bk dnsBackup) error {
 	if _, err := os.Stat(d.backup); err == nil {
 		return nil
 	}
-	return writeJSON(d.backup, bk, 0o600)
+	// Atomic: a crash while writing must not leave half a backup,
+	// whose settings could then not be put back.
+	return writeJSONAtomic(d.backup, bk, 0o600)
 }
 
 func addrStrings(a []netip.Addr) []string {

@@ -55,6 +55,7 @@ type Device struct {
 type pinRoute struct {
 	gateway, iface string
 	onLink         bool // a cloning route on the interface, not a host route
+	viaDefault     bool // through the system's default route, which it follows
 }
 
 // dropCleanup forgets the undo for key, once the route is gone.

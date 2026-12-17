@@ -188,6 +188,35 @@ func TestDarwinServerStaysOutside(t *testing.T) {
 		t.Fatalf("server pin lost on reconfigure: %+v", r)
 	}
 
+	// A network change: the pin still leads to the old network's
+	// gateway (here an unused address on the same link, so the kernel
+	// takes the route). Protect moves it to the current default route.
+	if p := d.pins[other]; !p.viaDefault || p.gateway != def.gateway {
+		t.Fatalf("pin record: %+v", p)
+	}
+	old := unusedNeighbour(t, def).Next()
+	if err := run("route", "-n", "change", "-inet", "-host", other.String(), old.String()); err != nil {
+		t.Fatal(err)
+	}
+	d.pins[other] = pinRoute{gateway: old.String(), iface: def.iface, viaDefault: true}
+	if r := mustRoute(t, other, other.String()); r.gateway != old.String() {
+		t.Fatalf("stale pin not in place: %+v", r)
+	}
+	if err := d.Protect(other); err != nil {
+		t.Fatal(err)
+	}
+	if r := mustRoute(t, other, other.String()); r.gateway != def.gateway || !r.isHost(other) {
+		t.Fatalf("stale pin not moved to the default route: %+v", r)
+	}
+	if p := d.pins[other]; p.gateway != def.gateway || !p.viaDefault {
+		t.Fatalf("pin record not updated: %+v", p)
+	}
+	// The pin Configure made for the server follows the default route
+	// too.
+	if p := d.pins[keep]; !p.viaDefault {
+		t.Fatalf("server pin not marked as on the default route: %+v", p)
+	}
+
 	// A neighbour on the runner's own network, covered by a tunnel
 	// route more specific than the network's: pinned on-link, without
 	// the gateway.

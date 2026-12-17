@@ -112,14 +112,18 @@ func (d *Device) pin(a netip.Addr) error {
 			return nil // on-link network
 		}
 	}
-	return d.addPinLocked(a, cur)
+	def, err := d.defaultRoute(a)
+	return d.addPinLocked(a, cur, err == nil && def == cur)
 }
 
 // Protect makes sure a stays reachable outside the tunnel. If the routing
 // table would send it into the tunnel, a route outside it is added: an
 // on-link route when a is on a network one of the other interfaces is
 // directly connected to, else a host route through the system's own
-// default route. It is safe to call often.
+// default route. A pin it added earlier is checked against the network
+// and moved when the network changed (a static route can outlive the
+// network it was made on). It is safe to call often: it runs before
+// every dial.
 func (d *Device) Protect(a netip.Addr) error {
 	a = a.Unmap()
 	d.pmu.Lock()
@@ -131,10 +135,49 @@ func (d *Device) Protect(a netip.Addr) error {
 	if err != nil {
 		return err
 	}
-	if cur.iface != d.name {
+	if cur.iface == d.name {
+		return d.pinOutsideLocked(a)
+	}
+	p, ok := d.pins[a]
+	if !ok || !cur.isHost(a) || !d.pinStaleLocked(a, p) {
+		// Someone else's route, the server's own network, or a pin
+		// of ours that still fits the network.
 		return nil
 	}
-	return d.pinOutsideLocked(a)
+	// The network changed under the pin (another Wi-Fi, a cable): it
+	// still leads to the old network's gateway or interface. Remove it
+	// and decide again; at home the server may now be on a directly
+	// connected network and need no pin at all.
+	d.deletePinRoutes(a)
+	cur, err = routeGet(a, a.String())
+	if err != nil || cur.iface == d.name {
+		return d.pinOutsideLocked(a)
+	}
+	return nil
+}
+
+// pinStaleLocked reports whether a pin of ours no longer fits the network.
+// When that cannot be told (no default route for a moment while the Mac
+// roams), the pin is kept. d.pmu is held.
+func (d *Device) pinStaleLocked(a netip.Addr, p pinRoute) bool {
+	switch {
+	case p.onLink:
+		return d.onLinkIface(a) != p.iface
+	case p.viaDefault:
+		def, err := d.defaultRoute(a)
+		return err == nil && (def.gateway != p.gateway || def.iface != p.iface)
+	case p.gateway != "":
+		// Copied from a more specific route: stale once its gateway
+		// is no longer a neighbour on the same interface.
+		g, err := netip.ParseAddr(strings.Split(p.gateway, "%")[0])
+		if err != nil {
+			return false
+		}
+		r, err := routeGet(a, g.String())
+		return err == nil && (r.iface != p.iface || r.gateway != "")
+	default:
+		return false
+	}
 }
 
 // pinOutsideLocked pins a outside the tunnel. d.pmu is held.
@@ -156,7 +199,7 @@ func (d *Device) pinOutsideLocked(a netip.Addr) error {
 	if err != nil {
 		return err
 	}
-	return d.addPinLocked(a, def)
+	return d.addPinLocked(a, def, true)
 }
 
 // onLinkIface names the interface, other than the tunnel, that has an
@@ -223,8 +266,9 @@ func (d *Device) deletePinRoutes(a netip.Addr) {
 }
 
 // addPinLocked adds the host route for a through r and records how to
-// remove it. d.pmu is held.
-func (d *Device) addPinLocked(a netip.Addr, r routeInfo) error {
+// remove it. viaDefault says r is the system's default route, which the
+// pin then follows when the network changes. d.pmu is held.
+func (d *Device) addPinLocked(a netip.Addr, r routeInfo, viaDefault bool) error {
 	fam, host := family(a), a.String()
 	args := []string{"-n", "add", fam, "-host", host}
 	if r.gateway != "" {
@@ -235,7 +279,7 @@ func (d *Device) addPinLocked(a netip.Addr, r routeInfo) error {
 	if err := run("route", args...); err != nil {
 		return err
 	}
-	d.recordPin(a, pinRoute{gateway: r.gateway, iface: r.iface})
+	d.recordPin(a, pinRoute{gateway: r.gateway, iface: r.iface, viaDefault: viaDefault})
 	gw, iface := r.gateway, r.iface
 	d.addCleanup(host, func() {
 		// As in deletePinRoutes: only while it is still this pin.

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"slices"
@@ -38,6 +39,8 @@ type dnsBackup struct {
 // set points the system at servers. Calling it again with the same list
 // does nothing.
 func (d *systemDNS) set(servers []netip.Addr) error {
+	systemChange.Lock()
+	defer systemChange.Unlock()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if len(servers) == 0 || slices.Equal(d.now, servers) {
@@ -53,6 +56,8 @@ func (d *systemDNS) set(servers []netip.Addr) error {
 // restore puts back what set changed, also after a crash: it reads the
 // backup file, not memory.
 func (d *systemDNS) restore() error {
+	systemChange.Lock()
+	defer systemChange.Unlock()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	b, err := os.ReadFile(d.backup)
@@ -97,7 +102,7 @@ func command(name string, args ...string) (string, error) {
 	defer cancel()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return string(out), errors.New(name + " " + strings.Join(args, " ") + ": " + strings.TrimSpace(string(out)))
+		return string(out), fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return string(out), nil
 }

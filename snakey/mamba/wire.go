@@ -244,6 +244,10 @@ type keys struct {
 	// per packet.
 	win    sync.Mutex
 	window window
+	// seen is window.top+1, or 0 while no packet was kept: a copy
+	// roam can read without win (see roamDistance). Written under win
+	// with window, so it sits on the receiver's line.
+	seen atomic.Uint64
 }
 
 // linePad is at least one cache line on every system snakey runs on.
@@ -337,10 +341,16 @@ func (k *keys) keep(n uint64) bool {
 	k.win.Lock()
 	ok := k.window.fresh(n)
 	if ok {
-		k.window.accept(n)
+		k.acceptLocked(n)
 	}
 	k.win.Unlock()
 	return ok
+}
+
+// acceptLocked marks counter n as seen. Call with win held.
+func (k *keys) acceptLocked(n uint64) {
+	k.window.accept(n)
+	k.seen.Store(k.window.top + 1)
 }
 
 // decodeCounter rebuilds a 64-bit counter from its low 31 bits, choosing

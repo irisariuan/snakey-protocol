@@ -80,6 +80,7 @@ func BenchmarkBothWays(b *testing.B) {
 					// The same 1024 packets again.
 					a.win.Lock()
 					a.window = window{}
+					a.seen.Store(0)
 					a.win.Unlock()
 				}
 				_, n, ok := a.open(out[:0], in[j])
@@ -137,6 +138,7 @@ func BenchmarkBothWaysBatch(b *testing.B) {
 				if j == 0 {
 					a.win.Lock()
 					a.window = window{}
+					a.seen.Store(0)
 					a.win.Unlock()
 				}
 				for x := range slots {

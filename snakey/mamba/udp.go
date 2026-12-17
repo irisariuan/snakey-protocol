@@ -2,11 +2,14 @@ package mamba
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
+	"time"
 
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
@@ -37,6 +40,10 @@ const (
 // plainSockets makes every socket use plainRW, as on systems without
 // batches. Tests set it.
 var plainSockets = false
+
+// wrapSocket, when set, stands between every new socket and the system's
+// calls. Tests set it.
+var wrapSocket func(batchRW) batchRW
 
 // plainRW moves one datagram per call with the standard library's own
 // calls, which work everywhere.
@@ -104,17 +111,76 @@ type udpSock struct {
 
 	wmu   sync.Mutex
 	wpool sync.Pool // *writeState
+
+	// refused counts the sends that the system refused because its
+	// send queue was full (see queueFull). The full fields follow a run
+	// of them: see refusedOne.
+	refused  atomic.Uint64
+	full     atomic.Bool   // a run of refused sends is open
+	fullMu   sync.Mutex    // guards the three below, and full going up or down
+	fullFrom time.Duration // when the run's first send was refused
+	fullLast time.Duration // when its latest was
+	fullFor  time.Duration // queueFullFor when the socket was made
+	// clock gives the time since sockStart. Tests replace it.
+	clock func() time.Duration
+}
+
+// queueFullFor is how long a socket goes on while the system takes no
+// datagram at all. A full queue for a moment is congestion; one that
+// stays full means the interface has stopped sending, and then the
+// error must reach the session, so that a client dials again instead
+// of holding a session that cannot send. Tests shorten it; each socket
+// copies it when it is made.
+var queueFullFor = 3 * time.Second
+
+// sockStart is the time that a udpSock's clock counts from.
+var sockStart = time.Now()
+
+// sentSome notes that the system took a datagram: whatever run of
+// refused sends there was is over.
+func (s *udpSock) sentSome() {
+	if s.full.Load() {
+		s.fullMu.Lock()
+		s.full.Store(false)
+		s.fullMu.Unlock()
+	}
+}
+
+// refusedOne notes a send that the system had no room for, and reports
+// whether its queue has stayed full for too long: refused sends for
+// longer than fullFor, never more than fullFor apart, and not one
+// datagram taken meanwhile. A refused send after a longer quiet time
+// starts a new run, because nothing says that the queue stayed full
+// while nothing was sent: two refused keepalives ten seconds apart are
+// not a queue that was full for ten seconds.
+//
+// Writers on other goroutines note their own sends a moment after the
+// system call, so a datagram that got out just now may not have ended
+// the run yet. That can only matter to a run that is already about
+// fullFor old.
+func (s *udpSock) refusedOne() (tooLong bool) {
+	s.fullMu.Lock()
+	defer s.fullMu.Unlock()
+	now := s.clock()
+	if !s.full.Load() || now-s.fullLast > s.fullFor {
+		s.fullFrom = now
+		s.full.Store(true)
+	}
+	s.fullLast = now
+	return now-s.fullFrom > s.fullFor
 }
 
 type writeState struct {
 	msgs []ipv4.Message
 	big  [][]byte
+	held []int // how many datagrams each message of a joined send holds
 }
 
 // newSock wraps conn. offload asks for GSO and GRO; it is used only where
 // the kernel supports it.
 func newSock(conn *net.UDPConn, connected, offload bool) *udpSock {
-	s := &udpSock{conn: conn, connected: connected}
+	s := &udpSock{conn: conn, connected: connected, fullFor: queueFullFor}
+	s.clock = func() time.Duration { return time.Since(sockStart) }
 	// Room for whole bursts, as wireguard-go asks for (7 MiB). Without
 	// it a batch of 128 datagrams can overflow the default receive
 	// buffer before the reader gets to it.
@@ -133,6 +199,9 @@ func newSock(conn *net.UDPConn, connected, offload bool) *udpSock {
 		s.rw = ipv6.NewPacketConn(conn)
 	} else {
 		s.rw = ipv4.NewPacketConn(conn)
+	}
+	if wrapSocket != nil {
+		s.rw = wrapSocket(s.rw)
 	}
 	if offload {
 		tx, rx := enableOffload(conn)
@@ -236,7 +305,8 @@ func (s *udpSock) write(pkts [][]byte, to netip.AddrPort, src local) error {
 	defer s.wpool.Put(ws)
 	for len(pkts) > 0 {
 		var n, used int
-		if s.txOff.Load() {
+		joined := s.txOff.Load()
+		if joined {
 			n, used = s.coalesce(ws, pkts, addr, src)
 		} else {
 			n = min(len(pkts), len(ws.msgs))
@@ -246,11 +316,35 @@ func (s *udpSock) write(pkts [][]byte, to netip.AddrPort, src local) error {
 			}
 			used = n
 		}
-		err := s.send(ws.msgs[:n])
-		if err != nil && s.txOff.Load() && gsoRefused(err) {
+		sent, err := s.send(ws.msgs[:n])
+		if sent > 0 {
+			s.sentSome()
+		}
+		if err != nil && joined && gsoRefused(err) {
 			// The interface cannot segment (no checksum offload):
 			// send these and the rest one datagram each.
 			s.txOff.Store(false)
+			continue
+		}
+		if err != nil && sent < n && queueFull(err) {
+			// The system took the first sent messages and had no room
+			// for the next. That one is lost, as a packet is on any
+			// congested link, and the ones after it are tried: an
+			// error here would end the whole session over a moment of
+			// congestion on the device's own interface.
+			refused := s.refused.Add(1)
+			if s.refusedOne() {
+				return fmt.Errorf("mamba: the system has taken no datagram for %v (%d refused so far): %w",
+					s.fullFor, refused, err)
+			}
+			skip := sent + 1
+			if joined {
+				skip = 0
+				for _, k := range ws.held[:sent+1] {
+					skip += k
+				}
+			}
+			pkts = pkts[skip:]
 			continue
 		}
 		if err != nil {
@@ -261,18 +355,40 @@ func (s *udpSock) write(pkts [][]byte, to netip.AddrPort, src local) error {
 	return nil
 }
 
-func (s *udpSock) send(msgs []ipv4.Message) error {
-	for len(msgs) > 0 {
-		n, err := s.rw.WriteBatch(msgs, 0)
+// send writes msgs in order. With an error it reports how many of them
+// the system took before the one it refused.
+func (s *udpSock) send(msgs []ipv4.Message) (sent int, err error) {
+	for sent < len(msgs) {
+		n, err := s.rw.WriteBatch(msgs[sent:], 0)
+		if n > 0 { // x/net reports -1 with an error
+			sent += n
+		}
 		if err != nil {
-			return err
+			return sent, err
 		}
 		if n == 0 {
-			return errors.New("mamba: nothing sent")
+			return sent, errors.New("mamba: nothing sent")
 		}
-		msgs = msgs[n:]
 	}
-	return nil
+	return sent, nil
+}
+
+// queueFull reports the error of a send that found no room in the
+// system's send queue: ENOBUFS, and WSAENOBUFS on Windows. macOS and
+// the BSDs give it whenever the interface's output queue is full
+// ("may be caused by transient congestion", send(2)); Linux drops such
+// a datagram without an error (udp_send_skb) and gives ENOBUFS only
+// when it is out of memory for the send.
+func queueFull(err error) bool {
+	if errors.Is(err, syscall.ENOBUFS) {
+		return true
+	}
+	for _, e := range platformQueueFull {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
 }
 
 // coalesce packs runs of datagrams into GSO sends: each message carries
@@ -304,6 +420,7 @@ func (s *udpSock) coalesce(ws *writeState, pkts [][]byte, addr net.Addr, src loc
 			m.OOB = setGSO(m.OOB, uint16(seg))
 		}
 		ws.big[msgs] = buf
+		ws.held = append(ws.held[:msgs], cnt)
 		msgs++
 	}
 	return msgs, used

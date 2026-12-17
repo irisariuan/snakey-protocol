@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -78,6 +79,28 @@ func (d *Device) addCleanup(key string, undo func()) {
 		d.cleanup = make(map[string]func())
 	}
 	d.cleanup[key] = undo
+}
+
+// keepTried records, when Configure fails part way, what it had already
+// put in place on top of what the device had, so that a later Configure
+// neither adds it twice nor leaves it behind.
+func keepTried(had, added []netip.Prefix) []netip.Prefix {
+	out := append([]netip.Prefix(nil), had...)
+	for _, p := range added {
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// keepTriedAddrs is keepTried for interface addresses, which are one per
+// address: one added with a new prefix length takes the old one's place.
+func keepTriedAddrs(had, added []netip.Prefix) []netip.Prefix {
+	out := slices.DeleteFunc(append([]netip.Prefix(nil), had...), func(h netip.Prefix) bool {
+		return slices.ContainsFunc(added, func(a netip.Prefix) bool { return a.Addr() == h.Addr() })
+	})
+	return append(out, added...)
 }
 
 // Open creates a TUN interface. name may be empty to let the system pick

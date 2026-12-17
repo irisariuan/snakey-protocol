@@ -80,7 +80,7 @@ func openBatch(pkts [][]byte, slots []rxSlot) {
 			held.win.Lock()
 		}
 		if held.window.fresh(sl.n) {
-			held.window.accept(sl.n)
+			held.acceptLocked(sl.n)
 			continue
 		}
 		bufs.Put(sl.bp)

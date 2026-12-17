@@ -28,6 +28,7 @@ func TestKeysGroupsAreACacheLineApart(t *testing.T) {
 	after := map[string]uintptr{
 		"win":    unsafe.Offsetof(k.win),
 		"window": unsafe.Offsetof(k.window),
+		"seen":   unsafe.Offsetof(k.seen),
 	}
 	for name, end := range before {
 		if end > ctr || ctr-end < line {
@@ -48,12 +49,20 @@ func TestKeysGroupsAreACacheLineApart(t *testing.T) {
 	if gap := ctr - line - before["peerRx"]; gap >= 8 {
 		t.Errorf("%d bytes between peerRx and the pad before sendCtr: only alignment belongs there", gap)
 	}
+	// The receiver's group is win, window and seen, in that order, with
+	// nothing between them and nothing after: a field there would share
+	// their line.
 	if got, want := unsafe.Offsetof(k.window), unsafe.Offsetof(k.win)+unsafe.Sizeof(k.win); got != want {
 		t.Errorf("window starts at byte %d, want %d: nothing between win and window", got, want)
 	}
-	// The window must also be last: a field after it would share its line.
-	if end, n := unsafe.Offsetof(k.window)+unsafe.Sizeof(k.window), unsafe.Sizeof(k); n-end >= unsafe.Alignof(k) {
-		t.Errorf("keys is %d bytes but window ends at byte %d: only alignment belongs after it", n, end)
+	// seen is an atomic.Uint64, 8-aligned also on 32-bit systems, so
+	// there it may start up to 4 bytes after window ends.
+	al := unsafe.Alignof(k.seen)
+	if got, want := unsafe.Offsetof(k.seen), (unsafe.Offsetof(k.window)+unsafe.Sizeof(k.window)+al-1)&^(al-1); got != want {
+		t.Errorf("seen starts at byte %d, want %d: nothing between window and seen", got, want)
+	}
+	if end, n := unsafe.Offsetof(k.seen)+unsafe.Sizeof(k.seen), unsafe.Sizeof(k); n-end >= unsafe.Alignof(k) {
+		t.Errorf("keys is %d bytes but seen ends at byte %d: only alignment belongs after it", n, end)
 	}
 	if n := unsafe.Sizeof(k); n > 1024 {
 		t.Errorf("keys is %d bytes", n)

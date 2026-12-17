@@ -149,7 +149,8 @@ func (s *Server) Addr() net.Addr { return s.socks[0].conn.LocalAddr() }
 func (s *Server) Offload() (tx, rx bool) { return s.socks[0].offloading() }
 
 // Dropped counts packets the server threw away without answering,
-// including data packets a session had no room for in its queue.
+// including data packets a session had no room for in its queue and
+// those still in its queue when it ended.
 func (s *Server) Dropped() uint64 { return s.dropped.Load() }
 
 // Close stops the server and ends its sessions. The sessions end first,
@@ -410,27 +411,33 @@ type roamCand struct {
 const roamAhead = 1 << 20
 
 // roamDistance reports whether a packet whose counter has these low bits
-// could be from the client of these keys (not seen yet, and at most
-// roamAhead past the newest one seen, or below roamAhead if none was),
-// and how far past the newest one it is (packets a little late count as
-// 1, unused keys count from -1), and whether no packet was taken under
-// these keys yet (unused). It costs no cryptography. It reads the window
-// under k.win: another socket's goroutine may be moving it.
+// could be from the client of these keys (within the replay window or at
+// most roamAhead past the newest one seen, or below roamAhead if none
+// was), and how far past the newest one it is (unused keys count from
+// -1; packets a little late rank after all that are ahead), and whether no packet was taken
+// under these keys yet (unused). It costs no cryptography and no lock.
 func (k *keys) roamDistance(low uint32) (d uint64, unused, ok bool) {
-	k.win.Lock()
-	defer k.win.Unlock()
-	w := &k.window
-	n, fresh := w.check(low)
-	if !fresh {
-		return 0, !w.any, false
+	// Without win: this runs for every key set of every session, for
+	// packets anyone can send. A stale copy only changes which key sets
+	// are tried; k.open checks the counter again under win, and a packet
+	// it already saw costs no decryption.
+	seen := k.seen.Load()
+	if seen == 0 {
+		return uint64(low) + 1, true, uint64(low) < roamAhead
 	}
+	top := seen - 1
+	n := decodeCounter(top, true, low)
 	switch {
-	case !w.any:
-		return n + 1, true, n < roamAhead
-	case n <= w.top:
-		return 1, false, true
+	case n > top:
+		return n - top, false, n-top <= roamAhead
+	case top-n >= windowSize:
+		return 0, false, false
 	default:
-		return n - w.top, false, n-w.top <= roamAhead
+		// Late, or already seen (the bitmap is not read here): ranked
+		// after every packet past the newest one, so that the many
+		// sessions whose counters lie just above a roaming client's
+		// cannot crowd it out.
+		return roamAhead + 1 + (top - n), false, true
 	}
 }
 
@@ -1142,8 +1149,31 @@ func (ss *serverSession) Close() error {
 		ss.upMu.Lock()
 		ss.upMu.Unlock() //nolint:staticcheck // a barrier, nothing to guard
 		ss.srv.remove(ss)
+		ss.drain()
 	})
 	return nil
+}
+
+// drain empties the queue of a session that ended: its packets were
+// received but will never be delivered, so they count as dropped. It
+// runs after the session is off the server's lists. A packet can still
+// be queued after it (the rest of a batch that held the session, or a
+// handshake's early packet): such packets are not counted and their
+// buffers go to the garbage collector, not the pool.
+func (ss *serverSession) drain() {
+	var n uint64
+	for {
+		select {
+		case bp := <-ss.in:
+			bufs.Put(bp)
+			n++
+		default:
+			if n > 0 {
+				ss.srv.dropped.Add(n)
+			}
+			return
+		}
+	}
 }
 
 // ack notes that the client has the parameters of update rev.

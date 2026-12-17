@@ -58,8 +58,8 @@ func roamServer(tb testing.TB, n int) (*Server, []roamSenders) {
 			ss.pend.Store(&pendingKeys{next: next, alt: alt})
 		}
 		// The session has been carrying traffic for a while.
-		cur.window.accept(curTop(i))
-		old.window.accept(50000 + 1000*uint64(i))
+		cur.acceptLocked(curTop(i))
+		old.acceptLocked(50000 + 1000*uint64(i))
 		addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}), 5000)
 		ss.setAddr(addr)
 		s.byKey[pub] = ss
@@ -415,6 +415,32 @@ func TestRoamOlderTryFromOtherAddress(t *testing.T) {
 				t.Fatalf("session %d did not move", i)
 			}
 		}
+	}
+	drain(s)
+}
+
+// TestRoamNotCrowdedBySessionsJustAhead: keys restart at counter 0 at
+// each rekey, so many sessions' newest counters lie just above a roaming
+// client's. Their windows hold the client's counter as late (or seen),
+// which must not rank before the client's own keys, for which it is
+// ahead.
+func TestRoamNotCrowdedBySessionsJustAhead(t *testing.T) {
+	s, sends := roamServer(t, 64)
+	for _, ss := range s.byKey {
+		k := ss.cur.Load()
+		k.win.Lock()
+		k.window = window{}
+		k.seen.Store(0)
+		for n := uint64(0); n <= 500+10*uint64(ss.key[0]); n++ {
+			k.acceptLocked(n)
+		}
+		k.win.Unlock()
+	}
+	pt := testkit.UDP4(clientAddr, lanHost, 100, 1)
+	from := netip.MustParseAddrPort("198.51.100.60:9000")
+	// Session 0's newest is 500; two packets were lost on the way.
+	if !s.roam(nil, sends[0].cur.seal(nil, 503, pt), from, local{}, nil) {
+		t.Fatal("the roaming client was crowded out by sessions just ahead of it")
 	}
 	drain(s)
 }

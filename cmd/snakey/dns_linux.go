@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -91,9 +92,7 @@ func setDNS(d *systemDNS, servers []netip.Addr) error {
 func restoreDNS(d *systemDNS, bk dnsBackup) error {
 	switch bk.Method {
 	case "resolved":
-		// The interface may be gone already, which also clears it.
-		command("resolvectl", "revert", d.iface)
-		return nil
+		return revertResolved(d.iface)
 	case "resolv.conf":
 		return os.WriteFile(resolvConf, []byte(bk.ResolvConf), 0o644)
 	}
@@ -106,7 +105,9 @@ func restoreDNS(d *systemDNS, bk dnsBackup) error {
 func restoreDefaultDNS(d *systemDNS) error {
 	if d.iface != "" {
 		if _, err := exec.LookPath("resolvectl"); err == nil {
-			command("resolvectl", "revert", d.iface)
+			if err := revertResolved(d.iface); err != nil {
+				return err
+			}
 		}
 	}
 	b, err := os.ReadFile(resolvConf)
@@ -117,4 +118,17 @@ func restoreDefaultDNS(d *systemDNS) error {
 		return fmt.Errorf("%s still names the server's DNS and its old content is lost: restore it by hand (or let the network manager rewrite it)", resolvConf)
 	}
 	return nil
+}
+
+// revertResolved makes resolved forget iface's DNS servers. The interface
+// may be gone already, which also clears them: only a failure while it is
+// still there counts.
+func revertResolved(iface string) error {
+	_, err := command("resolvectl", "revert", iface)
+	if err != nil {
+		if _, ierr := net.InterfaceByName(iface); ierr != nil {
+			return nil
+		}
+	}
+	return err
 }

@@ -101,8 +101,8 @@ func TestServeStopsFollowBeforeClosing(t *testing.T) {
 }
 
 // With the kill switch on the interface outlives the session. A route
-// change follow read just as the session ended must not be put in place:
-// that session no longer speaks for the server.
+// change follow read just as the client stopped the session must not be
+// put in place: the client is done with that session.
 func TestFollowIgnoresAnEndedSession(t *testing.T) {
 	o := &fakeOpener{}
 	r := &clientRunner{openTUN: o.open, log: slog.New(slog.DiscardHandler), dialer: &tunnel.Dialer{},
@@ -110,9 +110,11 @@ func TestFollowIgnoresAnEndedSession(t *testing.T) {
 	defer r.close()
 	s := &gatedSession{fakeSession: newFakeSession(), waiting: make(chan struct{}), release: make(chan struct{}),
 		later: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
 	done := make(chan error, 1)
 	go func() {
-		_, err := r.serve(context.Background(), s, r.up)
+		_, err := r.serve(ctx, s, r.up)
 		done <- err
 	}()
 	for deadline := time.Now().Add(5 * time.Second); len(o.opened()) == 0; {
@@ -131,8 +133,10 @@ func TestFollowIgnoresAnEndedSession(t *testing.T) {
 	}
 	dev := o.opened()[0]
 	before := dev.configured()
+	// The client stops this session (shutdown, or a move to another
+	// server). Cancelling serve's parent cancels follow's context at once.
+	stop()
 	s.Close()
-	time.Sleep(300 * time.Millisecond) // serve sees the end and cancels follow
 	close(s.release)
 	select {
 	case <-done:

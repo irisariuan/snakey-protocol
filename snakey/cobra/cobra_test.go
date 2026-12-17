@@ -752,6 +752,39 @@ func dialInBackground(t *testing.T, w *world, lanes int) {
 	})
 }
 
+// Close ends connections the server is still serving, such as one it keeps
+// open in silent() after a bad handshake, instead of leaving them for up to
+// 20 s.
+func TestCloseEndsConnectionsBeingServed(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	var conns []net.Conn
+	// The first is long enough that any length the server decodes from it
+	// is all there, so it always ends in silent(); the second leaves the
+	// server waiting for the rest of a join token.
+	for _, junk := range [][]byte{bytes.Repeat([]byte{0x16}, 34+maxHandshake+64), {0x16}} {
+		c, err := net.Dial("tcp", w.srv.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.Write(junk)
+		conns = append(conns, c)
+	}
+	waitFor(t, "the bad handshake", func() bool { return w.srv.Dropped() >= 1 })
+	waitFor(t, "both connections to be served", func() bool { return len(w.srv.pending) == 2 })
+	w.srv.Close()
+	for i, c := range conns {
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		// EOF, or a reset where the server closed with bytes unread.
+		n, err := c.Read(make([]byte, 64))
+		var ne net.Error
+		if n > 0 || err == nil || (errors.As(err, &ne) && ne.Timeout()) {
+			t.Fatalf("connection %d: read = %d, %v; want it closed by Close", i, n, err)
+		}
+	}
+	waitFor(t, "pending to drain", func() bool { return len(w.srv.pending) == 0 })
+}
+
 // The server can end a session right after message 2, before Dial
 // returns: here it sends parameters for another network on lane 0, which
 // fails the session. Dial must report that, not return a dead session

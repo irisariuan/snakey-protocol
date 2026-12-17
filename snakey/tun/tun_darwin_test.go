@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -51,11 +52,16 @@ func rootTest(t *testing.T) {
 	}
 }
 
-// unusedNeighbour picks an address on the default interface's network
-// whose /31 holds neither the gateway nor the runner's own address.
-func unusedNeighbour(t *testing.T, def routeInfo) netip.Addr {
+// unusedNeighbours picks n addresses on the default interface's network,
+// from the top down, each in its own /31 that holds neither the gateway,
+// the runner's own address, nor any address in the ARP table.
+func unusedNeighbours(t *testing.T, def routeInfo, n int) []netip.Addr {
 	t.Helper()
 	gw := def.gatewayAddr(t)
+	arp, err := output("arp", "-an")
+	if err != nil {
+		t.Fatal(err)
+	}
 	ifi, err := net.InterfaceByName(def.iface)
 	if err != nil {
 		t.Fatal(err)
@@ -64,20 +70,33 @@ func unusedNeighbour(t *testing.T, def routeInfo) netip.Addr {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var out []netip.Addr
 	for _, ad := range addrs {
 		p, err := netip.ParsePrefix(ad.String())
-		if err != nil || !p.Addr().Is4() || !p.Contains(gw) || p.Bits() > 29 {
+		if err != nil || !p.Addr().Is4() || !p.Contains(gw) || p.Bits() > 28 {
 			continue
 		}
-		for c := p.Masked().Addr().Next().Next(); p.Contains(c); c = c.Next().Next() {
+		top := netip.PrefixFrom(p.Masked().Addr(), p.Bits())
+		// The last address of the network, then down in pairs.
+		last := top.Addr()
+		for c := last; top.Contains(c); c = c.Next() {
+			last = c
+		}
+		for c := last.Prev().Prev(); top.Contains(c) && len(out) < n; c = c.Prev().Prev() {
 			pair := netip.PrefixFrom(c, 31).Masked()
-			if !pair.Contains(gw) && !pair.Contains(p.Addr()) {
-				return c
+			used := pair.Contains(gw) || pair.Contains(p.Addr()) || pair.Addr() == top.Addr()
+			for x := pair.Addr(); pair.Contains(x); x = x.Next() {
+				used = used || strings.Contains(arp, "("+x.String()+")")
+			}
+			if !used {
+				out = append(out, c)
 			}
 		}
 	}
-	t.Fatalf("no network of %s holds the gateway %s", def.iface, gw)
-	return netip.Addr{}
+	if len(out) < n {
+		t.Fatalf("no %d unused addresses next to the gateway %s on %s", n, gw, def.iface)
+	}
+	return out
 }
 
 func (r routeInfo) gatewayAddr(t *testing.T) netip.Addr {
@@ -111,7 +130,8 @@ func TestDarwinServerStaysOutside(t *testing.T) {
 	if def.gateway == "" {
 		t.Fatalf("default route has no gateway: %+v", def)
 	}
-	onLink := unusedNeighbour(t, def)
+	spare := unusedNeighbours(t, def, 2)
+	onLink := spare[0]
 	d, err := Open("", 1400)
 	if err != nil {
 		t.Fatal(err)
@@ -159,7 +179,8 @@ func TestDarwinServerStaysOutside(t *testing.T) {
 
 	// Configure again with the pin in place: the existing host route is
 	// kept, not added a second time (which fails with "File exists").
-	set.Routes = append(set.Routes, netip.MustParsePrefix("198.18.0.0/15"))
+	// A tunnel route for exactly the server's address is left out.
+	set.Routes = append(set.Routes, netip.MustParsePrefix("198.18.0.0/15"), netip.PrefixFrom(keep, 32))
 	if err := d.Configure(set); err != nil {
 		t.Fatal(err)
 	}

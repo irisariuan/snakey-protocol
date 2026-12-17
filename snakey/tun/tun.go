@@ -40,6 +40,7 @@ type Device struct {
 	cmu     sync.Mutex
 	pmu     sync.Mutex              // serializes the routes that keep servers outside the tunnel
 	pins    map[netip.Addr]pinRoute // macOS: the routes it added for servers
+	closed  bool                    // set by Close, under pmu
 	cleanup map[string]func()
 
 	// What Configure applied last, so the next call can change it in
@@ -54,6 +55,13 @@ type Device struct {
 type pinRoute struct {
 	gateway, iface string
 	onLink         bool // a cloning route on the interface, not a host route
+}
+
+// dropCleanup forgets the undo for key, once the route is gone.
+func (d *Device) dropCleanup(key string) {
+	d.cmu.Lock()
+	defer d.cmu.Unlock()
+	delete(d.cleanup, key)
 }
 
 // addCleanup records how to undo a route outside the device, once per key.
@@ -182,12 +190,18 @@ func (d *Device) Write(b []byte) (int, error) {
 // Close removes the routes this device added outside itself and closes
 // the interface, which removes its own addresses and routes.
 func (d *Device) Close() error {
+	// pmu first, as when a pin is added: a Protect still running for a
+	// dial must not add a route after the cleanups ran.
+	d.pmu.Lock()
+	d.closed = true
+	d.pins = nil
 	d.cmu.Lock()
 	for _, undo := range d.cleanup {
 		undo()
 	}
 	d.cleanup = nil
 	d.cmu.Unlock()
+	d.pmu.Unlock()
 	return d.dev.Close()
 }
 

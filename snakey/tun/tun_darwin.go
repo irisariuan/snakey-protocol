@@ -35,6 +35,18 @@ func (d *Device) Configure(s Settings) error {
 		}
 	}
 	routes := splitDefault(append(append([]netip.Prefix(nil), s.Routes...), s.Block...))
+	// A tunnel route for exactly the server's address would be the same
+	// routing entry as its pin (for IPv6 "-net a/128" and "-host a" are
+	// one key and mask): leave it out, the server stays outside.
+	d.pmu.Lock()
+	routes = slices.DeleteFunc(routes, func(r netip.Prefix) bool {
+		if r.Bits() != r.Addr().BitLen() {
+			return false
+		}
+		_, pinned := d.pins[r.Addr()]
+		return pinned || r.Addr() == s.Keep.Unmap()
+	})
+	d.pmu.Unlock()
 	if covers(routes, s.Keep) {
 		// Pin the current route to the server before the tunnel's
 		// routes take over, or the tunnel would try to run inside
@@ -79,6 +91,9 @@ func (d *Device) pin(a netip.Addr) error {
 	a = a.Unmap()
 	d.pmu.Lock()
 	defer d.pmu.Unlock()
+	if d.closed {
+		return nil
+	}
 	cur, err := routeGet(a, a.String())
 	if err != nil {
 		return err
@@ -106,6 +121,9 @@ func (d *Device) Protect(a netip.Addr) error {
 	a = a.Unmap()
 	d.pmu.Lock()
 	defer d.pmu.Unlock()
+	if d.closed {
+		return nil
+	}
 	cur, err := routeGet(a, a.String())
 	if err != nil {
 		return err
@@ -118,15 +136,17 @@ func (d *Device) Protect(a netip.Addr) error {
 
 // pinOutsideLocked pins a outside the tunnel. d.pmu is held.
 func (d *Device) pinOutsideLocked(a netip.Addr) error {
-	// A route for a that leads into the tunnel (left from an older
-	// interface or added by hand) would beat the new one: remove it.
+	// A pin of ours that no longer keeps a outside goes first.
 	d.deletePinRoutes(a)
-	if ifname := d.onLinkIface(a); ifname != "" {
+	if ifname := d.onLinkIface(a); ifname != "" && a.Is4() {
 		// The tunnel's route is more specific than the network's own
 		// route. A host route with a gateway would send a's packets to
 		// the router (and the kernel refuses one whose gateway is a
 		// itself, xnu route.c rt_setgate): add a cloning on-link route
 		// instead, so the system resolves a's link address as usual.
+		// IPv4 only: for IPv6 that form is not tested, and an IPv6
+		// server is never the (link-local) gateway; it gets a host
+		// route through the default route below.
 		return d.addOnLinkPinLocked(a, ifname)
 	}
 	def, err := d.defaultRoute(a)
@@ -144,7 +164,10 @@ func (d *Device) onLinkIface(a netip.Addr) string {
 		return ""
 	}
 	for _, ifi := range ifs {
-		if ifi.Name == d.name || ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 {
+		// Point-to-point interfaces (this and other tunnels) have no
+		// neighbours to reach directly.
+		if ifi.Name == d.name || ifi.Flags&net.FlagUp == 0 ||
+			ifi.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
 			continue
 		}
 		addrs, err := ifi.Addrs()
@@ -164,18 +187,23 @@ func (d *Device) onLinkIface(a netip.Addr) string {
 	return ""
 }
 
-// deletePinRoutes removes a host route for a, and the on-link route this
-// device added for a, if any. A "-net a/32" delete is never sent for a
-// route the device did not add: it could be one of the tunnel's own
-// routes (a host route and a /32 network route are different entries,
-// xnu route.c rtrequest drops the netmask only for RTF_HOST). d.pmu is
-// held.
+// deletePinRoutes removes the route this device added for a, if any. It
+// never sends a delete for a route it did not add: the kernel deletes by
+// destination and mask alone, ignoring the gateway and interface (xnu
+// route.c rtrequest RTM_DELETE -> rnh_deladdr), so such a delete could
+// hit someone else's route. d.pmu is held.
 func (d *Device) deletePinRoutes(a netip.Addr) {
-	run("route", "-n", "delete", family(a), "-host", a.String())
-	if p, ok := d.pins[a]; ok && p.onLink {
+	p, ok := d.pins[a]
+	if !ok {
+		return
+	}
+	if p.onLink {
 		run("route", "-n", "delete", family(a), "-net", netip.PrefixFrom(a, a.BitLen()).String(), "-interface", p.iface)
+	} else {
+		run("route", "-n", "delete", family(a), "-host", a.String())
 	}
 	delete(d.pins, a)
+	d.dropCleanup(a.String())
 }
 
 // addPinLocked adds the host route for a through r and records how to
@@ -196,11 +224,9 @@ func (d *Device) addPinLocked(a netip.Addr, r routeInfo) error {
 	return nil
 }
 
-// addOnLinkPinLocked adds a cloning on-link route for a alone on ifname,
-// so the system resolves a's link address as for any neighbour (a plain
-// host route to the interface would not clone link-layer entries; an
-// earlier measurement in this project used the same form with -ifscope).
-// d.pmu is held.
+// addOnLinkPinLocked adds a cloning on-link route for a alone on ifname
+// (IPv4), so the system resolves a's link address as for any neighbour.
+// The root test checks that the route is used. d.pmu is held.
 func (d *Device) addOnLinkPinLocked(a netip.Addr, ifname string) error {
 	fam, host := family(a), netip.PrefixFrom(a, a.BitLen()).String()
 	if err := run("route", "-n", "add", fam, "-net", host, "-interface", ifname, "-cloning"); err != nil {

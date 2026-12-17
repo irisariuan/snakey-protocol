@@ -923,6 +923,11 @@ func (ss *serverSession) Close() error {
 			ss.sendControl(serverBye)
 		}
 		close(ss.done)
+		// No update gets a number once the session is off the list: a
+		// handshake that replaces it numbers its updates above its last
+		// one (Update checks done under upMu).
+		ss.upMu.Lock()
+		ss.upMu.Unlock() //nolint:staticcheck // a barrier, nothing to guard
 		ss.srv.remove(ss)
 	})
 	return nil
@@ -986,6 +991,14 @@ func (ss *serverSession) Update(p tunnel.Params) bool {
 		return false
 	}
 	ss.upMu.Lock()
+	select {
+	case <-ss.done:
+		// Closed meanwhile: a handshake replacing this session may
+		// already have read its last rev (see Close).
+		ss.upMu.Unlock()
+		return false
+	default:
+	}
 	ss.params.Store(p)
 	rev := ss.rev.Add(1)
 	ss.upMu.Unlock()

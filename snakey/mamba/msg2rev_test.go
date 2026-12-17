@@ -237,3 +237,15 @@ func TestReplacingSessionNumbersAbove(t *testing.T) {
 		t.Fatalf("replacing session numbers from %d, the old one reached %d", got, want)
 	}
 }
+
+// A closed session numbers no more updates.
+func TestClosedSessionNumbersNoUpdate(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	w.dial(t, nil)
+	ss := serverSessionOf(t, w)
+	rev := ss.rev.Load()
+	ss.Close()
+	if ss.Update(withDNS(ss.Params(), "10.99.0.53")) || ss.rev.Load() != rev {
+		t.Fatal("closed session took an update")
+	}
+}

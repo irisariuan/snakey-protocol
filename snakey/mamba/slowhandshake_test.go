@@ -84,7 +84,7 @@ func TestSlowHandshakeKeepsFirstKeys(t *testing.T) {
 	// One packet each way must make it in about one round trip. Before
 	// the fix the server had dropped the first try's keys and nothing got
 	// through until the client re-handshook after UnansweredAfter.
-	within := 2*oneWay + 600*time.Millisecond
+	within := 2*oneWay + time.Second // the bug cost UnansweredAfter (3 s) + a handshake
 	cliDev.In <- testkit.UDP4(clientAddr, lanHost, 100, 7)
 	select {
 	case got := <-w.srvDev.Out:

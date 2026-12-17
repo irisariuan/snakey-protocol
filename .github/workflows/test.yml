@@ -8,9 +8,12 @@ on:
 permissions:
   contents: read
 
+# Every job is kept under 7 minutes of run time (timeout-minutes: 7):
+# the slow end-to-end scripts run as jobs of their own, side by side.
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 7
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -34,15 +37,29 @@ jobs:
         run: |
           GOOS=linux GOARCH=arm64 go build ./...
           GOOS=darwin GOARCH=arm64 go build ./...
-      - name: End to end over real interfaces
+
+  # The end-to-end scripts over real interfaces, each on its own runner.
+  e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        script: [e2e.sh, pass-e2e.sh]
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: End to end over real interfaces (${{ matrix.script }})
         run: |
           go build -o /tmp/snakey ./cmd/snakey
-          sudo sh scripts/e2e.sh /tmp/snakey
-          sudo sh scripts/pass-e2e.sh /tmp/snakey
+          sudo sh scripts/${{ matrix.script }} /tmp/snakey
 
   # Windows and macOS have no batched UDP; Mamba falls back to one datagram
   # per call there (x/net implements no recvmsg/sendmsg on Windows).
   other-os:
+    timeout-minutes: 7
     strategy:
       matrix:
         os: [windows-latest, macos-latest]
@@ -68,6 +85,7 @@ jobs:
   # restarts it, kills it, and uninstalls it. The hosted runners run
   # systemd and launchd, and allow sudo without a password.
   service:
+    timeout-minutes: 7
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]

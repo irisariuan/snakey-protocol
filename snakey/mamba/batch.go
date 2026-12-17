@@ -131,7 +131,8 @@ func queueWait(in chan *[]byte, done chan struct{}, bp *[]byte, pt []byte) {
 
 // queue hands a decrypted packet to a session's reader, cutting off any
 // padding. It never blocks: a full queue drops the packet. It reports
-// whether the packet was dropped, so the caller can count it.
+// whether the packet was dropped (queue full, or not an IP packet, which
+// callers rule out first), so the caller can count it.
 func queue(in chan *[]byte, bp *[]byte, pt []byte) (dropped bool) {
 	l := ipLen(pt)
 	if l == 0 {

@@ -278,6 +278,14 @@ func (s *Server) handshake(c net.Conn, first []byte) bool {
 	}
 	s.mu.Unlock()
 
+	// No need to answer if the server closed meanwhile.
+	select {
+	case <-s.done:
+		ss.Close()
+		c.Close()
+		return true
+	default:
+	}
 	peerMac := newMacKey(pub)
 	c.SetWriteDeadline(time.Now().Add(handshakeTimeout))
 	_, err = c.Write(packHandshake(&peerMac, out))

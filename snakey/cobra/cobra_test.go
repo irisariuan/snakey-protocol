@@ -599,7 +599,9 @@ func TestCloseEndsHandshakeInFlight(t *testing.T) {
 		<-release
 	}
 	w.srv = w.listen(t, "127.0.0.1:0")
-	dialInBackground(t, w)
+	// One lane: a join still in flight at Close would sit in silent() and
+	// keep pending up for seconds.
+	dialInBackground(t, w, 1)
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
@@ -628,12 +630,14 @@ func TestCloseEndsHandshakeInFlight(t *testing.T) {
 
 // dialInBackground dials w's server without waiting, and keeps the client
 // session open until the test ends.
-func dialInBackground(t *testing.T, w *world) {
+func dialInBackground(t *testing.T, w *world, lanes int) {
 	got := make(chan tunnel.Session, 1)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	go func() {
 		defer cancel()
-		s, err := Dial(ctx, w.target(), &tunnel.Dialer{Shape: w.policy})
+		tg := w.target()
+		tg.Lanes = lanes
+		s, err := Dial(ctx, tg, &tunnel.Dialer{Shape: w.policy})
 		if err != nil {
 			s = nil
 		}

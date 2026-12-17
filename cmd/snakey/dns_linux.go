@@ -103,11 +103,11 @@ func restoreDNS(d *systemDNS, bk dnsBackup) error {
 // the interface's servers on revert. A resolv.conf snakey wrote has no
 // default to go back to: that is an error, and the file stays as it is.
 func restoreDefaultDNS(d *systemDNS) error {
-	if d.iface != "" {
-		if _, err := exec.LookPath("resolvectl"); err == nil {
-			if err := revertResolved(d.iface); err != nil {
-				return err
-			}
+	// Only where resolved serves the system (resolv.conf names its stub):
+	// resolvectl may be installed with resolved not running.
+	if d.iface != "" && usesResolved() {
+		if err := revertResolved(d.iface); err != nil {
+			return err
 		}
 	}
 	b, err := os.ReadFile(resolvConf)

@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -300,21 +301,61 @@ func TestDroppedPacketsDoNotFloodTheLog(t *testing.T) {
 			}
 		}
 	}
-	flood()
-	if got := lines(); len(got) != 1 {
-		t.Fatalf("%d log lines for %d dropped packets, want 1", len(got), 3*each)
-	}
-	// The interval is over: the next dropped packet gets a line with
-	// the count of those before it.
-	c.drops.mu.Lock()
-	c.drops.next = time.Time{}
-	c.drops.mu.Unlock()
+	// One line for each direction: what a local host makes the tunnel
+	// drop on the way out does not hide what the peer sends.
 	flood()
 	got := lines()
 	if len(got) != 2 {
-		t.Fatalf("%d log lines after the interval, want 2", len(got))
+		t.Fatalf("%d log lines for %d dropped packets, want 2 (one per direction)", len(got), 3*each)
 	}
-	if want := "and 1499 more dropped packets"; !strings.Contains(got[1], want) {
-		t.Fatalf("the second line does not count the packets before it: %q", got[1])
+	if !strings.Contains(got[0], "source address") || !strings.Contains(got[1], "can't be proxied") {
+		t.Fatalf("the lines are not one per direction: %q", got)
+	}
+	// The interval is over: the next dropped packet of each direction
+	// gets a line with the count of those before it.
+	c.dropsIn.next.Store(0)
+	c.dropsOut.next.Store(0)
+	flood()
+	got = lines()
+	if len(got) != 4 {
+		t.Fatalf("%d log lines after the interval, want 4", len(got))
+	}
+	if want := "and 999 more packets dropped"; !strings.Contains(got[2], want) {
+		t.Fatalf("the line does not count the packets before it: %q", got[2])
+	}
+	if want := "and 499 more packets dropped"; !strings.Contains(got[3], want) {
+		t.Fatalf("the line does not count the packets before it: %q", got[3])
+	}
+}
+
+// Many goroutines dropping at once: every packet is counted once, as a
+// line or in a line's count, and a packet without a line costs no memory.
+func TestDropLogCountsEveryPacket(t *testing.T) {
+	var d dropLog
+	const workers, each = 8, 20000
+	var lines, counted atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for i := range each {
+				if i == each/2 {
+					d.next.Store(0) // the interval is over
+				}
+				if skipped, ok := d.take(); ok {
+					lines.Add(1)
+					counted.Add(skipped)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if got := lines.Load() + counted.Load() + d.skipped.Load(); got != workers*each {
+		t.Fatalf("%d of %d dropped packets were counted", got, workers*each)
+	}
+	if lines.Load() < 1 || lines.Load() > workers+1 {
+		t.Fatalf("%d lines, want between 1 and %d", lines.Load(), workers+1)
+	}
+	if n := testing.AllocsPerRun(100, func() { d.take() }); n != 0 {
+		t.Fatalf("a dropped packet without a line allocates %v times", n)
 	}
 }

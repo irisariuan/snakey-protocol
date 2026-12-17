@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/irisariuan/snakey-protocol/third_party/connect-ip-go/qlog"
@@ -81,7 +82,8 @@ type streamWrite struct {
 type Conn struct {
 	str         http3Stream
 	closeConn   func() error
-	drops       dropLog // SNAKEY PATCH
+	dropsIn     dropLog // SNAKEY PATCH: packets from the peer
+	dropsOut    dropLog // SNAKEY PATCH: packets to the peer
 	writeNotify chan struct{}
 	writeDone   chan error
 
@@ -108,37 +110,45 @@ type Conn struct {
 }
 
 // dropLogInterval is the least time between two log lines of one Conn
-// about dropped packets.
+// about packets dropped in one direction.
 const dropLogInterval = 10 * time.Second
 
-// dropLog writes the log lines about dropped packets, one per
-// dropLogInterval at most. SNAKEY PATCH: stock connect-ip-go writes a
-// line for every dropped packet. The peer decides how many packets are
-// dropped on the way in, and any host that can send packets towards the
-// tunnel decides it on the way out (a packet with a hop limit of 1 is
-// enough), so either could fill the log, and a log on a router's flash
-// with it.
+// dropLogStart is the time that a dropLog counts from.
+var dropLogStart = time.Now()
+
+// dropLog limits the log lines about dropped packets to one per
+// dropLogInterval. SNAKEY PATCH: stock connect-ip-go writes a line for
+// every dropped packet. The peer decides how many packets are dropped on
+// the way in, and any host that can send packets towards the tunnel
+// decides it on the way out (a packet with a hop limit of 1 is enough),
+// so either could fill the log, and a log on a router's flash with it.
+//
+// A Conn has one for each direction, so that packets dropped on the way
+// out (a local host's doing) cannot hide what the peer sends. A dropped
+// packet that gets no line costs one look at the clock and one counter:
+// the reading and the writing goroutines share no lock here.
 type dropLog struct {
-	mu      sync.Mutex
-	next    time.Time // no line before this time
-	skipped int       // packets dropped without a line since the last one
+	next    atomic.Int64 // no line before this time, in ns since dropLogStart
+	skipped atomic.Int64 // packets dropped without a line since the last one
 }
 
-func (d *dropLog) printf(format string, args ...any) {
-	d.mu.Lock()
-	now := time.Now()
-	if now.Before(d.next) {
-		d.skipped++
-		d.mu.Unlock()
-		return
+// take counts one dropped packet. It reports whether the packet gets a
+// log line, and if so how many packets went without one since the last.
+func (d *dropLog) take() (skipped int64, ok bool) {
+	now := int64(time.Since(dropLogStart))
+	next := d.next.Load()
+	if now < next || !d.next.CompareAndSwap(next, now+int64(dropLogInterval)) {
+		d.skipped.Add(1)
+		return 0, false
 	}
-	skipped := d.skipped
-	d.skipped = 0
-	d.next = now.Add(dropLogInterval)
-	d.mu.Unlock()
+	return d.skipped.Swap(0), true
+}
+
+// logDrop writes the line of a dropped packet that take let through.
+func logDrop(skipped int64, format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	if skipped > 0 {
-		msg += fmt.Sprintf(" (and %d more dropped packets since the last such line)", skipped)
+		msg += fmt.Sprintf(" (and %d more packets dropped in this direction since the last such line)", skipped)
 	}
 	log.Print(msg)
 }
@@ -655,7 +665,9 @@ start:
 		goto start
 	}
 	if err := c.handleIncomingProxiedPacket(data[n:]); err != nil {
-		c.drops.printf("dropping proxied packet: %s", err)
+		if skipped, ok := c.dropsIn.take(); ok {
+			logDrop(skipped, "dropping proxied packet: %s", err)
+		}
 		goto start
 	}
 	return copy(b, data[n:]), nil
@@ -698,7 +710,9 @@ func (c *Conn) ReadPackets(bufs [][]byte, sizes []int) (int, error) {
 			continue
 		}
 		if err := c.handleIncomingProxiedPacket(data[n:]); err != nil {
-			c.drops.printf("dropping proxied packet: %s", err)
+			if skipped, ok := c.dropsIn.take(); ok {
+				logDrop(skipped, "dropping proxied packet: %s", err)
+			}
 			continue
 		}
 		sizes[count] = copy(bufs[count], data[n:])
@@ -794,7 +808,9 @@ func (c *Conn) WritePacket(b []byte) (icmp []byte, err error) {
 
 	data, qlogPacket, err := c.composeDatagram(b)
 	if err != nil {
-		c.drops.printf("dropping proxied packet (%d bytes) that can't be proxied: %s", len(b), err)
+		if skipped, ok := c.dropsOut.take(); ok {
+			logDrop(skipped, "dropping proxied packet (%d bytes) that can't be proxied: %s", len(b), err)
+		}
 		return nil, nil
 	}
 	if err := c.str.SendDatagram(data); err != nil {

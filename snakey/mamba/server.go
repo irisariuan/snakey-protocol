@@ -352,6 +352,11 @@ func (s *Server) roamCandidates(pkt []byte, from netip.AddrPort, best *[roamTrie
 		if p := ss.pend.Load(); p != nil {
 			next, alt = p.next, p.alt
 		}
+		// A client may send its tries from two addresses (its network
+		// changed in between) and finish with either answer: both
+		// tries' unused keys count as from here if either came from
+		// here.
+		hsFrom := (next != nil && next.from == from) || (alt != nil && alt.from == from)
 		for _, k := range [...]*keys{next, alt, ss.cur.Load(), ss.old.Load()} {
 			if k == nil {
 				continue
@@ -360,7 +365,7 @@ func (s *Server) roamCandidates(pkt []byte, from netip.AddrPort, best *[roamTrie
 			if !ok {
 				continue
 			}
-			if !k.window.any && k.from == from {
+			if !k.window.any && (k.from == from || hsFrom && (k == next || k == alt)) {
 				// Unused keys of a handshake from this very address.
 				// Only a holder of a device key can make such keys,
 				// so nobody else can win this way.

@@ -75,11 +75,14 @@ func (d *systemDNS) restore() error {
 		return err
 	}
 	var bk dnsBackup
-	if err := json.Unmarshal(b, &bk); err != nil {
-		os.Remove(d.backup)
-		return err
-	}
-	if err := restoreDNS(d, bk); err != nil {
+	if perr := json.Unmarshal(b, &bk); perr != nil {
+		// What to put back is lost. Put the system's default in place
+		// where there is one; the file stays until that worked, so the
+		// next try does not take a missing file for "nothing changed".
+		if err := restoreDefaultDNS(d); err != nil {
+			return fmt.Errorf("the DNS backup %s cannot be read (%v), and the system's default DNS could not be put back: %w", d.backup, perr, err)
+		}
+	} else if err := restoreDNS(d, bk); err != nil {
 		return err
 	}
 	d.now = nil

@@ -8,6 +8,9 @@ import (
 	"strings"
 )
 
+// resolvConfHeader starts a resolv.conf that snakey wrote.
+const resolvConfHeader = "# Written by snakey while its tunnel is up; the old file comes back when it stops.\n"
+
 // resolvConf is a variable so tests can point it elsewhere.
 var resolvConf = "/etc/resolv.conf"
 
@@ -72,7 +75,7 @@ func setDNS(d *systemDNS, servers []netip.Addr) error {
 		return err
 	}
 	var b strings.Builder
-	b.WriteString("# Written by snakey while its tunnel is up; the old file comes back when it stops.\n")
+	b.WriteString(resolvConfHeader)
 	for _, s := range servers {
 		fmt.Fprintf(&b, "nameserver %s\n", s)
 	}
@@ -89,4 +92,23 @@ func restoreDNS(d *systemDNS, bk dnsBackup) error {
 		return os.WriteFile(resolvConf, []byte(bk.ResolvConf), 0o644)
 	}
 	return fmt.Errorf("unknown DNS backup method %q", bk.Method)
+}
+
+// restoreDefaultDNS is for a backup that cannot be read. resolved forgets
+// the interface's servers on revert. A resolv.conf snakey wrote has no
+// default to go back to: that is an error, and the file stays as it is.
+func restoreDefaultDNS(d *systemDNS) error {
+	if d.iface != "" {
+		if _, err := exec.LookPath("resolvectl"); err == nil {
+			command("resolvectl", "revert", d.iface)
+		}
+	}
+	b, err := os.ReadFile(resolvConf)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if strings.HasPrefix(string(b), resolvConfHeader) {
+		return fmt.Errorf("%s still names the server's DNS and its old content is lost: restore it by hand (or let the network manager rewrite it)", resolvConf)
+	}
+	return nil
 }

@@ -57,3 +57,42 @@ func TestResolvConfSwitchAndRestore(t *testing.T) {
 		t.Fatalf("restore with nothing to restore: %v", err)
 	}
 }
+
+// A backup that cannot be read used to be deleted, and the next restore
+// then found no backup and reported success while resolv.conf still named
+// the server's DNS. Now the backup stays and every restore says it failed
+// until resolv.conf is no longer snakey's.
+func TestCorruptBackupIsNotRestoredSilently(t *testing.T) {
+	dir := t.TempDir()
+	old := resolvConf
+	resolvConf = filepath.Join(dir, "resolv.conf")
+	t.Cleanup(func() { resolvConf = old })
+	os.WriteFile(resolvConf, []byte("nameserver 192.168.1.1\n"), 0o644)
+	d := &systemDNS{backup: filepath.Join(dir, "backup.json")} // no iface: resolvectl is not run
+	if err := d.set([]netip.Addr{netip.MustParseAddr("10.99.0.1")}); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(d.backup, []byte("{not json"), 0o600)
+	for i := range 2 {
+		if err := d.restore(); err == nil {
+			t.Fatalf("restore %d reported success with resolv.conf still on the server's DNS", i+1)
+		}
+		if d.nowOrNil() == nil {
+			t.Fatalf("restore %d forgot that the server's DNS is in place", i+1)
+		}
+		if _, err := os.Stat(d.backup); err != nil {
+			t.Fatalf("restore %d removed the backup: %v", i+1, err)
+		}
+	}
+	// Someone (or the network manager) rewrote resolv.conf: done.
+	os.WriteFile(resolvConf, []byte("nameserver 192.168.1.1\n"), 0o644)
+	if err := d.restore(); err != nil {
+		t.Fatal(err)
+	}
+	if d.nowOrNil() != nil {
+		t.Fatal("the server's DNS is still counted as in place")
+	}
+	if _, err := os.Stat(d.backup); !os.IsNotExist(err) {
+		t.Fatal("the unreadable backup was left once restoring worked")
+	}
+}

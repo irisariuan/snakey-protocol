@@ -12,3 +12,5 @@ func setDNS(*systemDNS, []netip.Addr) error {
 }
 
 func restoreDNS(*systemDNS, dnsBackup) error { return nil }
+
+func restoreDefaultDNS(*systemDNS) error { return nil }

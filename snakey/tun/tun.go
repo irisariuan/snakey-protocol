@@ -78,15 +78,6 @@ func (d *Device) addCleanup(key string, undo func()) {
 	d.cleanup[key] = undo
 }
 
-// hasCleanup reports whether a route outside the device was recorded
-// under key, and so is in place.
-func (d *Device) hasCleanup(key string) bool {
-	d.cmu.Lock()
-	defer d.cmu.Unlock()
-	_, ok := d.cleanup[key]
-	return ok
-}
-
 // keepTried records, when Configure fails part way, what it had already
 // put in place on top of what the device had, so that a later Configure
 // neither adds it twice nor leaves it behind.

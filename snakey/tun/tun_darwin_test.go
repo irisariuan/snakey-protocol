@@ -331,6 +331,17 @@ func TestDarwinAddressesChange(t *testing.T) {
 	// A tunnel route (benchmarking range, unused) to check the source
 	// address the system picks for it. A UDP connect sends nothing.
 	route := netip.MustParsePrefix("198.18.0.0/15")
+	// An address shorter than a host prefix adds its network to the
+	// routes, but never into the caller's array.
+	backing := make([]netip.Prefix, 1, 4)
+	backing[0] = route
+	given := Settings{MTU: 1400, Addresses: []netip.Prefix{pp("10.98.0.2/24")}, Routes: backing}
+	if err := d.Configure(given); err != nil {
+		t.Fatal(err)
+	}
+	if extra := backing[:2][1]; extra.IsValid() {
+		t.Fatalf("Configure wrote %s into the caller's route array", extra)
+	}
 	for i, st := range steps {
 		if err := d.Configure(Settings{MTU: 1400, Addresses: st.addrs, Routes: []netip.Prefix{route}}); err != nil {
 			t.Fatalf("step %d: %v", i, err)

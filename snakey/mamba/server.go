@@ -497,16 +497,17 @@ type serverSession struct {
 	hsAt        atomic.Int64
 	noBye       atomic.Bool // the client said goodbye: none needed back
 
-	to       atomic.Pointer[netip.AddrPort]
-	src      atomic.Pointer[local] // address the client sends to
-	sock     atomic.Pointer[udpSock]
-	pend     atomic.Pointer[pendingKeys] // nil once the client confirmed
-	cur, old atomic.Pointer[keys]
-	sent     atomic.Uint64
-	lastSend atomic.Int64
-	lastRecv atomic.Int64
-	cls      *passthru.Classifier // nil unless passthrough is on
-	peerRx   atomic.Bool          // the client understands passthrough
+	to        atomic.Pointer[netip.AddrPort]
+	src       atomic.Pointer[local] // address the client sends to
+	sock      atomic.Pointer[udpSock]
+	pend      atomic.Pointer[pendingKeys] // nil once the client confirmed
+	promoteMu sync.Mutex                  // see promote
+	cur, old  atomic.Pointer[keys]
+	sent      atomic.Uint64
+	lastSend  atomic.Int64
+	lastRecv  atomic.Int64
+	cls       *passthru.Classifier // nil unless passthrough is on
+	peerRx    atomic.Bool          // the client understands passthrough
 
 	in        chan *[]byte
 	done      chan struct{}
@@ -591,11 +592,34 @@ func (ss *serverSession) receive(pkt []byte) bool {
 // tries) the client has them, so the server switches to them too. The
 // other try's keys are dropped: the client never uses them.
 func (ss *serverSession) accepted(k *keys, now int64) {
-	if p := ss.pend.Load(); p != nil && (k == p.next || k == p.alt) && ss.pend.CompareAndSwap(p, nil) {
-		ss.old.Store(ss.cur.Load())
-		ss.cur.Store(k)
+	if p := ss.pend.Load(); p != nil && (k == p.next || k == p.alt) {
+		ss.promote(p, k)
 	}
 	ss.lastRecv.Store(now)
+}
+
+// promote makes k the keys to send with and clears p. cur is stored
+// before pend is cleared, and senders read pend before cur (see
+// sendKeys): a sender that finds pend cleared then finds cur. In any
+// other order one in between could find neither and drop a new
+// session's packet. The lock lets only one packet
+// promote (packets read by several sockets' goroutines can race here);
+// it is taken once per handshake, not per packet.
+func (ss *serverSession) promote(p *pendingKeys, k *keys) {
+	ss.promoteMu.Lock()
+	defer ss.promoteMu.Unlock()
+	if ss.pend.Load() != p {
+		// Another packet promoted, or a new handshake replaced p (if k
+		// is still pending there, the next packet under k promotes).
+		return
+	}
+	if cur := ss.cur.Load(); cur != k {
+		ss.old.Store(cur)
+		ss.cur.Store(k)
+	}
+	// Fails only if a handshake replaced p just now. k stays current
+	// then, which is right: the client showed it has k.
+	ss.pend.CompareAndSwap(p, nil)
 }
 
 // keepalive answers a client's packet with an empty one if the server has
@@ -677,11 +701,15 @@ func (ss *serverSession) sendControl(msg []byte) {
 // goes out under both (alt's copy first), and the client opens the copy
 // under its keys and drops the other. It stops at the client's first
 // packet.
+//
+// pend is read before cur, and promote stores cur before it clears pend,
+// so a sender racing a promotion finds at least one of them.
 func (ss *serverSession) sendKeys() (k, alt *keys) {
+	p := ss.pend.Load()
 	if k := ss.cur.Load(); k != nil {
 		return k, nil
 	}
-	if p := ss.pend.Load(); p != nil {
+	if p != nil {
 		return p.next, p.alt
 	}
 	return nil, nil

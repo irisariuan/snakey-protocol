@@ -110,7 +110,11 @@ func (d *Device) Configure(s Settings) error {
 		}
 		src := s.Addresses[i].Addr().String()
 		for _, r := range routes {
-			if r.Addr().Is4() == is4 {
+			// An IPv6 /128 is sent without a mask (route.c
+			// inet6_makenetandmask), so a change would hit the
+			// longest match instead: leave those with the old
+			// source address; they still lead into the tunnel.
+			if r.Addr().Is4() == is4 && (is4 || r.Bits() < 128) {
 				run("route", "-n", "change", family(r.Addr()), "-net", r.String(), "-interface", d.name, "-ifa", src)
 			}
 		}

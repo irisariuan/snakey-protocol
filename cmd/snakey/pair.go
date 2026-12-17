@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -46,8 +47,23 @@ func sayIcons(w *wizard, icons [pair.IconCount]int) {
 	w.say("")
 }
 
-// pairListen is where "snakey device pair" listens; tests change it.
-var pairListen = ":" + strconv.Itoa(pair.Port)
+// pairListen opens the port "snakey device pair" waits on. Tests swap it
+// for a listener they already hold, so no other code can take the port
+// between picking it and the server using it.
+var pairListen = func() (net.Listener, error) {
+	return net.Listen("tcp", ":"+strconv.Itoa(pair.Port))
+}
+
+// pairAnnounce answers nearby devices' mDNS queries for this server until
+// closed. Tests swap it so go test never answers on the real network with
+// the machine's name.
+var pairAnnounce = func(name string, port int) (io.Closer, error) {
+	a, err := pair.Announce(name, port)
+	if err != nil {
+		return nil, err // not a typed nil inside the interface
+	}
+	return a, nil
+}
 
 // pair runs "snakey device pair": wait for one device, show the icons, and
 // on a match on both sides add it and hand it the invite.
@@ -61,9 +77,9 @@ func (d *deviceCmd) pair(name string) error {
 			return err
 		}
 	}
-	ln, err := net.Listen("tcp", pairListen)
+	ln, err := pairListen()
 	if err != nil {
-		return fmt.Errorf("cannot wait for a device on %s: %w", pairListen, err)
+		return fmt.Errorf("cannot wait for a device on TCP port %d: %w", pair.Port, err)
 	}
 	defer ln.Close()
 	port := ln.Addr().(*net.TCPAddr).Port
@@ -73,7 +89,7 @@ func (d *deviceCmd) pair(name string) error {
 	if host == "" {
 		host = "snakey server"
 	}
-	if a, err := pair.Announce(host, port); err == nil {
+	if a, err := pairAnnounce(host, port); err == nil {
 		defer a.Close()
 	} else {
 		d.w.say("(Devices on this network cannot list this server: %v. They can still type an address.)", err)

@@ -2,13 +2,13 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"net"
 	"net/netip"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/irisariuan/snakey-protocol/snakey/pair"
 )
@@ -29,31 +29,48 @@ func setupTestServer(t *testing.T) string {
 	return sdir
 }
 
+// fakeAnnouncer stands in for the mDNS responder in tests.
+type fakeAnnouncer struct{}
+
+func (fakeAnnouncer) Close() error { return nil }
+
+// Every test in this package runs with a fake announcer, so go test never
+// answers mDNS queries on the machine's network with its hostname.
+func init() {
+	pairAnnounce = func(string, int) (io.Closer, error) { return fakeAnnouncer{}, nil }
+}
+
 var iconsRE = regexp.MustCompile(`(?m)^    (\S.* · .*)$`)
 
-func freePort(t *testing.T) string {
+// heldListener opens a listener on a free loopback port and makes
+// "snakey device pair" use it. The port is taken before the server starts,
+// so a device can dial it at once (the kernel queues the connection until
+// the server accepts) and nothing has to wait or probe for the server.
+func heldListener(t *testing.T) string {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	t.Cleanup(func() { ln.Close() })
+	old := pairListen
+	pairListen = func() (net.Listener, error) { return ln, nil }
+	t.Cleanup(func() { pairListen = old })
 	return ln.Addr().String()
 }
 
 func TestPairByIcons(t *testing.T) {
 	sdir := setupTestServer(t)
-	addr := freePort(t)
-	old, oldBrowse := pairListen, nearbyBrowse
-	pairListen = addr
+	addr := heldListener(t)
+	oldBrowse := nearbyBrowse
 	nearbyBrowse = func() []pair.Found {
 		return []pair.Found{{Name: "test server", Addr: netip.MustParseAddrPort(addr)}}
 	}
-	defer func() { pairListen, nearbyBrowse = old, oldBrowse }()
+	defer func() { nearbyBrowse = oldBrowse }()
 
 	var sout, cout bytes.Buffer
 	srvDone := make(chan error, 1)
 	go func() { srvDone <- runDevice(answers("y"), &sout, "pair", sdir, "") }()
-	waitListen(t, addr)
 
 	cdir := filepath.Join(t.TempDir(), "cli")
 	err := runClientSetup(answers(
@@ -91,16 +108,14 @@ func TestPairByIcons(t *testing.T) {
 
 func TestPairRefusedWhenServerSaysNo(t *testing.T) {
 	sdir := setupTestServer(t)
-	addr := freePort(t)
-	old, oldBrowse := pairListen, nearbyBrowse
-	pairListen = addr
+	addr := heldListener(t)
+	oldBrowse := nearbyBrowse
 	nearbyBrowse = func() []pair.Found { return nil }
-	defer func() { pairListen, nearbyBrowse = old, oldBrowse }()
+	defer func() { nearbyBrowse = oldBrowse }()
 
 	var sout, cout bytes.Buffer
 	srvDone := make(chan error, 1)
 	go func() { srvDone <- runDevice(answers("n"), &sout, "pair", sdir, "") }()
-	waitListen(t, addr)
 	cdir := filepath.Join(t.TempDir(), "cli")
 	err := runClientSetup(answers("tv", "", pairPrefix+addr, "y"), &cout, cdir)
 	srvErr := <-srvDone
@@ -110,19 +125,6 @@ func TestPairRefusedWhenServerSaysNo(t *testing.T) {
 	if len(loadServer(t, sdir).Devices) != 0 {
 		t.Fatal("the server added the device after a no")
 	}
-}
-
-func waitListen(t *testing.T, addr string) {
-	t.Helper()
-	for i := 0; i < 500; i++ {
-		if ln, err := net.Listen("tcp", addr); err == nil {
-			ln.Close() // not yet taken by the server
-		} else {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("the server never listened")
 }
 
 func TestPairTargets(t *testing.T) {

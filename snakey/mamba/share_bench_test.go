@@ -3,6 +3,7 @@ package mamba
 import (
 	"crypto/rand"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -67,6 +68,9 @@ func BenchmarkBothWays(b *testing.B) {
 					out = a.seal(out[:0], atomic.AddUint64(&a.sendCtr, 1)-1, pts[i&(ring-1)])
 				}
 			}()
+			// Stops the sender also when b.Fatal ends the benchmark early.
+			finish := sync.OnceFunc(func() { close(stop); <-done })
+			defer finish()
 			runtime.LockOSThread()
 			defer runtime.UnlockOSThread()
 			out := make([]byte, 0, 2048)
@@ -84,8 +88,7 @@ func BenchmarkBothWays(b *testing.B) {
 				}
 			}
 			b.StopTimer()
-			close(stop)
-			<-done
+			finish()
 			b.ReportMetric(float64(sent.Load())/b.Elapsed().Seconds()/1e6, "Msent/s")
 		})
 	}
@@ -125,6 +128,9 @@ func BenchmarkBothWaysBatch(b *testing.B) {
 					}
 				}
 			}()
+			// Stops the sender also when b.Fatal ends the benchmark early.
+			finish := sync.OnceFunc(func() { close(stop); <-done })
+			defer finish()
 			slots := make([]rxSlot, batch)
 			for i := 0; b.Loop(); i++ {
 				j := (i * batch) & (ring - 1)
@@ -145,8 +151,7 @@ func BenchmarkBothWaysBatch(b *testing.B) {
 				}
 			}
 			b.StopTimer()
-			close(stop)
-			<-done
+			finish()
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/batch, "ns/pkt")
 			b.ReportMetric(float64(sent.Load())/b.Elapsed().Seconds()/1e6, "Msent/s")
 		})

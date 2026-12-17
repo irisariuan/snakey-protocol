@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -813,5 +814,48 @@ func TestWSBatchReadLargeFrame(t *testing.T) {
 	}
 	if !bytes.Equal(got[0], p1) || !bytes.Equal(got[1], p2) {
 		t.Fatalf("packets around the large frame differ: %d and %d bytes", len(got[0]), len(got[1]))
+	}
+}
+
+// A session that ends itself because the server's parameters changed
+// gives that reason on writes too, not only reads: tunnel.Pump reports
+// whichever side fails first, and a caller that sees only a closed
+// connection would not fetch the new parameters. A plain Close does not
+// turn into a params change.
+func TestEndedSessionGivesReasonOnWrites(t *testing.T) {
+	w, s := rawWriterAndSession(t)
+	s.params.Store(tunnel.Params{
+		MTU:       tunnel.DefaultMTU,
+		Addresses: []netip.Prefix{netip.MustParsePrefix("10.99.0.2/32")},
+	})
+	body, err := json.Marshal(toWire(tunnel.Params{
+		MTU:       tunnel.DefaultMTU,
+		Addresses: []netip.Prefix{netip.MustParsePrefix("10.99.0.3/32")},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := appendFrame(nil, frameUpdate, body, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(frame); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReadPacket(make([]byte, tunnel.MaxMTU)); !errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Fatalf("read: %v, want ErrParamsChanged", err)
+	}
+	pkt := testkit.UDP4(clientAddr, lanHost, 100, 1)
+	if _, err := s.WritePacket(pkt); !errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Errorf("WritePacket: %v, want ErrParamsChanged", err)
+	}
+	if err := s.WritePackets([][]byte{pkt}); !errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Errorf("WritePackets: %v, want ErrParamsChanged", err)
+	}
+
+	_, plain := rawWriterAndSession(t)
+	plain.Close()
+	if _, err := plain.WritePacket(pkt); err == nil || errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Errorf("closed WritePacket: %v, want the connection's error", err)
 	}
 }

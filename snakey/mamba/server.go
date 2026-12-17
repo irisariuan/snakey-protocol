@@ -52,9 +52,10 @@ type Server struct {
 	byKey  map[Key]*serverSession
 	lastTS map[Key]uint64 // newest message 1 timestamp per device
 
-	dropped atomic.Uint64
-	done    chan struct{}
-	once    sync.Once
+	dropped  atomic.Uint64
+	done     chan struct{}
+	once     sync.Once
+	closeErr error // what the first Close returned
 }
 
 // Listen starts a Mamba server on a UDP address.
@@ -142,15 +143,19 @@ func (s *Server) Offload() (tx, rx bool) { return s.socks[0].offloading() }
 // Dropped counts packets the server threw away without answering.
 func (s *Server) Dropped() uint64 { return s.dropped.Load() }
 
-// Close stops the server and ends its sessions.
+// Close stops the server and ends its sessions. The sessions end first,
+// while the sockets are still open, so each can tell its client (a
+// client that takes updates then connects again at once).
+// Every call waits for the first to finish and returns its result.
 func (s *Server) Close() error {
-	s.once.Do(func() { close(s.done) })
-	var err error
-	for _, sock := range s.socks {
-		if e := sock.conn.Close(); e != nil {
-			err = e
-		}
-	}
+	s.once.Do(func() { s.closeErr = s.shutdown() })
+	return s.closeErr
+}
+
+func (s *Server) shutdown() error {
+	close(s.done)
+	// No handshake goes on once done is closed (handshake checks it
+	// under mu), so this list has every session.
 	s.mu.Lock()
 	all := make([]*serverSession, 0, len(s.byKey))
 	for _, ss := range s.byKey {
@@ -160,7 +165,26 @@ func (s *Server) Close() error {
 	for _, ss := range all {
 		ss.Close()
 	}
+	var err error
+	for _, sock := range s.socks {
+		if e := sock.conn.Close(); e != nil {
+			err = e
+		}
+	}
 	return err
+}
+
+// closing reports whether Close has begun. handshake checks it each time
+// it takes mu: Close may already have listed the sessions it ends, so no
+// handshake goes on (a new session would never be ended, a renewed one
+// would race with the session's goodbye).
+func (s *Server) closing() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) readLoop(sock *udpSock) {
@@ -319,6 +343,10 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	out = peerMac.seal(out)
 
 	s.mu.Lock()
+	if s.closing() {
+		s.mu.Unlock()
+		return
+	}
 	ss := s.byKey[pub]
 	if ss != nil && (ss.dev != dev || !tunnel.SameNetwork(ss.Params(), p)) {
 		// The device's address or MTU changed (or the key now belongs to
@@ -330,6 +358,10 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		s.mu.Unlock()
 		old.Close()
 		s.mu.Lock()
+		if s.closing() {
+			s.mu.Unlock()
+			return
+		}
 		if cur := s.byKey[pub]; cur != nil && cur != old {
 			ss = cur
 		}

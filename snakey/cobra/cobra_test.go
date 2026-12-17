@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/netip"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -699,7 +698,10 @@ func dialInBackground(t *testing.T, w *world, lanes int) {
 func TestCloseEndsConnectionsBeingServed(t *testing.T) {
 	w := newWorld(t, shape.Off)
 	var conns []net.Conn
-	for _, junk := range [][]byte{bytes.Repeat([]byte{0x16}, 600), {0x16}} { // silent(), and mid-read
+	// The first is long enough that any length the server decodes from it
+	// is all there, so it always ends in silent(); the second leaves the
+	// server waiting for the rest of a join token.
+	for _, junk := range [][]byte{bytes.Repeat([]byte{0x16}, 34+maxHandshake+64), {0x16}} {
 		c, err := net.Dial("tcp", w.srv.Addr().String())
 		if err != nil {
 			t.Fatal(err)
@@ -713,8 +715,11 @@ func TestCloseEndsConnectionsBeingServed(t *testing.T) {
 	w.srv.Close()
 	for i, c := range conns {
 		c.SetReadDeadline(time.Now().Add(2 * time.Second))
-		if _, err := c.Read(make([]byte, 64)); err != io.EOF && !errors.Is(err, syscall.ECONNRESET) {
-			t.Fatalf("connection %d: read = %v, want it closed by Close", i, err)
+		// EOF, or a reset where the server closed with bytes unread.
+		n, err := c.Read(make([]byte, 64))
+		var ne net.Error
+		if n > 0 || err == nil || (errors.As(err, &ne) && ne.Timeout()) {
+			t.Fatalf("connection %d: read = %d, %v; want it closed by Close", i, n, err)
 		}
 	}
 	waitFor(t, "pending to drain", func() bool { return len(w.srv.pending) == 0 })

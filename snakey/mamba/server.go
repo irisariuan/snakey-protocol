@@ -977,10 +977,11 @@ func (ss *serverSession) control(k *keys, pt []byte) bool {
 // confirm within UpdateTries seconds is cut off (it then runs a new
 // handshake, whose message 2 carries the new parameters).
 //
-// Within noticeWait of a handshake, a client that has not yet said it
-// takes updates may still be about to: its notice is one round trip
-// behind message 2. The update then waits for the notice, and the session
-// is cut only if none comes within noticeWait.
+// Within noticeWait of the session starting or taking new keys (see
+// promote), a client that has not yet said it takes updates may still be
+// about to: its notice comes with its first packets under those keys. The
+// update then waits for the notice, and the session is cut only if none
+// comes within noticeWait.
 func (ss *serverSession) Update(p tunnel.Params) bool {
 	if !tunnel.SameNetwork(ss.params.Load(), p) {
 		return false
@@ -1016,8 +1017,9 @@ func (ss *serverSession) Update(p tunnel.Params) bool {
 	return true
 }
 
-// awaitingNotice reports whether the last handshake is recent enough that
-// the client's notice that it takes updates may still come.
+// awaitingNotice reports whether the session started or took new keys
+// recently enough that the client's notice that it takes updates may
+// still come.
 func (ss *serverSession) awaitingNotice() bool {
 	return sinceMono(ss.hsAt.Load()) < noticeWait
 }
@@ -1038,9 +1040,9 @@ func (ss *serverSession) sendUpdate(rev uint64, msg []byte) {
 		case <-wait.C:
 		}
 		// A handshake in the meantime may have carried the new
-		// parameters (done once the client took its keys), or opened a
-		// new wait for the notice: its message 2 is one round trip
-		// from that, so the wait starts over from it.
+		// parameters (done once the client took its keys), and the
+		// client taking new keys opens a new wait for the notice, so
+		// the wait starts over from that.
 		if done() {
 			return
 		}

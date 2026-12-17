@@ -946,6 +946,57 @@ func TestEndedSessionGivesReasonOnWrites(t *testing.T) {
 	}
 }
 
+// TestDialRefusesRedirects checks that the client never follows a redirect
+// from the WebSocket URL, like a browser's WebSocket (WHATWG WebSockets:
+// the handshake request's redirect mode is "error"). A redirect from wss://
+// to ws:// would drop the outer TLS, and one to another host would send the
+// handshake where the user did not point it.
+func TestDialRefusesRedirects(t *testing.T) {
+	w := newWorld(t, shape.Policy{})
+	var hits atomic.Int32
+	plain := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(rw, "no", http.StatusNotFound)
+	}))
+	defer plain.Close()
+	redirect := func(to string) http.Handler {
+		return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			http.Redirect(rw, r, to, http.StatusFound)
+		})
+	}
+	dial := func(url string, outer *tls.Config) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		s, err := Dial(ctx, Target{URL: url, OuterTLS: outer}, &tunnel.Dialer{Identity: w.clientID, ServerPin: w.serverPin})
+		if err == nil {
+			s.Close()
+		}
+		return err
+	}
+
+	// wss:// to a plaintext address: refused before anything is sent there.
+	down := httptest.NewTLSServer(redirect(plain.URL + secretPath))
+	defer down.Close()
+	outer := down.Client().Transport.(*http.Transport).TLSClientConfig
+	if err := dial("wss"+strings.TrimPrefix(down.URL, "https")+secretPath, outer); err == nil {
+		t.Fatal("dial followed a redirect from wss:// to ws://")
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("the plaintext address got %d requests", n)
+	}
+
+	// A redirect to a working server of the same scheme is refused too.
+	same := httptest.NewServer(redirect("http" + strings.TrimPrefix(w.url, "ws")))
+	defer same.Close()
+	err := dial("ws"+strings.TrimPrefix(same.URL, "http")+secretPath, nil)
+	if err == nil {
+		t.Fatal("dial followed a redirect")
+	}
+	if !strings.Contains(err.Error(), "302") {
+		t.Fatalf("error does not name the redirect: %v", err)
+	}
+}
+
 // failingConn refuses every write once broken is set. Its Close waits
 // for release when that is set: a link whose close takes its time, as
 // the close of a WebSocket can.

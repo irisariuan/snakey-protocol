@@ -4,9 +4,11 @@ import (
 	"context"
 	"log/slog"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -120,5 +122,47 @@ func TestBlockSetsDNSOnlyIfRouted(t *testing.T) {
 			t.Errorf("routes %v: DNS set = %v, want %v", c.routes, got, c.want)
 		}
 		r.close()
+	}
+}
+
+// A restore of the system's DNS that fails is not run again at every
+// tick, and is logged once.
+func TestDropDNSBacksOff(t *testing.T) {
+	defer func(d time.Duration) { followRetry = d }(followRetry)
+	followRetry = time.Second
+	dns, _ := recordDNS(t)
+	if err := dns.set(dns1111); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dns.backup, 0o700); err != nil { // unreadable as a file: restore fails
+		t.Fatal(err)
+	}
+	var warns atomic.Int32
+	r := &clientRunner{log: slog.New(countWarns{&warns}), dns: dns}
+	p := tunnel.Params{Addresses: []netip.Prefix{pfx("10.99.0.2/32")}, Routes: []netip.Prefix{pfx("10.0.0.0/8")}}
+	r.dropUnroutedDNS(p, p.Routes)
+	if r.dropWait != time.Second || dns.nowOrNil() == nil {
+		t.Fatalf("after a failed restore: wait %v, DNS %v", r.dropWait, dns.nowOrNil())
+	}
+	next := r.dropNext
+	for range 5 {
+		r.dropUnroutedDNS(p, p.Routes)
+	}
+	if r.dropNext != next || r.dropWait != time.Second {
+		t.Fatal("a failed restore was tried again before its wait was over")
+	}
+	if n := warns.Load(); n != 1 {
+		t.Fatalf("%d warnings for one failing restore, want 1", n)
+	}
+	r.dropNext = time.Now() // the wait is over
+	r.dropUnroutedDNS(p, p.Routes)
+	if r.dropWait != 2*time.Second {
+		t.Fatalf("wait after the second failure = %v, want 2s", r.dropWait)
+	}
+	os.Remove(dns.backup) // restoring works again
+	r.dropNext = time.Now()
+	r.dropUnroutedDNS(p, p.Routes)
+	if dns.nowOrNil() != nil || r.dropWait != 0 {
+		t.Fatalf("after a restore that worked: DNS %v, wait %v", dns.nowOrNil(), r.dropWait)
 	}
 }

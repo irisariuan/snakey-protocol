@@ -2,7 +2,9 @@ package mamba
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -332,10 +334,16 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	s.lastTS[pub] = ts
 	// The newest update the parameters below can carry: read before
 	// them, so an update made in between is not counted as carried.
+	// Message 2 also names the session's updates (sid) and the newest
+	// one it carries, so a client that already took a newer update keeps
+	// it (see clientSession.slow).
 	revOf := s.byKey[pub]
 	var rev uint64
+	var sid string
 	if revOf != nil {
-		rev = revOf.rev.Load()
+		rev, sid = revOf.rev.Load(), revOf.sid
+	} else {
+		sid = newSID()
 	}
 	s.mu.Unlock()
 	p, ok := s.ep.Params(dev)
@@ -344,7 +352,11 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		return
 	}
 	p.Passthrough = true
-	reply, err := json.Marshal(p)
+	m2 := msg2Params{Params: p, MambaSession: sid, MambaRev: &rev}
+	if legacyMsg2.Load() {
+		m2 = msg2Params{Params: p}
+	}
+	reply, err := json.Marshal(m2)
 	if err != nil {
 		return
 	}
@@ -380,11 +392,29 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 			ss = cur
 		}
 	}
+	if ss != nil && ss.sid != sid {
+		// Another handshake of this device made the session after this
+		// one read it, so message 2 names a numbering the session does
+		// not have. The client tries again within a second.
+		s.mu.Unlock()
+		return
+	}
 	fresh := ss == nil
 	if fresh {
-		ss = &serverSession{srv: s, key: pub, dev: dev, mtu: p.MTU,
+		// Message 2 named sid and rev: a session that replaces revOf
+		// carries on its updates' numbering, so the client still takes
+		// the next one.
+		ss = &serverSession{srv: s, key: pub, dev: dev, mtu: p.MTU, sid: sid,
 			in: make(chan *[]byte, queueLen), done: make(chan struct{}),
 			noticed: make(chan struct{})}
+		// Its own updates are numbered above any revOf sent, also
+		// after message 2's rev was read.
+		next := rev
+		if revOf != nil {
+			next = max(next, revOf.rev.Load())
+		}
+		ss.rev.Store(next)
+		ss.acked.Store(rev)
 		ss.params.Store(p)
 		if s.cfg.Passthrough {
 			ss.cls = passthru.New()
@@ -513,6 +543,26 @@ func (s *Server) remove(ss *serverSession) {
 	}
 }
 
+// msg2Params is the payload of message 2: the session parameters, the
+// session's updates (MambaSession, random) and the newest update the
+// parameters carry. Clients from before these fields ignore them.
+type msg2Params struct {
+	tunnel.Params
+	MambaSession string  `json:",omitempty"`
+	MambaRev     *uint64 `json:",omitempty"`
+}
+
+// legacyMsg2 makes servers send message 2 as builds from before
+// MambaSession and MambaRev did (for tests).
+var legacyMsg2 atomic.Bool
+
+// newSID returns a random name for a session's updates.
+func newSID() string {
+	var b [8]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
 // pendingKeys are the keys of a handshake the client has not confirmed
 // yet: next from its latest try, alt from the try before.
 type pendingKeys struct{ next, alt *keys }
@@ -528,6 +578,7 @@ type serverSession struct {
 	// client confirmed, peerUpdates says the client takes them (it never
 	// goes back to false), noticed is closed when it turns true, and
 	// hsAt is when the last handshake was answered (monoNow).
+	sid         string // names this numbering of updates in message 2
 	rev, acked  atomic.Uint64
 	upMu        sync.Mutex // orders params with rev (Update, handshake)
 	peerUpdates atomic.Bool
@@ -880,6 +931,11 @@ func (ss *serverSession) Close() error {
 			ss.sendControl(serverBye)
 		}
 		close(ss.done)
+		// No update gets a number once the session is off the list: a
+		// handshake that replaces it numbers its updates above its last
+		// one (Update checks done under upMu).
+		ss.upMu.Lock()
+		ss.upMu.Unlock() //nolint:staticcheck // a barrier, nothing to guard
 		ss.srv.remove(ss)
 	})
 	return nil
@@ -943,6 +999,14 @@ func (ss *serverSession) Update(p tunnel.Params) bool {
 		return false
 	}
 	ss.upMu.Lock()
+	select {
+	case <-ss.done:
+		// Closed meanwhile: a handshake replacing this session may
+		// already have read its last rev (see Close).
+		ss.upMu.Unlock()
+		return false
+	default:
+	}
 	ss.params.Store(p)
 	rev := ss.rev.Add(1)
 	ss.upMu.Unlock()

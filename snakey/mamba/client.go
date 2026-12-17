@@ -415,10 +415,14 @@ func (s *clientSession) noticeRx() {
 	if p.Passthrough {
 		s.control(rxNotice)
 	}
-	if p.Updates {
+	if p.Updates && !dropUpdatesNotice.Load() {
 		s.control(updatesNotice)
 	}
 }
+
+// dropUpdatesNotice keeps the updates notice from being sent, so tests can
+// play it lost or late.
+var dropUpdatesNotice atomic.Bool
 
 // fromServer handles a control message from the server: an update.
 func (s *clientSession) fromServer(pt []byte) {

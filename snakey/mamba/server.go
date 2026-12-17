@@ -148,7 +148,8 @@ func (s *Server) Addr() net.Addr { return s.socks[0].conn.LocalAddr() }
 // and receiving (GRO) on the server's first socket.
 func (s *Server) Offload() (tx, rx bool) { return s.socks[0].offloading() }
 
-// Dropped counts packets the server threw away without answering.
+// Dropped counts packets the server threw away without answering,
+// including data packets a session had no room for in its queue.
 func (s *Server) Dropped() uint64 { return s.dropped.Load() }
 
 // Close stops the server and ends its sessions. The sessions end first,
@@ -234,7 +235,9 @@ func (s *Server) readLoop(sock *udpSock) {
 					ss.setLocal(dst[i])
 				}
 				if ipLen(sl.pt) > 0 {
-					queue(ss.in, sl.bp, sl.pt)
+					if queue(ss.in, sl.bp, sl.pt) {
+						s.dropped.Add(1)
+					}
 				} else {
 					bye := ss.control(sl.k, sl.pt)
 					bufs.Put(sl.bp)
@@ -867,7 +870,9 @@ func (ss *serverSession) receiveWith(k *keys, pkt []byte) bool {
 	}
 	ss.accepted(k, time.Now().UnixNano())
 	if ipLen(pt) > 0 {
-		queue(ss.in, bp, pt)
+		if queue(ss.in, bp, pt) {
+			ss.srv.dropped.Add(1)
+		}
 	} else {
 		bye := ss.control(k, pt)
 		bufs.Put(bp)
@@ -942,6 +947,7 @@ func (ss *serverSession) deliver(p []byte) {
 	case ss.in <- bp:
 	default:
 		bufs.Put(bp)
+		ss.srv.dropped.Add(1)
 	}
 }
 

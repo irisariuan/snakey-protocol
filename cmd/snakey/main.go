@@ -168,8 +168,17 @@ func mambakey() error {
 	return nil
 }
 
+// signalContext ends at the first Ctrl-C or SIGTERM, so the program can
+// clean up. A second one is no longer caught: it ends the program at once,
+// for a clean-up that hangs. (What a client changed is put back at its
+// next start: the DNS backup file; routes go with the interface.)
 func signalContext() (context.Context, context.CancelFunc) {
-	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+	return ctx, stop
 }
 
 func server(args []string) error {

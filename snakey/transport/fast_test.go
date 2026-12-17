@@ -359,12 +359,15 @@ func TestFastPathKeepsBurstForBusyReader(t *testing.T) {
 			}
 		}
 	}()
+	deadline := time.After(setupTimeout)
 	for up := false; !up; {
 		w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, 100, probeTag)
 		select {
 		case <-through:
 			up = true
 		case <-time.After(20 * time.Millisecond):
+		case <-deadline:
+			t.Fatal("the tunnel never carried a packet")
 		}
 	}
 	const burst = 300

@@ -43,21 +43,20 @@ in the code:
   before its request is read. snakey therefore allows 4 request streams per
   connection (`MaxIncomingStreams` in `snakey/transport/fast.go`; quic-go's
   default is 100) and sets a timeout for reading the request, which bounds
-  what one connection can make the other side hold at about 4 MB (4 queues
-  of up to 1.5 KB per datagram, plus the connection's 128). A program that
-  uses this quic-go for HTTP datagrams with other settings has to do the
-  same sum.
+  the datagrams one connection can make the other side hold at about 3 MB
+  (4 queues of up to 1.5 KB per datagram, plus the connection's 128). A
+  program that uses this quic-go for HTTP datagrams with other settings has
+  to do the same sum.
 
 Why (congestion control): snakey carries IP packets in QUIC DATAGRAM frames.
-The TCP connections
-inside the tunnel already run their own congestion control. Stock quic-go
-puts every DATAGRAM frame under its own Reno controller as well, and on a
-link with random loss Reno cuts its window to 70% on every lost packet, so the
-tunnel ran at a fraction of the link (2.8 Mbit/s on a 50 Mbit/s link with
-60 ms RTT and 1% loss, against 39 Mbit/s for WireGuard). RFC 9484 Section 10
-allows the outer connection to skip congestion control for packets that carry
-only DATAGRAM frames. With this patch the same link gives 40 Mbit/s. See
-`docs/BENCHMARK.md` in the snakey repository.
+The TCP connections inside the tunnel already run their own congestion
+control. Stock quic-go puts every DATAGRAM frame under its own Reno controller
+as well, and on a link with random loss Reno cuts its window to 70% on every
+lost packet, so the tunnel ran at a fraction of the link (2.8 Mbit/s on a 50
+Mbit/s link with 60 ms RTT and 1% loss, against 39 Mbit/s for WireGuard). RFC
+9484 Section 10 allows the outer connection to skip congestion control for
+packets that carry only DATAGRAM frames. With this patch the same link gives
+40 Mbit/s. See `docs/BENCHMARK.md` in the snakey repository.
 
 snakey's go.mod points `github.com/quic-go/quic-go` here with a `replace`
 line. Go applies `replace` only in the main module, so a program that imports

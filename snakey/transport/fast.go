@@ -42,8 +42,8 @@ const datagramOverhead = 80
 const setupTimeout = 10 * time.Second
 
 // maxStreams is how many request streams a peer may have open on one
-// connection: the session's own, and a few to spare for a client that
-// sends a request again before the old stream is fully closed.
+// connection: the session's own, and a little slack. It is kept small
+// because every open stream can hold a queue of datagrams.
 const maxStreams = 4
 
 // Congestion picks the congestion control for what one end of the fast

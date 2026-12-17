@@ -151,6 +151,12 @@ func TestPairRefusedWhenServerSaysNo(t *testing.T) {
 	if err == nil || srvErr == nil {
 		t.Fatalf("pairing went through after a no: device %v server %v", err, srvErr)
 	}
+	// Both sides must have stopped because of the no, not for some other
+	// reason (waitServer closes the port when the device fails early).
+	if !strings.Contains(err.Error(), "the server's owner said the icons differ") ||
+		!strings.Contains(srvErr.Error(), "not added: the icons differ") {
+		t.Fatalf("stopped for another reason: device %v\n%s\nserver %v\n%s", err, cout.String(), srvErr, sout.String())
+	}
 	if len(loadServer(t, sdir).Devices) != 0 {
 		t.Fatal("the server added the device after a no")
 	}

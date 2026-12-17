@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const defaultName = "utun"
@@ -139,15 +140,30 @@ func (d *Device) Protect(a netip.Addr) error {
 		return d.pinOutsideLocked(a)
 	}
 	p, ok := d.pins[a]
-	if !ok || !cur.isHost(a) || !d.pinStaleLocked(a, p) {
+	if !ok || !cur.isHost(a) || time.Since(p.checked) < pinCheckEvery {
 		// Someone else's route, the server's own network, or a pin
-		// of ours that still fits the network.
+		// of ours checked a moment ago.
+		return nil
+	}
+	p.checked = time.Now()
+	d.pins[a] = p
+	stale, def := d.pinStaleLocked(a, p)
+	if !stale {
 		return nil
 	}
 	// The network changed under the pin (another Wi-Fi, a cable): it
-	// still leads to the old network's gateway or interface. Remove it
-	// and decide again; at home the server may now be on a directly
-	// connected network and need no pin at all.
+	// still leads to the old network's gateway or interface.
+	if p.viaDefault && d.onLinkIface(a) == "" {
+		// Move it to the new default route in place, so there is no
+		// moment without it.
+		if run("route", append([]string{"-n", "change", family(a), "-host", a.String()}, def.via()...)...) == nil {
+			p.gateway, p.iface = def.gateway, def.iface
+			d.pins[a] = p
+			return nil
+		}
+	}
+	// Remove it and decide again: at home the server may now be on a
+	// directly connected network and need no pin at all.
 	d.deletePinRoutes(a)
 	cur, err = routeGet(a, a.String())
 	if err != nil || cur.iface == d.name {
@@ -156,28 +172,54 @@ func (d *Device) Protect(a netip.Addr) error {
 	return nil
 }
 
-// pinStaleLocked reports whether a pin of ours no longer fits the network.
-// When that cannot be told (no default route for a moment while the Mac
-// roams), the pin is kept. d.pmu is held.
-func (d *Device) pinStaleLocked(a netip.Addr, p pinRoute) bool {
+// pinCheckEvery limits how often Protect checks a pin against the network
+// (each check runs the route program).
+const pinCheckEvery = time.Second
+
+// pinStaleLocked reports whether a pin of ours no longer fits the network,
+// and for a pin on the default route, that route now. When it cannot be
+// told (no default route, or the interface without an address for a
+// moment while the Mac roams), the pin is kept. d.pmu is held.
+func (d *Device) pinStaleLocked(a netip.Addr, p pinRoute) (bool, routeInfo) {
 	switch {
 	case p.onLink:
-		return d.onLinkIface(a) != p.iface
+		now := d.onLinkIface(a)
+		return now != p.iface && (now != "" || hasAddr(p.iface, a.Is4())), routeInfo{}
 	case p.viaDefault:
 		def, err := d.defaultRoute(a)
-		return err == nil && (def.gateway != p.gateway || def.iface != p.iface)
+		return err == nil && (def.gateway != p.gateway || def.iface != p.iface), def
 	case p.gateway != "":
 		// Copied from a more specific route: stale once its gateway
 		// is no longer a neighbour on the same interface.
 		g, err := netip.ParseAddr(strings.Split(p.gateway, "%")[0])
 		if err != nil {
-			return false
+			return false, routeInfo{}
 		}
 		r, err := routeGet(a, g.String())
-		return err == nil && (r.iface != p.iface || r.gateway != "")
+		return err == nil && (r.iface != p.iface || r.gateway != ""), routeInfo{}
 	default:
+		return false, routeInfo{}
+	}
+}
+
+// hasAddr reports whether the interface has an address of the family,
+// other than an IPv6 link-local one.
+func hasAddr(name string, is4 bool) bool {
+	ifi, err := net.InterfaceByName(name)
+	if err != nil {
 		return false
 	}
+	addrs, err := ifi.Addrs()
+	if err != nil {
+		return false
+	}
+	for _, ad := range addrs {
+		p, err := netip.ParsePrefix(ad.String())
+		if err == nil && p.Addr().Is4() == is4 && !p.Addr().IsLinkLocalUnicast() {
+			return true
+		}
+	}
+	return false
 }
 
 // pinOutsideLocked pins a outside the tunnel. d.pmu is held.
@@ -270,13 +312,7 @@ func (d *Device) deletePinRoutes(a netip.Addr) {
 // pin then follows when the network changes. d.pmu is held.
 func (d *Device) addPinLocked(a netip.Addr, r routeInfo, viaDefault bool) error {
 	fam, host := family(a), a.String()
-	args := []string{"-n", "add", fam, "-host", host}
-	if r.gateway != "" {
-		args = append(args, r.gateway)
-	} else {
-		args = append(args, "-interface", r.iface)
-	}
-	if err := run("route", args...); err != nil {
+	if err := run("route", append([]string{"-n", "add", fam, "-host", host}, r.via()...)...); err != nil {
 		return err
 	}
 	d.recordPin(a, pinRoute{gateway: r.gateway, iface: r.iface, viaDefault: viaDefault})
@@ -343,6 +379,15 @@ type routeInfo struct {
 	dest    string // "default", a network or a host address
 	gateway string // empty when the route has no gateway (RTF_GATEWAY unset)
 	iface   string
+}
+
+// via is how a host route through r names its next hop for the route
+// program: the gateway, or the interface when r has none.
+func (r routeInfo) via() []string {
+	if r.gateway != "" {
+		return []string{r.gateway}
+	}
+	return []string{"-interface", r.iface}
 }
 
 // isHost reports whether the route is a host route for a itself.

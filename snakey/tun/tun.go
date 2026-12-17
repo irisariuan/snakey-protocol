@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 
 	wgtun "golang.zx2c4.com/wireguard/tun"
 )
@@ -54,8 +55,9 @@ type Device struct {
 // tunnel (macOS).
 type pinRoute struct {
 	gateway, iface string
-	onLink         bool // a cloning route on the interface, not a host route
-	viaDefault     bool // through the system's default route, which it follows
+	onLink         bool      // a cloning route on the interface, not a host route
+	viaDefault     bool      // through the system's default route, which it follows
+	checked        time.Time // last checked against the network by Protect
 }
 
 // dropCleanup forgets the undo for key, once the route is gone.

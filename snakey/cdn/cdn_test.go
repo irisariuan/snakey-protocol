@@ -88,6 +88,13 @@ type world struct {
 
 func newWorld(t *testing.T, policy shape.Policy) *world {
 	t.Helper()
+	return newWorldOn(t, policy, nil)
+}
+
+// newWorldOn is newWorld with the server's device wrapped by wrap (nil
+// leaves it as it is).
+func newWorldOn(t *testing.T, policy shape.Policy, wrap func(*testkit.Device) tunnel.Device) *world {
+	t.Helper()
 	serverID, serverPin := testkit.Identity(t, "server")
 	clientID, clientPin := testkit.Identity(t, "phone")
 	allow, err := auth.NewAllowList([]auth.Device{{Name: "phone", Pin: clientPin}})
@@ -95,7 +102,11 @@ func newWorld(t *testing.T, policy shape.Policy) *world {
 		t.Fatal(err)
 	}
 	dev := testkit.NewDevice(4096)
-	router := tunnel.NewRouter(dev, nil)
+	var rdev tunnel.Device = dev
+	if wrap != nil {
+		rdev = wrap(dev)
+	}
+	router := tunnel.NewRouter(rdev, nil)
 	go router.Run()
 	ep := &tunnel.Endpoint{
 		Identity: serverID,
@@ -316,5 +327,153 @@ func TestMalformedFrames(t *testing.T) {
 	}
 	if _, _, err := readFrame(bytes.NewReader([]byte{framePacket, 0, 100}), make([]byte, 64)); err == nil {
 		t.Fatal("an oversized frame was accepted")
+	}
+}
+
+// batchSizes is a batch device that notes the size of each batch written
+// to it.
+type batchSizes struct {
+	testkit.BatchDevice
+	mu    sync.Mutex
+	sizes []int
+}
+
+func (d *batchSizes) WriteBatch(pkts [][]byte) error {
+	d.mu.Lock()
+	d.sizes = append(d.sizes, len(pkts))
+	d.mu.Unlock()
+	return d.BatchDevice.WriteBatch(pkts)
+}
+
+func (d *batchSizes) largest() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	n := 0
+	for _, s := range d.sizes {
+		n = max(n, s)
+	}
+	return n
+}
+
+// Batches arrive whole, in order and unchanged, in both directions, with
+// and without the shaped start; the receiver takes several packets per
+// read, and the middle of the path still sees no tunnelled data.
+func TestWSBatches(t *testing.T) {
+	for _, policy := range []shape.Policy{shape.Off, shape.Default} {
+		var srv *batchSizes
+		w := newWorldOn(t, policy, func(d *testkit.Device) tunnel.Device {
+			srv = &batchSizes{BatchDevice: testkit.BatchDevice{Device: d}}
+			return srv
+		})
+		s := w.dial(t, policy)
+		bs, ok := s.(tunnel.BatchSession)
+		if !ok {
+			t.Fatal("the session does not take batches")
+		}
+		marker := []byte("PLAINTEXT-MARKER-THE-CDN-MUST-NOT-SEE")
+		const total = 600
+		mk := func(from, to netip.Addr, i int) []byte {
+			size := 64 + (i*37)%(tunnel.DefaultMTU-64)
+			if i%3 == 0 {
+				size = tunnel.DefaultMTU
+			}
+			p := testkit.UDP4(from, to, size, uint32(i+1))
+			copy(p[32:], marker)
+			return p
+		}
+
+		// Up: batches of many sizes, among them one larger than a
+		// write takes at once and one with packets the session must
+		// skip.
+		var want [][]byte
+		for i := 0; i < total; {
+			n := min(1+i%97, total-i)
+			batch := make([][]byte, 0, n+2)
+			for range n {
+				p := mk(clientAddr, lanHost, i)
+				want = append(want, p)
+				batch = append(batch, bytes.Clone(p))
+				i++
+			}
+			batch = append(batch, nil, make([]byte, tunnel.DefaultMTU+1))
+			if err := bs.WritePackets(batch); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i, p := range want {
+			if got := recv(t, w.srvDev.Out); !bytes.Equal(got, p) {
+				t.Fatalf("up packet %d changed in transit or came out of order (tag %d)", i, testkit.Tag(got))
+			}
+		}
+		if n := srv.largest(); n < 2 {
+			t.Fatalf("the server read at most %d packet per call", n)
+		}
+
+		// Down: the router sends what queued up as batches; the
+		// client reads them as batches.
+		want = want[:0]
+		for i := range total {
+			if i > 0 && i%200 == 0 {
+				// The router's queue for one session holds 512.
+				time.Sleep(50 * time.Millisecond)
+			}
+			p := mk(lanHost, clientAddr, i)
+			want = append(want, p)
+			w.srvDev.In <- p
+		}
+		bufs, sizes := make([][]byte, 64), make([]int, 64)
+		for i := range bufs {
+			bufs[i] = make([]byte, tunnel.MaxMTU)
+		}
+		got, largest := 0, 0
+		for got < total {
+			n, err := bs.ReadPackets(bufs, sizes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			largest = max(largest, n)
+			for k := range n {
+				if !bytes.Equal(bufs[k][:sizes[k]], want[got]) {
+					t.Fatalf("down packet %d changed in transit or came out of order", got)
+				}
+				got++
+			}
+		}
+		if largest < 2 {
+			t.Fatalf("the client read at most %d packet per call", largest)
+		}
+
+		w.tap.mu.Lock()
+		seen := w.tap.seen.Bytes()
+		w.tap.mu.Unlock()
+		if bytes.Contains(seen, marker) {
+			t.Fatal("the middle of the path could read tunnelled data")
+		}
+	}
+}
+
+// A peer that sends one packet per record (every version before batches)
+// and one that sends batches understand each other: both read frames from
+// the same stream.
+func TestWSBatchReaderTakesSinglePackets(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	s := w.dial(t, shape.Off)
+	bs := s.(tunnel.BatchSession)
+	for i := range 50 {
+		// One by one, as an older client sends them.
+		if _, err := s.WritePacket(testkit.UDP4(clientAddr, lanHost, 300, uint32(i+1))); err != nil {
+			t.Fatal(err)
+		}
+		if got := recv(t, w.srvDev.Out); testkit.Tag(got) != uint32(i+1) {
+			t.Fatalf("packet %d: tag %d", i, testkit.Tag(got))
+		}
+	}
+	bufs, sizes := [][]byte{make([]byte, tunnel.MaxMTU), make([]byte, tunnel.MaxMTU)}, make([]int, 2)
+	for i := range 50 {
+		w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, 300, uint32(i+1))
+		n, err := bs.ReadPackets(bufs, sizes)
+		if err != nil || n != 1 || testkit.Tag(bufs[0][:sizes[0]]) != uint32(i+1) {
+			t.Fatalf("packet %d: n=%d err=%v", i, n, err)
+		}
 	}
 }

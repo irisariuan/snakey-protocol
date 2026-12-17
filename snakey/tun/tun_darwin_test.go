@@ -3,7 +3,6 @@ package tun
 import (
 	"net"
 	"net/netip"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -36,20 +35,6 @@ destination: default
 	r = parseRouteGet("destination: fe80::1%en0\n  interface: en0\n")
 	if !r.isHost(netip.MustParseAddr("fe80::1")) {
 		t.Fatalf("scoped address not read: %+v", r)
-	}
-}
-
-// rootTest skips unless the test runs as root with SNAKEY_TUN_ROOT=1: it
-// makes a real utun interface and changes the routing table (CI only).
-// With the variable set the test fails instead of skipping, so a CI job
-// cannot pass without running it.
-func rootTest(t *testing.T) {
-	t.Helper()
-	if os.Getenv("SNAKEY_TUN_ROOT") != "1" {
-		t.Skip("needs root and SNAKEY_TUN_ROOT=1")
-	}
-	if os.Geteuid() != 0 {
-		t.Fatal("SNAKEY_TUN_ROOT=1 but not running as root")
 	}
 }
 
@@ -257,6 +242,35 @@ func TestDarwinServerStaysOutside(t *testing.T) {
 		t.Fatalf("%s not pinned on-link: %+v", onLink, r)
 	}
 
+	// Once a session is up, only its own address keeps a route outside
+	// the tunnel.
+	d.DropPinsExcept(keep)
+	for _, a := range []netip.Addr{other, onLink} {
+		if r := mustRoute(t, a, a.String()); r.isHost(a) || r.iface != d.Name() {
+			t.Fatalf("%s should go into the tunnel after DropPinsExcept: %+v", a, r)
+		}
+	}
+	if r := mustRoute(t, keep, keep.String()); !r.isHost(keep) || r.iface != def.iface {
+		t.Fatalf("pin for the session's address dropped: %+v", r)
+	}
+
+	// A tunnel route for exactly the server's address, left out while
+	// it is pinned, goes in when every pin is dropped (a failed dial);
+	// the next dial to the server must still be able to pin it.
+	if !slices.Contains(d.excluded, netip.PrefixFrom(keep, 32)) {
+		t.Fatalf("exact route for %s not left out: %v", keep, d.excluded)
+	}
+	d.DropPinsExcept(netip.Addr{})
+	if r := mustRoute(t, keep, keep.String()); r.iface != d.Name() {
+		t.Fatalf("%s/32 not in the tunnel after its pin was dropped: %+v", keep, r)
+	}
+	if err := d.Protect(keep); err != nil {
+		t.Fatal(err)
+	}
+	if r := mustRoute(t, keep, keep.String()); r.iface != def.iface || !r.isHost(keep) {
+		t.Fatalf("%s not pinned again: %+v", keep, r)
+	}
+
 	// Close removes the pins.
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
@@ -317,6 +331,21 @@ func TestDarwinAddressesChange(t *testing.T) {
 	// A tunnel route (benchmarking range, unused) to check the source
 	// address the system picks for it. A UDP connect sends nothing.
 	route := netip.MustParsePrefix("198.18.0.0/15")
+	// An address shorter than a host prefix adds its network to the
+	// routes, but never into the caller's array.
+	backing := make([]netip.Prefix, 1, 4)
+	backing[0] = route
+	given := Settings{MTU: 1400, Addresses: []netip.Prefix{pp("198.18.200.2/24")}, Routes: backing}
+	if err := d.Configure(given); err != nil {
+		t.Fatal(err)
+	}
+	if extra := backing[:2][1]; extra.IsValid() {
+		t.Fatalf("Configure wrote %s into the caller's route array", extra)
+	}
+	onLinkNet := netip.MustParseAddr("198.18.200.9")
+	if r := mustRoute(t, onLinkNet, onLinkNet.String()); r.iface != d.Name() || r.dest != "198.18.200.0" {
+		t.Fatalf("on-link network of the address not routed into the tunnel: %+v", r)
+	}
 	for i, st := range steps {
 		if err := d.Configure(Settings{MTU: 1400, Addresses: st.addrs, Routes: []netip.Prefix{route}}); err != nil {
 			t.Fatalf("step %d: %v", i, err)
@@ -338,5 +367,32 @@ func TestDarwinAddressesChange(t *testing.T) {
 		if !slices.Contains(want, src.Unmap()) {
 			t.Fatalf("step %d: source address %s for the tunnel route, want one of %v", i, src, want)
 		}
+	}
+}
+
+// TestDarwinUnpinnedServerExactRoute: the server pushes a route for
+// exactly the server's own address and nothing wider covers it, so
+// Configure leaves it out without pinning. Dropping the other pins once
+// the session is up must not send the server into the tunnel.
+func TestDarwinUnpinnedServerExactRoute(t *testing.T) {
+	rootTest(t)
+	d, err := Open("", 1400)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	server := netip.MustParseAddr("198.51.100.77")
+	err = d.Configure(Settings{
+		MTU:       1400,
+		Addresses: []netip.Prefix{netip.MustParsePrefix("10.99.0.2/32")},
+		Routes:    []netip.Prefix{netip.PrefixFrom(server, 32), netip.MustParsePrefix("203.0.113.0/24")},
+		Keep:      server,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.DropPinsExcept(server)
+	if r := mustRoute(t, server, server.String()); r.iface == d.Name() {
+		t.Fatalf("server sent into the tunnel: %+v", r)
 	}
 }

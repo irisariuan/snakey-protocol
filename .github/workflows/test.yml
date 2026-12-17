@@ -28,6 +28,10 @@ jobs:
         env:
           SNAKEY_LIVE_MDNS: "1"
         run: go test -race ./...
+      - name: TUN routes as root (Linux)
+        run: |
+          go test -c -o "$RUNNER_TEMP/tun.test" ./snakey/tun/
+          sudo SNAKEY_TUN_ROOT=1 "$RUNNER_TEMP/tun.test" -test.v -test.count=1
       - name: Test the patches in the copy of quic-go
         # A module of its own (third_party/quic-go/go.mod), which
         # "./..." above does not reach into.

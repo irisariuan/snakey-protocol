@@ -513,25 +513,34 @@ func sameSettings(a, b tun.Settings) bool {
 // interface that is already up is changed in place, so there is no moment
 // without it.
 func (r *clientRunner) apply(set tun.Settings) (*tun.Device, error) {
+	dev, _, err := r.applyNew(set)
+	return dev, err
+}
+
+// applyNew is apply that also returns the interface's holder when this
+// call created the interface, and nil when it already existed.
+func (r *clientRunner) applyNew(set tun.Settings) (*tun.Device, *heldDevice, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.dev != nil && sameSettings(r.applied, set) {
-		return r.dev, nil
+		return r.dev, nil, nil
 	}
+	var created *heldDevice
 	if r.dev == nil {
 		dev, err := tun.Open(r.cfg.TUN, set.MTU)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		r.dev, r.held = dev, hold(dev)
+		created = hold(dev)
+		r.dev, r.held = dev, created
 	}
 	if err := r.dev.Configure(set); err != nil {
 		r.dev.Close()
 		r.dev, r.held = nil, nil
-		return nil, err
+		return nil, nil, err
 	}
 	r.applied = set
-	return r.dev, nil
+	return r.dev, created, nil
 }
 
 // block brings the kill switch up before the first connection. A client
@@ -602,6 +611,17 @@ func (r *clientRunner) saveState(p tunnel.Params) {
 	}
 }
 
+// dropPins removes the routes kept outside the tunnel for every address
+// but keep (none when keep is the zero Addr).
+func (r *clientRunner) dropPins(keep netip.Addr) {
+	r.mu.Lock()
+	dev := r.dev
+	r.mu.Unlock()
+	if dev != nil {
+		dev.DropPinsExcept(keep)
+	}
+}
+
 // protect keeps a server address reachable outside the tunnel while the
 // tunnel's routes are in place.
 func (r *clientRunner) protect(a netip.Addr) error {
@@ -645,23 +665,95 @@ func (r *clientRunner) runOnce(ctx context.Context) (woke bool, err error) {
 	r.mu.Unlock()
 	s, err := transport.Dial(ctx, targets, r.dialer, 0)
 	if err != nil {
+		// Every address tried kept a route outside the tunnel; none is
+		// in use. The next try adds back what it dials.
+		r.dropPins(netip.Addr{})
 		return false, err
 	}
 	defer s.Close()
-	p := s.Params()
-	dev, err := r.apply(r.settings(p, s.Underlay()))
+	return r.serve(ctx, s, r.up)
+}
+
+// up puts a new session's settings in place: the interface and its
+// routes, the server's DNS, its invite. It returns the interface's name,
+// and its holder when up created the interface (nil when it already
+// existed).
+func (r *clientRunner) up(s tunnel.Session, p tunnel.Params) (string, *heldDevice, error) {
+	dev, created, err := r.applyNew(r.settings(p, s.Underlay()))
 	if err != nil {
-		return false, err
+		return "", nil, err
+	}
+	if u := s.Underlay(); u.IsValid() {
+		// Routes kept outside the tunnel for addresses this client
+		// tried but does not use now (failed attempts, an old server
+		// or CDN address) go: only the session's own one stays.
+		dev.DropPinsExcept(u)
 	}
 	r.saveState(p)
 	r.setDNS(p.DNS)
 	r.takeInvite(p.Invite)
-	r.log.Info("tunnel up", "protocol", transport.ProtocolName(s.Transport()), "transport", s.Transport(), "server", s.Peer(), "tun", dev.Name(),
-		"addresses", p.Addresses, "routes", p.Routes, "dns", p.DNS, "mtu", p.MTU)
+	return dev.Name(), created, nil
+}
 
+// serve runs an established session until it ends. up puts the session's
+// settings in place (runOnce passes r.up).
+//
+// The session's view of the interface is taken before anything says the
+// tunnel is up: before its routes and DNS are put in place and before the
+// "tunnel up" line. Taking a view discards what queued up while there was
+// no session, and a packet sent once the routes point into the tunnel, or
+// in answer to the log line, must not be among those. An interface that
+// up has only just created (up returns its holder) holds nothing from
+// before the session, so its view discards nothing.
+func (r *clientRunner) serve(ctx context.Context, s tunnel.Session, up func(tunnel.Session, tunnel.Params) (string, *heldDevice, error)) (woke bool, err error) {
+	p := s.Params()
+	var v4, v6 bool
+	for _, a := range p.Addresses {
+		v4 = v4 || a.Addr().Is4()
+		v6 = v6 || a.Addr().Is6()
+	}
+	// follow is waited for before returning: one still applying this
+	// session's settings could pin its server again after the next
+	// session dropped it.
+	var following sync.WaitGroup
+	defer following.Wait()
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go r.follow(sctx, s, p)
+
+	r.mu.Lock()
+	held := r.held
+	r.mu.Unlock()
+	var view tunnel.Device
+	if held != nil {
+		view = held.view(sctx, v4, v6, true)
+	}
+	name, created, err := up(s, p)
+	if err != nil {
+		return false, err
+	}
+	switch {
+	case created != nil:
+		view = created.view(sctx, v4, v6, false)
+	case view == nil:
+		// Not expected: there was no interface, and up did not create
+		// one. Whatever is there now may hold packets from before the
+		// session.
+		r.mu.Lock()
+		held = r.held
+		r.mu.Unlock()
+		if held == nil {
+			return false, errors.New("the tunnel interface is gone")
+		}
+		view = held.view(sctx, v4, v6, true)
+	}
+	r.log.Info("tunnel up", "protocol", transport.ProtocolName(s.Transport()), "transport", s.Transport(), "server", s.Peer(), "tun", name,
+		"addresses", p.Addresses, "routes", p.Routes, "dns", p.DNS, "mtu", p.MTU)
+
+	following.Add(1)
+	go func() {
+		defer following.Done()
+		r.follow(sctx, s, p)
+	}()
 	var wokeFlag atomic.Bool
 	go watchWake(sctx, time.Now, wakeTick, func(gap time.Duration) {
 		// A sleep shorter than the session's idle limit may have left
@@ -671,18 +763,13 @@ func (r *clientRunner) runOnce(ctx context.Context) (woke bool, err error) {
 			cancel()
 		}
 	})
-	r.mu.Lock()
-	held := r.held
-	r.mu.Unlock()
-	var v4, v6 bool
-	for _, a := range p.Addresses {
-		v4 = v4 || a.Addr().Is4()
-		v6 = v6 || a.Addr().Is6()
-	}
-	err = tunnel.Pump(sctx, held.view(sctx, v4, v6), s)
+	err = tunnel.Pump(sctx, view, s)
 	if r.cfg.NoKillSwitch {
 		// The interface goes away with the session, and its routes
-		// with it.
+		// with it; follow must be done first, or it could open it
+		// again.
+		cancel()
+		following.Wait()
 		r.close()
 	}
 	return wokeFlag.Load(), err

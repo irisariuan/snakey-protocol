@@ -174,6 +174,7 @@ type clientSession struct {
 
 	cur, prev atomic.Pointer[keys]
 	sent      atomic.Uint64 // data packets sent, for shaping
+	dropped   atomic.Uint64 // see Dropped
 	lastSend  atomic.Int64
 	lastRecv  atomic.Int64
 	// waitSince is when the client first sent after it last heard from
@@ -362,6 +363,7 @@ func (s *clientSession) receiveBatch(pkts [][]byte) {
 			continue
 		}
 		if sl.dup {
+			s.dropped.Add(1)
 			continue
 		}
 		s.slow(p, k)
@@ -383,9 +385,12 @@ func (s *clientSession) slow(pkt []byte, tried *keys) {
 	hs := s.pending
 	s.mu.Unlock()
 	if hs == nil {
+		s.dropped.Add(1)
 		return
 	}
-	if k, payload, ok := s.finish(hs, pkt); ok {
+	if k, payload, ok := s.finish(hs, pkt); !ok {
+		s.dropped.Add(1)
+	} else {
 		s.mu.Lock()
 		s.pending = nil
 		s.mu.Unlock()
@@ -500,6 +505,12 @@ func (s *clientSession) fromServer(pt []byte) {
 	}
 	s.params.Store(p)
 }
+
+// Dropped counts datagrams from the server that the client threw away:
+// copies of a datagram it already took (refused by the replay window),
+// datagrams no keys of the session open, and answers to a handshake that
+// is over already.
+func (s *clientSession) Dropped() uint64 { return s.dropped.Load() }
 
 // Changed is closed when the server sends new parameters (tunnel.Watchable).
 func (s *clientSession) Changed() <-chan struct{} { return s.params.Changed() }

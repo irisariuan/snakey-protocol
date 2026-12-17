@@ -759,17 +759,26 @@ func (r *clientRunner) serve(ctx context.Context, s tunnel.Session, up func(tunn
 	r.log.Info("tunnel up", "protocol", transport.ProtocolName(s.Transport()), "transport", s.Transport(), "server", s.Peer(), "tun", name,
 		"addresses", p.Addresses, "routes", p.Routes, "dns", p.DNS, "mtu", p.MTU)
 
-	go r.follow(sctx, s, p)
+	var wg sync.WaitGroup
+	wg.Go(func() { r.follow(sctx, s, p) })
 	var wokeFlag atomic.Bool
-	go watchWake(sctx, time.Now, wakeTick, func(gap time.Duration) {
-		// A sleep shorter than the session's idle limit may have left
-		// the session alive; anything longer has not.
-		if gap >= wakeGap {
-			wokeFlag.Store(true)
-			cancel()
-		}
+	wg.Go(func() {
+		watchWake(sctx, time.Now, wakeTick, func(gap time.Duration) {
+			// A sleep shorter than the session's idle limit may have
+			// left the session alive; anything longer has not.
+			if gap >= wakeGap {
+				wokeFlag.Store(true)
+				cancel()
+			}
+		})
 	})
 	err = tunnel.Pump(sctx, view, s)
+	// Nothing of this session may touch the interface or the DNS once
+	// serve returns: follow could otherwise put the session's routes
+	// back on an interface closed below, or the server's DNS back after
+	// the client restored the system's on its way out.
+	cancel()
+	wg.Wait()
 	if r.cfg.NoKillSwitch {
 		// The interface goes away with the session, and its routes
 		// with it.
@@ -864,6 +873,10 @@ func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, seen tunnel
 			changed = w.Changed()
 		}
 		p := s.Params()
+		if ctx.Err() != nil {
+			// The session is over: what it says no longer applies.
+			return
+		}
 		// retry > 0: the last try failed, and the interface may hold
 		// part of it even if the server is back to the routes it has.
 		switch {

@@ -516,7 +516,9 @@ type clientRunner struct {
 	// the system's DNS (dropUnroutedDNS).
 	dropWait time.Duration
 	dropNext time.Time
-	dns      *systemDNS // nil when the system's DNS is left alone
+	// protected are the addresses passed to Protect on this interface.
+	protected []netip.Addr
+	dns       *systemDNS // nil when the system's DNS is left alone
 }
 
 // tunDevice is what the client uses of its tunnel interface: a
@@ -556,7 +558,7 @@ func (r *clientRunner) settings(p tunnel.Params, keep netip.Addr) tun.Settings {
 	if r.cfg.NoRoutes {
 		return set
 	}
-	set.Routes = p.Routes
+	set.Routes = withoutKeep(p.Routes, keep)
 	set.Keep = keep
 	if !r.cfg.NoKillSwitch {
 		var default4, any6 bool
@@ -569,6 +571,30 @@ func (r *clientRunner) settings(p tunnel.Params, keep netip.Addr) tun.Settings {
 		}
 	}
 	return set
+}
+
+// withoutKeep leaves out a host route for keep, the address the tunnel
+// itself runs to: it would take the place of the pin that keeps that
+// address outside the tunnel (both are the same host route), so the
+// tunnel would run into itself, and a reconnect that pins it again would
+// send what the route was for, such as lookups to a DNS server on the
+// server's own address, over the normal network. Wider routes that
+// contain keep are fine: the pin is more specific.
+func withoutKeep(routes []netip.Prefix, keep netip.Addr) []netip.Prefix {
+	if !keep.IsValid() {
+		return routes
+	}
+	keep = keep.Unmap()
+	host := netip.PrefixFrom(keep, keep.BitLen())
+	if !slices.ContainsFunc(routes, func(r netip.Prefix) bool { return r.Masked() == host }) {
+		return routes
+	}
+	return slices.DeleteFunc(slices.Clone(routes), func(r netip.Prefix) bool { return r.Masked() == host })
+}
+
+func withRoutes(p tunnel.Params, routes []netip.Prefix) tunnel.Params {
+	p.Routes = routes
+	return p
 }
 
 func sameSettings(a, b tun.Settings) bool {
@@ -606,7 +632,7 @@ func (r *clientRunner) applyNew(set tun.Settings) (tunDevice, *heldDevice, error
 			return nil, nil, err
 		}
 		created = hold(dev)
-		r.dev, r.held = dev, created
+		r.dev, r.held, r.protected = dev, created, nil
 	}
 	if err := r.dev.Configure(set); err != nil {
 		if created != nil {
@@ -672,7 +698,7 @@ func (r *clientRunner) block(ctx context.Context) error {
 	if len(set.Routes) == 0 {
 		r.setDNS(st.DNS)
 	} else {
-		r.setDNS(dnsCovered(st.DNS, st.Addresses, slices.Concat(set.Routes, set.Block)))
+		r.setDNS(dnsCovered(st.DNS, st.Addresses, slices.Concat(set.Routes, set.Block), r.pinned(netip.Addr{})))
 	}
 	return nil
 }
@@ -711,6 +737,12 @@ func (r *clientRunner) saveState(p tunnel.Params) {
 func (r *clientRunner) dropPins(keep netip.Addr) {
 	r.mu.Lock()
 	dev := r.dev
+	if dev != nil {
+		// Those addresses go back into the tunnel: pinned must no
+		// longer count them as outside it.
+		keep = keep.Unmap()
+		r.protected = slices.DeleteFunc(r.protected, func(a netip.Addr) bool { return a != keep })
+	}
 	r.mu.Unlock()
 	if dev != nil {
 		dev.DropPinsExcept(keep)
@@ -726,7 +758,41 @@ func (r *clientRunner) protect(a netip.Addr) error {
 	if dev == nil || r.cfg.NoRoutes {
 		return nil
 	}
-	return dev.Protect(a)
+	a = a.Unmap()
+	err := dev.Protect(a)
+	// Its pin, if Protect added one, stays until dropPins: pinned must
+	// know of it. Recorded after the pin, so a dropPins running at the
+	// same time can only leave an address listed that is no longer
+	// pinned (a DNS server there goes unused), never the other way.
+	r.mu.Lock()
+	if r.dev == dev && !slices.Contains(r.protected, a) {
+		r.protected = append(r.protected, a)
+	}
+	r.mu.Unlock()
+	r.dropPinnedDNS(a)
+	return err
+}
+
+// dropPinnedDNS stops using a DNS server on a, an address just pinned
+// outside the tunnel (a dial to it, say at a reconnect): lookups to it
+// would go out over the normal network until the next session is up.
+func (r *clientRunner) dropPinnedDNS(a netip.Addr) {
+	now := r.dns.nowOrNil()
+	keep := slices.DeleteFunc(slices.Clone(now), func(d netip.Addr) bool { return d.Unmap() == a })
+	if len(keep) == len(now) {
+		return
+	}
+	r.log.Warn("not using a DNS server on an address of the server: lookups would go outside the tunnel", "dns", a)
+	var err error
+	if len(keep) > 0 {
+		err = r.dns.set(keep)
+	} else {
+		err = r.restoreDNSErr()
+	}
+	if err != nil {
+		// up and follow try again (dropUnroutedDNS).
+		r.log.Warn("could not change the system's DNS", "err", err)
+	}
 }
 
 // early hands the newest packet waiting in the interface to a transport
@@ -747,7 +813,7 @@ func (r *clientRunner) close() {
 	defer r.mu.Unlock()
 	if r.dev != nil {
 		r.dev.Close()
-		r.dev, r.held = nil, nil
+		r.dev, r.held, r.protected = nil, nil, nil
 	}
 }
 
@@ -786,11 +852,19 @@ func (r *clientRunner) up(s tunnel.Session, p tunnel.Params) (string, *heldDevic
 		// Routes kept outside the tunnel for addresses this client
 		// tried but does not use now (failed attempts, an old server
 		// or CDN address) go: only the session's own one stays.
-		dev.DropPinsExcept(u)
+		r.dropPins(u)
 	}
-	r.saveState(p)
-	r.setDNS(p.DNS)
-	r.dropUnroutedDNS(p, p.Routes)
+	inPlace := withoutKeep(p.Routes, s.Underlay())
+	pinned := r.pinned(s.Underlay())
+	r.saveState(withRoutes(p, inPlace))
+	if dnsRouted(p.DNS, p, inPlace, pinned) {
+		r.setDNS(p.DNS)
+	} else {
+		r.log.Warn("not using the server's DNS: it is on an address of the server itself, which the tunnel runs to outside the tunnel, so lookups would go out unprotected; the system's own resolver stays", "dns", p.DNS)
+	}
+	// pinned again: a dial running meanwhile may have pinned the DNS
+	// server's address after the check above.
+	r.dropUnroutedDNS(p, inPlace, r.pinned(s.Underlay()))
 	r.takeInvite(p.Invite)
 	return dev.Name(), created, nil
 }
@@ -991,22 +1065,27 @@ func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, seen tunnel
 				routes, retry = p.Routes, 0
 			}
 		}
+		inPlace, pinned := withoutKeep(routes, s.Underlay()), r.pinned(s.Underlay())
 		// The server's DNS is used only once the routes that take it
 		// through the tunnel are in place: before, lookups would go to
 		// it over the normal network. (The server routes its DNS
 		// servers; see withHosts.)
 		if r.dns != nil && len(p.DNS) > 0 && !slices.Equal(p.DNS, r.dns.nowOrNil()) &&
-			dnsRouted(p.DNS, p, routes) {
+			dnsRouted(p.DNS, p, inPlace, pinned) {
 			r.setDNS(p.DNS)
 		}
 		// After the set: a DNS server that took over needs no restore
 		// first, and one that could not be set is still dropped.
-		r.dropUnroutedDNS(p, routes)
+		// pinned again: a dial running meanwhile may have pinned the
+		// DNS server's address after the check above.
+		r.dropUnroutedDNS(p, inPlace, r.pinned(s.Underlay()))
 		if p.Invite != seen.Invite {
 			r.takeInvite(p.Invite)
 		}
 		if !slices.Equal(p.Routes, seen.Routes) || !slices.Equal(p.DNS, seen.DNS) {
-			r.saveState(p)
+			// Without the route to the server's own address, so that
+			// the next start does not block it either.
+			r.saveState(withRoutes(p, withoutKeep(p.Routes, s.Underlay())))
 		}
 		seen = p
 		select {
@@ -1025,16 +1104,17 @@ func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, seen tunnel
 // is, the system's own DNS comes back. A prefix the kill switch blocks
 // counts as covered (lookups there go nowhere). A DNS server the session
 // itself announces without routing it (an older server) is left alone,
-// as setDNS would put it back anyway.
-func (r *clientRunner) dropUnroutedDNS(p tunnel.Params, inPlace []netip.Prefix) {
+// as setDNS would put it back anyway. A DNS server on an address pinned
+// outside the tunnel is never kept.
+func (r *clientRunner) dropUnroutedDNS(p tunnel.Params, inPlace []netip.Prefix, pinned []netip.Addr) {
 	now := r.dns.nowOrNil()
 	r.mu.Lock()
 	covered := slices.Concat(inPlace, r.applied.Block)
 	r.mu.Unlock()
 	var keep []netip.Addr
 	for _, a := range now {
-		if inTunnel(a, p.Addresses, covered) ||
-			(slices.Contains(p.DNS, a) && !inTunnel(a, p.Addresses, p.Routes)) {
+		if !slices.Contains(pinned, a.Unmap()) && (inTunnel(a, p.Addresses, covered) ||
+			(slices.Contains(p.DNS, a) && !inTunnel(a, p.Addresses, p.Routes))) {
 			keep = append(keep, a)
 		}
 	}
@@ -1080,12 +1160,32 @@ func (r *clientRunner) dropUnroutedDNS(p tunnel.Params, inPlace []netip.Prefix) 
 	r.dropNext = time.Now().Add(r.dropWait)
 }
 
+// pinned lists the addresses kept outside the tunnel: the one the session
+// runs to and every one Protect pinned on this interface since the last
+// dropPins. An address of the server not dialled yet is still reached
+// through the tunnel; a dial to it pins it and drops a DNS server on it
+// (dropPinnedDNS).
+func (r *clientRunner) pinned(underlay netip.Addr) []netip.Addr {
+	var out []netip.Addr
+	if underlay.IsValid() {
+		out = append(out, underlay.Unmap())
+	}
+	r.mu.Lock()
+	for _, a := range r.protected {
+		if !slices.Contains(out, a) {
+			out = append(out, a)
+		}
+	}
+	r.mu.Unlock()
+	return out
+}
+
 // dnsCovered returns the servers of dns that routes, or the networks of
-// addrs, take into the tunnel.
-func dnsCovered(dns []netip.Addr, addrs, routes []netip.Prefix) []netip.Addr {
+// addrs, take into the tunnel, leaving out any pinned outside it.
+func dnsCovered(dns []netip.Addr, addrs, routes []netip.Prefix, pinned []netip.Addr) []netip.Addr {
 	var in []netip.Addr
 	for _, a := range dns {
-		if inTunnel(a, addrs, routes) {
+		if !slices.Contains(pinned, a.Unmap()) && inTunnel(a, addrs, routes) {
 			in = append(in, a)
 		}
 	}
@@ -1095,9 +1195,14 @@ func dnsCovered(dns []netip.Addr, addrs, routes []netip.Prefix) []netip.Addr {
 // dnsRouted reports whether the DNS servers the session wants to go
 // through the tunnel do so with the routes in place. A DNS server the
 // session's routes do not take into the tunnel either is not held back:
-// waiting would not change where its lookups go.
-func dnsRouted(dns []netip.Addr, p tunnel.Params, inPlace []netip.Prefix) bool {
+// waiting would not change where its lookups go. A DNS server on a pinned
+// address (one of the server's own, which the tunnel runs to) never goes
+// through the tunnel, whatever the routes: the pin is more specific.
+func dnsRouted(dns []netip.Addr, p tunnel.Params, inPlace []netip.Prefix, pinned []netip.Addr) bool {
 	for _, a := range dns {
+		if slices.Contains(pinned, a.Unmap()) {
+			return false
+		}
 		if inTunnel(a, p.Addresses, p.Routes) && !inTunnel(a, p.Addresses, inPlace) {
 			return false
 		}

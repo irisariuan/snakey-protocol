@@ -33,6 +33,24 @@ func TestDNSRouted(t *testing.T) {
 			t.Errorf("dnsRouted(%v, in place %v) = %v, want %v", c.dns, c.inPlace, got, c.want)
 		}
 	}
+
+	// The server may write the route for a mapped DNS address as an IPv6
+	// host route, and a DNS address may carry a zone: neither may slip by.
+	q := tunnel.Params{Routes: []netip.Prefix{pfx("::ffff:1.1.1.1/128"), pfx("fd00::/64")}}
+	for _, c := range []struct {
+		dns     []netip.Addr
+		inPlace []netip.Prefix
+		want    bool
+	}{
+		{[]netip.Addr{a("::ffff:1.1.1.1")}, nil, false},
+		{[]netip.Addr{a("::ffff:1.1.1.1")}, q.Routes[:1], true},
+		{[]netip.Addr{a("fd00::53%eth0")}, nil, false},
+		{[]netip.Addr{a("fd00::53%eth0")}, q.Routes[1:], true},
+	} {
+		if got := dnsRouted(c.dns, q, c.inPlace); got != c.want {
+			t.Errorf("dnsRouted(%v, in place %v) = %v, want %v", c.dns, c.inPlace, got, c.want)
+		}
+	}
 }
 
 // When the server moves to a new DNS server and the route that takes it

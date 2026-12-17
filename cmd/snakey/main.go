@@ -960,16 +960,20 @@ func dnsRouted(dns []netip.Addr, p tunnel.Params, inPlace []netip.Prefix) bool {
 
 // inTunnel reports whether routes, or the networks of the interface's own
 // addresses, send a into the tunnel.
+// An IPv4-mapped address counts both ways, as the route for it may be
+// written either way; a zone is dropped (Contains never matches one).
 func inTunnel(a netip.Addr, addrs, routes []netip.Prefix) bool {
-	a = a.Unmap()
-	for _, r := range routes {
-		if r.Contains(a) {
-			return true
+	a = a.WithZone("")
+	for _, b := range []netip.Addr{a, a.Unmap()} {
+		for _, r := range routes {
+			if r.Contains(b) {
+				return true
+			}
 		}
-	}
-	for _, p := range addrs {
-		if p.Masked().Contains(a) {
-			return true
+		for _, p := range addrs {
+			if p.Masked().Contains(b) {
+				return true
+			}
 		}
 	}
 	return false

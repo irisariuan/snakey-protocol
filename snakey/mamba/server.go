@@ -142,15 +142,13 @@ func (s *Server) Offload() (tx, rx bool) { return s.socks[0].offloading() }
 // Dropped counts packets the server threw away without answering.
 func (s *Server) Dropped() uint64 { return s.dropped.Load() }
 
-// Close stops the server and ends its sessions.
+// Close stops the server and ends its sessions. The sessions end first,
+// while the sockets are still open, so each can tell its client (a
+// client that takes updates then connects again at once).
 func (s *Server) Close() error {
 	s.once.Do(func() { close(s.done) })
-	var err error
-	for _, sock := range s.socks {
-		if e := sock.conn.Close(); e != nil {
-			err = e
-		}
-	}
+	// No session starts once done is closed (handshake checks it under
+	// mu), so this list has them all.
 	s.mu.Lock()
 	all := make([]*serverSession, 0, len(s.byKey))
 	for _, ss := range s.byKey {
@@ -159,6 +157,12 @@ func (s *Server) Close() error {
 	s.mu.Unlock()
 	for _, ss := range all {
 		ss.Close()
+	}
+	var err error
+	for _, sock := range s.socks {
+		if e := sock.conn.Close(); e != nil {
+			err = e
+		}
 	}
 	return err
 }
@@ -336,6 +340,14 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	}
 	fresh := ss == nil
 	if fresh {
+		select {
+		case <-s.done:
+			// The server is closing: Close may already have ended
+			// the sessions it knows, so none starts now.
+			s.mu.Unlock()
+			return
+		default:
+		}
 		ss = &serverSession{srv: s, key: pub, dev: dev, mtu: p.MTU,
 			in: make(chan *[]byte, queueLen), done: make(chan struct{})}
 		ss.params.Store(p)

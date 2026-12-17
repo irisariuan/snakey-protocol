@@ -101,7 +101,7 @@ func (h onMessage) WithGroup(string) slog.Handler      { return h }
 
 // runServe runs r.serve with up until the session has handed over want
 // packets, checks them, and ends the session.
-func runServe(t *testing.T, r *clientRunner, up func(tunnel.Session, tunnel.Params) (string, error), want ...byte) {
+func runServe(t *testing.T, r *clientRunner, up func(tunnel.Session, tunnel.Params) (string, *heldDevice, error), want ...byte) {
 	t.Helper()
 	s := newFakeSession()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -156,11 +156,11 @@ func TestServeCarriesPacketsSentAtConnect(t *testing.T) {
 			t.Error("the holder did not take the packet sent at the log line")
 		}
 	}})
-	up := func(tunnel.Session, tunnel.Params) (string, error) {
+	up := func(tunnel.Session, tunnel.Params) (string, *heldDevice, error) {
 		if !d.send([]byte{0x45, 2}, 2) {
-			return "", errors.New("the holder did not take the packet sent while the routes went up")
+			return "", nil, errors.New("the holder did not take the packet sent while the routes went up")
 		}
-		return "tun-test", nil
+		return "tun-test", nil, nil
 	}
 	runServe(t, r, up, 2, 3)
 }
@@ -177,14 +177,15 @@ func TestServeCarriesPacketsOnANewInterface(t *testing.T) {
 			t.Error("the holder did not take the packet sent at the log line")
 		}
 	}})
-	up := func(tunnel.Session, tunnel.Params) (string, error) {
+	up := func(tunnel.Session, tunnel.Params) (string, *heldDevice, error) {
+		h := hold(d)
 		r.mu.Lock()
-		r.held = hold(d)
+		r.held = h
 		r.mu.Unlock()
 		if !d.send([]byte{0x45, 1}, 1) {
-			return "", errors.New("the holder did not take the packet sent while the routes went up")
+			return "", nil, errors.New("the holder did not take the packet sent while the routes went up")
 		}
-		return "tun-test", nil
+		return "tun-test", h, nil
 	}
 	runServe(t, r, up, 1, 2)
 }

@@ -176,6 +176,7 @@ func TestLinuxExactRouteKeepsServerOutside(t *testing.T) {
 	if r := hostRoute(t, other); r != "" {
 		t.Fatalf("exact route for %s left after Configure: %q", other, r)
 	}
+
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -183,5 +184,52 @@ func TestLinuxExactRouteKeepsServerOutside(t *testing.T) {
 		if r := hostRoute(t, a); r != "" {
 			t.Fatalf("route for %s left after Close: %q", a, r)
 		}
+	}
+}
+
+// TestLinuxUnpinnedServerExactRoute: a route for exactly the server with
+// no network around it leaves the server on the system's own route, with
+// no pin. Dropping the other pins once the session is up must not put that
+// tunnel route in.
+func TestLinuxUnpinnedServerExactRoute(t *testing.T) {
+	rootTest(t)
+	d, err := Open("", 1400)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	keep := netip.MustParseAddr("198.51.100.7")
+	other := netip.MustParseAddr("203.0.113.9")
+	err = d.Configure(Settings{
+		MTU:       1400,
+		Addresses: []netip.Prefix{netip.MustParsePrefix("10.99.0.2/32")},
+		Routes:    []netip.Prefix{netip.PrefixFrom(keep, 32), netip.MustParsePrefix("203.0.113.0/24")},
+		Keep:      keep,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Protect(other); err != nil {
+		t.Fatal(err)
+	}
+	d.DropPinsExcept(keep)
+	if r := hostRoute(t, keep); r != "" {
+		t.Fatalf("DropPinsExcept put in a route for the server: %q", r)
+	}
+	if _, dev, err := currentRoute(keep); err != nil || dev == d.Name() {
+		t.Fatalf("server goes into the tunnel: %s, %v", dev, err)
+	}
+	if r := hostRoute(t, other); r != "" {
+		t.Fatalf("pin for %s not dropped: %q", other, r)
+	}
+	// After a failed dial every pin goes (no address in use), and the
+	// server's exact route may go in: nothing is up to leak through.
+	// The next dial's Protect takes it out again.
+	d.DropPinsExcept(netip.Addr{})
+	if err := d.Protect(keep); err != nil {
+		t.Fatal(err)
+	}
+	if _, dev, err := currentRoute(keep); err != nil || dev == d.Name() {
+		t.Fatalf("server not taken out of the tunnel by Protect: %s, %v", dev, err)
 	}
 }

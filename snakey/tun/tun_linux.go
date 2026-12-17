@@ -243,9 +243,11 @@ func (d *Device) DropPinsExcept(keep netip.Addr) {
 	}
 	// A tunnel route for exactly an address that was pinned was left
 	// out; with the pin gone it goes in, or traffic to the address
-	// would leave by the system's own route.
+	// would leave by the system's own route. Not for keep: its exact
+	// route was left out even when nothing else covered keep (so keep
+	// never got a pin), and it must stay out of the tunnel.
 	d.excluded = slices.DeleteFunc(d.excluded, func(r netip.Prefix) bool {
-		if _, pinned := d.pins[r.Addr()]; pinned {
+		if _, pinned := d.pins[r.Addr()]; pinned || r.Addr() == keep {
 			return false
 		}
 		if run("ip", "route", "replace", r.String(), "dev", d.name) != nil {

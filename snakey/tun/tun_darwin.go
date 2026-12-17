@@ -12,27 +12,37 @@ import (
 
 const defaultName = "utun"
 
-// Configure applies the settings with ifconfig and route. The server pin
-// is tested on a macOS runner (tun_darwin_test.go, CI job tun-macos).
+// Configure applies the settings with ifconfig and route. It can be called
+// again with new settings: what is new is added first, what is no longer
+// wanted is removed after. The server pin and address changes are tested
+// on a macOS runner (tun_darwin_test.go, CI job tun-macos).
 func (d *Device) Configure(s Settings) error {
 	if err := run("ifconfig", d.name, "mtu", strconv.Itoa(s.MTU), "up"); err != nil {
 		return err
 	}
 	for _, a := range s.Addresses {
+		if a.Bits() < a.Addr().BitLen() {
+			s.Routes = append(s.Routes, a.Masked())
+		}
+		if slices.Contains(d.addrs, a) {
+			continue
+		}
+		// "alias" adds the address next to the others. Without it
+		// ifconfig first deletes the interface's first address of the
+		// family (network_cmds ifconfig.c setifaddr sets clearaddr; xnu
+		// in.c SIOCDIFADDR falls back to the first IPv4 address), so a
+		// second IPv4 address would replace the first.
 		var err error
 		if a.Addr().Is4() {
 			// A utun interface is point-to-point: local and peer
 			// address. The peer is set to the same address and real
 			// reachability comes from the routes below.
-			err = run("ifconfig", d.name, "inet", a.Addr().String(), a.Addr().String(), "netmask", "255.255.255.255")
+			err = run("ifconfig", d.name, "inet", a.Addr().String(), a.Addr().String(), "netmask", "255.255.255.255", "alias")
 		} else {
-			err = run("ifconfig", d.name, "inet6", a.Addr().String(), "prefixlen", strconv.Itoa(a.Bits()))
+			err = run("ifconfig", d.name, "inet6", a.Addr().String(), "prefixlen", strconv.Itoa(a.Bits()), "alias")
 		}
 		if err != nil {
 			return err
-		}
-		if a.Bits() < a.Addr().BitLen() {
-			s.Routes = append(s.Routes, a.Masked())
 		}
 	}
 	routes := splitDefault(append(append([]netip.Prefix(nil), s.Routes...), s.Block...))
@@ -71,6 +81,19 @@ func (d *Device) Configure(s Settings) error {
 		if !slices.Contains(routes, old) {
 			run("route", "-n", "delete", family(old.Addr()), "-net", old.String(), "-interface", d.name)
 		}
+	}
+	// Addresses the new settings no longer have go last, once the new
+	// ones and their routes are in place. An address that only changed
+	// its prefix length was updated in place above and stays.
+	for _, old := range d.addrs {
+		if slices.ContainsFunc(s.Addresses, func(a netip.Prefix) bool { return a.Addr() == old.Addr() }) {
+			continue
+		}
+		fam := "inet"
+		if old.Addr().Is6() {
+			fam = "inet6"
+		}
+		run("ifconfig", d.name, fam, old.Addr().String(), "-alias")
 	}
 	d.addrs = append([]netip.Prefix(nil), s.Addresses...)
 	d.routes = routes

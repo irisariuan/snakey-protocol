@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -263,6 +264,67 @@ func TestDarwinServerStaysOutside(t *testing.T) {
 	for _, a := range []netip.Addr{keep, other, onLink} {
 		if r := mustRoute(t, a, a.String()); r.isHost(a) {
 			t.Fatalf("pin for %s left after Close: %+v", a, r)
+		}
+	}
+}
+
+// addrsOf lists the interface's addresses, less IPv6 link-local ones.
+func addrsOf(t *testing.T, name string) []netip.Addr {
+	t.Helper()
+	ifi, err := net.InterfaceByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := ifi.Addrs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []netip.Addr
+	for _, a := range list {
+		p, err := netip.ParsePrefix(a.String())
+		if err != nil {
+			t.Fatalf("%s: %v", a, err)
+		}
+		if !p.Addr().IsLinkLocalUnicast() {
+			out = append(out, p.Addr())
+		}
+	}
+	slices.SortFunc(out, netip.Addr.Compare)
+	return out
+}
+
+// TestDarwinAddressesChange checks that Configure keeps every address it
+// is given and removes the ones a later call no longer has.
+func TestDarwinAddressesChange(t *testing.T) {
+	rootTest(t)
+	d, err := Open("", 1400)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	pp := netip.MustParsePrefix
+	steps := []struct {
+		addrs []netip.Prefix
+		want  []string
+	}{
+		{[]netip.Prefix{pp("10.99.0.2/32"), pp("10.99.0.3/32"), pp("fd00:99::2/128")}, []string{"10.99.0.2", "10.99.0.3", "fd00:99::2"}},
+		// Same again: nothing changes, no error.
+		{[]netip.Prefix{pp("10.99.0.2/32"), pp("10.99.0.3/32"), pp("fd00:99::2/128")}, []string{"10.99.0.2", "10.99.0.3", "fd00:99::2"}},
+		// One kept, one replaced, IPv6 replaced.
+		{[]netip.Prefix{pp("10.99.0.3/32"), pp("10.99.0.4/32"), pp("fd00:99::3/128")}, []string{"10.99.0.3", "10.99.0.4", "fd00:99::3"}},
+		{[]netip.Prefix{pp("10.99.0.5/32")}, []string{"10.99.0.5"}},
+	}
+	for i, st := range steps {
+		if err := d.Configure(Settings{MTU: 1400, Addresses: st.addrs}); err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+		var want []netip.Addr
+		for _, w := range st.want {
+			want = append(want, netip.MustParseAddr(w))
+		}
+		slices.SortFunc(want, netip.Addr.Compare)
+		if got := addrsOf(t, d.Name()); !slices.Equal(got, want) {
+			t.Fatalf("step %d: addresses %v, want %v", i, got, want)
 		}
 	}
 }

@@ -366,12 +366,19 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	// last two tries (see clientSession.handshake), so when the round trip
 	// is longer than its retry it may finish with the older answer.
 	// Both are replaced in one step, so a packet promoting the older
-	// keys at the same moment cannot also wipe out these.
-	var prev *keys
-	if p := ss.pend.Load(); p != nil {
-		prev = p.next
+	// keys at the same moment (on another socket's goroutine) cannot
+	// wipe out these, nor be undone by them. Handshakes run under s.mu
+	// and accepted only clears pend, so this loops at most twice.
+	for {
+		p := ss.pend.Load()
+		var prev *keys
+		if p != nil {
+			prev = p.next
+		}
+		if ss.pend.CompareAndSwap(p, &pendingKeys{next: k, alt: prev}) {
+			break
+		}
 	}
-	ss.pend.Store(&pendingKeys{next: k, alt: prev})
 	s.mu.Unlock()
 
 	ss.write([][]byte{out})

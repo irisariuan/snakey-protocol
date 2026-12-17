@@ -85,17 +85,47 @@ func (d *Device) Configure(s Settings) error {
 	// Addresses the new settings no longer have go last, once the new
 	// ones and their routes are in place. An address that only changed
 	// its prefix length was updated in place above and stays.
+	var gone []netip.Prefix
 	for _, old := range d.addrs {
-		if slices.ContainsFunc(s.Addresses, func(a netip.Prefix) bool { return a.Addr() == old.Addr() }) {
+		if !slices.ContainsFunc(s.Addresses, func(a netip.Prefix) bool { return a.Addr() == old.Addr() }) {
+			gone = append(gone, old)
+		}
+	}
+	// A route keeps the interface address it was added with as its
+	// source address (rt_ifa), and removing that address does not move
+	// it. Point the tunnel's routes of that family at a new address
+	// first: "route change" with -ifa updates the route in place, so
+	// there is no moment without it (xnu rtsock.c RTM_CHANGE ->
+	// rt_setif -> rtsetifa).
+	for _, is4 := range []bool{true, false} {
+		if !slices.ContainsFunc(gone, func(p netip.Prefix) bool { return p.Addr().Is4() == is4 }) {
 			continue
 		}
+		i := slices.IndexFunc(s.Addresses, func(p netip.Prefix) bool { return p.Addr().Is4() == is4 })
+		if i < 0 {
+			continue
+		}
+		src := s.Addresses[i].Addr().String()
+		for _, r := range routes {
+			if r.Addr().Is4() == is4 {
+				run("route", "-n", "change", family(r.Addr()), "-net", r.String(), "-interface", d.name, "-ifa", src)
+			}
+		}
+	}
+	addrs := append([]netip.Prefix(nil), s.Addresses...)
+	for _, old := range gone {
 		fam := "inet"
 		if old.Addr().Is6() {
 			fam = "inet6"
 		}
-		run("ifconfig", d.name, fam, old.Addr().String(), "-alias")
+		if err := run("ifconfig", d.name, fam, old.Addr().String(), "-alias"); err != nil {
+			// Keep it on the list so that the next Configure tries
+			// again. Not an error: the tunnel's routes are in place,
+			// and failing here would tear them down.
+			addrs = append(addrs, old)
+		}
 	}
-	d.addrs = append([]netip.Prefix(nil), s.Addresses...)
+	d.addrs = addrs
 	d.routes = routes
 	if covers(routes, s.Keep) {
 		// A network route the server was left on can be less specific

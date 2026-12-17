@@ -314,8 +314,11 @@ func TestDarwinAddressesChange(t *testing.T) {
 		{[]netip.Prefix{pp("10.99.0.3/32"), pp("10.99.0.4/32"), pp("fd00:99::3/128")}, []string{"10.99.0.3", "10.99.0.4", "fd00:99::3"}},
 		{[]netip.Prefix{pp("10.99.0.5/32")}, []string{"10.99.0.5"}},
 	}
+	// A tunnel route (benchmarking range, unused) to check the source
+	// address the system picks for it. A UDP connect sends nothing.
+	route := netip.MustParsePrefix("198.18.0.0/15")
 	for i, st := range steps {
-		if err := d.Configure(Settings{MTU: 1400, Addresses: st.addrs}); err != nil {
+		if err := d.Configure(Settings{MTU: 1400, Addresses: st.addrs, Routes: []netip.Prefix{route}}); err != nil {
 			t.Fatalf("step %d: %v", i, err)
 		}
 		var want []netip.Addr
@@ -325,6 +328,15 @@ func TestDarwinAddressesChange(t *testing.T) {
 		slices.SortFunc(want, netip.Addr.Compare)
 		if got := addrsOf(t, d.Name()); !slices.Equal(got, want) {
 			t.Fatalf("step %d: addresses %v, want %v", i, got, want)
+		}
+		c, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(198, 18, 0, 1), Port: 9})
+		if err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+		src, _ := netip.AddrFromSlice(c.LocalAddr().(*net.UDPAddr).IP)
+		c.Close()
+		if !slices.Contains(want, src.Unmap()) {
+			t.Fatalf("step %d: source address %s for the tunnel route, want one of %v", i, src, want)
 		}
 	}
 }

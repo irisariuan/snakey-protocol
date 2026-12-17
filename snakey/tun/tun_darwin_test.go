@@ -354,3 +354,30 @@ func TestDarwinAddressesChange(t *testing.T) {
 		}
 	}
 }
+
+// TestDarwinUnpinnedServerExactRoute: the server pushes a route for
+// exactly the server's own address and nothing wider covers it, so
+// Configure leaves it out without pinning. Dropping the other pins once
+// the session is up must not send the server into the tunnel.
+func TestDarwinUnpinnedServerExactRoute(t *testing.T) {
+	rootTest(t)
+	d, err := Open("", 1400)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	server := netip.MustParseAddr("198.51.100.77")
+	err = d.Configure(Settings{
+		MTU:       1400,
+		Addresses: []netip.Prefix{netip.MustParsePrefix("10.99.0.2/32")},
+		Routes:    []netip.Prefix{netip.PrefixFrom(server, 32), netip.MustParsePrefix("203.0.113.0/24")},
+		Keep:      server,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.DropPinsExcept(server)
+	if r := mustRoute(t, server, server.String()); r.iface == d.Name() {
+		t.Fatalf("server sent into the tunnel: %+v", r)
+	}
+}

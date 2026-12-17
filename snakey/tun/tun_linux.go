@@ -162,7 +162,10 @@ func (d *Device) addPinLocked(a netip.Addr, via, dev string) error {
 		d.pins = make(map[netip.Addr]pinRoute)
 	}
 	d.pins[a] = pinRoute{gateway: via, iface: dev}
-	d.addCleanup(host, func() { run("ip", "route", "del", host) })
+	// Undone with the same next hop, so a route that replaced the pin
+	// meanwhile is left alone.
+	del := pinArgs("del", host, via, dev)
+	d.addCleanup(host, func() { run("ip", del...) })
 	return nil
 }
 
@@ -201,13 +204,33 @@ func (d *Device) DropPinsExcept(keep netip.Addr) {
 }
 
 // ownsLocked reports whether the host route for a is still the one this
-// device added (same next hop). d.pmu is held.
+// device added (same next hop). When that cannot be read it says yes, so
+// the record is kept rather than a route forgotten. d.pmu is held.
 func (d *Device) ownsLocked(a netip.Addr, p pinRoute) bool {
-	out, err := output("ip", "route", "show", "exact", netip.PrefixFrom(a, a.BitLen()).String())
-	if err != nil {
-		return false
+	flag := "-4"
+	if a.Is6() {
+		flag = "-6"
 	}
-	return strings.Contains(out, "dev "+p.iface) && (p.gateway == "" || strings.Contains(out, "via "+p.gateway))
+	out, err := output("ip", flag, "route", "show", "exact", netip.PrefixFrom(a, a.BitLen()).String())
+	if err != nil {
+		return true
+	}
+	for line := range strings.SplitSeq(out, "\n") {
+		var via, dev string
+		f := strings.Fields(line)
+		for i := 0; i+1 < len(f); i++ {
+			switch f[i] {
+			case "via":
+				via = f[i+1]
+			case "dev":
+				dev = f[i+1]
+			}
+		}
+		if dev == p.iface && via == p.gateway {
+			return true
+		}
+	}
+	return false
 }
 
 // onLink reports whether the kernel already added this route when the

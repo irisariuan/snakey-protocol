@@ -246,8 +246,8 @@ func TestDarwinServerStaysOutside(t *testing.T) {
 	// the tunnel.
 	d.DropPinsExcept(keep)
 	for _, a := range []netip.Addr{other, onLink} {
-		if r := mustRoute(t, a, a.String()); r.isHost(a) {
-			t.Fatalf("pin for %s left after DropPinsExcept: %+v", a, r)
+		if r := mustRoute(t, a, a.String()); r.isHost(a) || r.iface != d.Name() {
+			t.Fatalf("%s should go into the tunnel after DropPinsExcept: %+v", a, r)
 		}
 	}
 	if r := mustRoute(t, keep, keep.String()); !r.isHost(keep) || r.iface != def.iface {

@@ -52,13 +52,19 @@ func (d *Device) Configure(s Settings) error {
 	// limit: an address pinned later whose exact route is already in
 	// place cannot be pinned (the add fails, so the dial fails; nothing
 	// leaves the tunnel).
+	// DropPinsExcept adds such a route once the pin is gone.
+	var excluded []netip.Prefix
 	d.pmu.Lock()
 	routes = slices.DeleteFunc(routes, func(r netip.Prefix) bool {
 		if r.Bits() != r.Addr().BitLen() {
 			return false
 		}
 		_, pinned := d.pins[r.Addr()]
-		return pinned || r.Addr() == s.Keep.Unmap()
+		if pinned || r.Addr() == s.Keep.Unmap() {
+			excluded = append(excluded, r)
+			return true
+		}
+		return false
 	})
 	d.pmu.Unlock()
 	if covers(routes, s.Keep) {
@@ -133,7 +139,9 @@ func (d *Device) Configure(s Settings) error {
 		}
 	}
 	d.addrs = addrs
-	d.routes = routes
+	d.pmu.Lock()
+	d.routes, d.excluded = routes, excluded
+	d.pmu.Unlock()
 	if covers(routes, s.Keep) {
 		// A network route the server was left on can be less specific
 		// than one of the tunnel's routes; then it goes into the
@@ -293,6 +301,19 @@ func (d *Device) DropPinsExcept(keep netip.Addr) {
 			d.deletePinRoutes(a)
 		}
 	}
+	// A tunnel route for exactly an address that was pinned was left
+	// out by Configure; with the pin gone it goes in, or traffic to the
+	// address would leave by the default route.
+	d.excluded = slices.DeleteFunc(d.excluded, func(r netip.Prefix) bool {
+		if _, pinned := d.pins[r.Addr()]; pinned {
+			return false
+		}
+		if run("route", "-n", "add", family(r.Addr()), "-net", r.String(), "-interface", d.name) != nil {
+			return false
+		}
+		d.routes = append(d.routes, r)
+		return true
+	})
 }
 
 // pinOutsideLocked pins a outside the tunnel. d.pmu is held.

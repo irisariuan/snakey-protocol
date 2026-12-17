@@ -9,7 +9,11 @@ import (
 // hostRoute returns the main table's host route for a, or "".
 func hostRoute(t *testing.T, a netip.Addr) string {
 	t.Helper()
-	out, err := output("ip", "route", "show", "exact", netip.PrefixFrom(a, a.BitLen()).String())
+	flag := "-4"
+	if a.Is6() {
+		flag = "-6"
+	}
+	out, err := output("ip", flag, "route", "show", "exact", netip.PrefixFrom(a, a.BitLen()).String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,6 +52,26 @@ func TestLinuxDropPinsExcept(t *testing.T) {
 	d.DropPinsExcept(keep)
 	if r := hostRoute(t, other); r != "" {
 		t.Fatalf("pin for %s left after DropPinsExcept: %q", other, r)
+	}
+	if _, dev, err := currentRoute(other); err != nil || dev != d.Name() {
+		t.Fatalf("%s does not go into the tunnel after DropPinsExcept: %s, %v", other, dev, err)
+	}
+	// A route that replaced a pin is not the pin: neither DropPinsExcept
+	// nor Close removes it.
+	if err := d.Protect(other); err != nil {
+		t.Fatal(err)
+	}
+	host := netip.PrefixFrom(other, 32).String()
+	if err := run("ip", "route", "replace", host, "dev", "lo"); err != nil {
+		t.Fatal(err)
+	}
+	defer run("ip", "route", "del", host, "dev", "lo")
+	d.DropPinsExcept(keep)
+	if r := hostRoute(t, other); !strings.Contains(r, "dev lo") {
+		t.Fatalf("someone else's route for %s removed: %q", other, r)
+	}
+	if err := run("ip", "route", "del", host, "dev", "lo"); err != nil {
+		t.Fatal(err)
 	}
 	if r := hostRoute(t, keep); r == "" {
 		t.Fatal("pin for the session's address dropped")

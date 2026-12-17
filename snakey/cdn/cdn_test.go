@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -993,5 +994,148 @@ func TestDialRefusesRedirects(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "302") {
 		t.Fatalf("error does not name the redirect: %v", err)
+	}
+}
+
+// failingConn refuses every write once broken is set. Its Close waits
+// for release when that is set: a link whose close takes its time, as
+// the close of a WebSocket can.
+type failingConn struct {
+	net.Conn
+	broken  atomic.Bool
+	release chan struct{}
+}
+
+func (c *failingConn) Close() error {
+	if c.release != nil {
+		<-c.release
+	}
+	return c.Conn.Close()
+}
+
+func (c *failingConn) Write(b []byte) (int, error) {
+	if c.broken.Load() {
+		return 0, errors.New("the link is gone")
+	}
+	return c.Conn.Write(b)
+}
+
+// A session whose write fails ends at once, for its reader too. TLS
+// refuses every write after a failed one, and a reader that the peer
+// keeps feeding would otherwise hold the session up while every packet
+// given to it is lost.
+func TestWSWriteErrorEndsSession(t *testing.T) {
+	// Both ways a packet is written: several in one write (flush), and
+	// one frame of its own (writeLocked: also keepalives and notices).
+	t.Run("batch", func(t *testing.T) {
+		writeErrorEndsSession(t, func(s *session, pkt func() []byte) error {
+			return s.WritePackets([][]byte{pkt(), pkt()})
+		})
+	})
+	t.Run("single", func(t *testing.T) {
+		writeErrorEndsSession(t, func(s *session, pkt func() []byte) error {
+			s.wmu.Lock()
+			defer s.wmu.Unlock()
+			return s.writeLocked(framePacket, pkt(), 0)
+		})
+	})
+}
+
+func writeErrorEndsSession(t *testing.T, write func(*session, func() []byte) error) {
+	serverID, serverPin := testkit.Identity(t, "server")
+	clientID, clientPin := testkit.Identity(t, "phone")
+	allow, err := auth.NewAllowList([]auth.Device{{Name: "phone", Pin: clientPin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	// The peer: a server that reads what comes and sends a keepalive
+	// every few milliseconds, so the session's reader never idles.
+	go func() {
+		tc := tls.Server(b, auth.ServerTLS(serverID, allow, ALPN))
+		if tc.Handshake() != nil {
+			return
+		}
+		go io.Copy(io.Discard, tc)
+		frame, _ := appendFrame(nil, frameKeepalive, nil, 0)
+		for {
+			if _, err := tc.Write(frame); err != nil {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	conf, err := auth.ClientTLS(clientID, serverPin, "snakey", ALPN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := &failingConn{Conn: a, release: make(chan struct{})}
+	releaseLink := sync.OnceFunc(func() { close(link.release) })
+	tc := tls.Client(link, conf)
+	if err := tc.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	s := newSession(tc, tunnel.Params{MTU: tunnel.DefaultMTU}, "test", shape.Off, nil)
+	defer s.Close()
+	defer releaseLink()
+	readErr := make(chan error, 1)
+	go func() {
+		buf := make([]byte, tunnel.MaxMTU)
+		for {
+			if _, err := s.ReadPacket(buf); err != nil {
+				readErr <- err
+				return
+			}
+		}
+	}()
+	pkt := func() []byte { return testkit.UDP4(clientAddr, lanHost, 200, 1) }
+	if _, err := s.WritePacket(pkt()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-readErr:
+		t.Fatalf("the reader ended while the link was fine: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	link.broken.Store(true)
+	// The link's close is held until releaseLink: neither the write
+	// that fails nor a writer after it may wait for it.
+	wrote := make(chan error, 2)
+	go func() { wrote <- write(s, pkt) }()
+	go func() {
+		_, err := s.WritePacket(pkt())
+		wrote <- err
+	}()
+	for range 2 {
+		select {
+		case err := <-wrote:
+			if err == nil {
+				t.Fatal("a write on a broken link reported no error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("a write on a broken link waited for the link to close")
+		}
+	}
+	// The router writes on until the reader has ended: those writes
+	// fail too and must not each leave a goroutine waiting for the close.
+	before := runtime.NumGoroutine()
+	for range 2000 {
+		if _, err := s.WritePacket(pkt()); err == nil {
+			t.Fatal("a write on a broken link reported no error")
+		}
+	}
+	if grew := runtime.NumGoroutine() - before; grew > 100 {
+		t.Fatalf("2000 failed writes left %d goroutines behind", grew)
+	}
+	releaseLink()
+	select {
+	case <-readErr:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the reader went on after a write had failed")
+	}
+	if _, err := s.WritePacket(pkt()); err == nil {
+		t.Fatal("a write on an ended session reported no error")
 	}
 }

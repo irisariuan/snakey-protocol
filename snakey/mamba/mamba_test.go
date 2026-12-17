@@ -34,6 +34,9 @@ type world struct {
 	sessionsSeen chan tunnel.Session
 	listen       func(addr string) (*Server, error)
 	passthrough  bool // for servers listened to from now on
+	// lookupHook, if set, runs each time the server looks up a device's
+	// parameters, before they are returned.
+	lookupHook atomic.Pointer[func()]
 }
 
 func newWorld(t *testing.T, policy shape.Policy) *world {
@@ -49,6 +52,9 @@ func newWorld(t *testing.T, policy shape.Policy) *world {
 	w := &world{srvDev: dev, srvPub: srvPub, cliKey: cliKey, cliPub: cliPub, policy: policy, sessionsSeen: make(chan tunnel.Session, 8)}
 	ep := &tunnel.Endpoint{
 		Lookup: func(auth.Device) (tunnel.Params, bool) {
+			if h := w.lookupHook.Load(); h != nil {
+				(*h)()
+			}
 			return tunnel.Params{
 				Addresses: []netip.Prefix{netip.PrefixFrom(clientAddr, 32)},
 				Routes:    []netip.Prefix{netip.MustParsePrefix("10.99.0.0/24"), netip.MustParsePrefix("192.168.50.0/24")},

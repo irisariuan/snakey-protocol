@@ -382,6 +382,13 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 			ss = cur
 		}
 	}
+	if ss != nil && ss.sid != sid {
+		// Another handshake of this device made the session after this
+		// one read it, so message 2 names a numbering the session does
+		// not have. The client tries again within a second.
+		s.mu.Unlock()
+		return
+	}
 	fresh := ss == nil
 	if fresh {
 		// Message 2 named sid and rev: a session that replaces revOf

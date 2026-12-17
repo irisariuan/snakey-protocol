@@ -407,14 +407,22 @@ func (s *clientSession) slow(pkt []byte) {
 		// already took that is newer than that stays; a new numbering
 		// (the server restarted or replaced the session) starts over, so
 		// its updates are taken from the first.
+		// Updates up to the one message 2 carries are then done: a late
+		// copy of an older one must not undo these parameters. A server
+		// that named its numbering before and now sends no name was
+		// replaced by an older build, which numbers from 1 again.
 		older := false
-		if m.MambaSession != "" && m.MambaRev != nil {
-			if m.MambaSession == s.srvSID {
-				older = *m.MambaRev < s.lastRev.Load()
+		switch {
+		case m.MambaSession != "" && m.MambaRev != nil:
+			if m.MambaSession == s.srvSID && *m.MambaRev < s.lastRev.Load() {
+				older = true
 			} else {
 				s.srvSID = m.MambaSession
 				s.lastRev.Store(*m.MambaRev)
 			}
+		case s.srvSID != "":
+			s.srvSID = ""
+			s.lastRev.Store(0)
 		}
 		if !older {
 			s.params.Store(p)

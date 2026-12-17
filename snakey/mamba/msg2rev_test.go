@@ -133,3 +133,31 @@ func TestMsg2FieldsCompatible(t *testing.T) {
 		t.Fatalf("from an old server: %+v, %v", m, err)
 	}
 }
+
+// A rekey's message 2 carries update 1's parameters (the server read them
+// after update 1); a copy of update 1 that arrives after it must not undo
+// them.
+func TestLateUpdateCopyAfterRekey(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	cs := w.dial(t, nil).(*clientSession)
+	ss := serverSessionOf(t, w)
+	first := cs.cur.Load()
+	current := ss.Params()
+	old := withDNS(current, "10.99.0.53")
+	// As if update 1 (old) was made and the parameters changed again
+	// before any copy of it reached the client.
+	ss.rev.Store(1)
+	cs.mu.Lock()
+	cs.rekey = 0
+	cs.mu.Unlock()
+	waitFor(t, "the rekey", func() bool { return cs.cur.Load() != first })
+	if got := cs.lastRev.Load(); got != 1 {
+		t.Fatalf("client's last update %d after a message 2 that carries update 1", got)
+	}
+	old.Passthrough, old.Updates = true, true
+	body, _ := json.Marshal(old)
+	cs.fromServer(updateMessage(1, body))
+	if got := dnsOf(cs.Params()); got != dnsOf(current) {
+		t.Fatalf("late copy of update 1 undid message 2: DNS %s", got)
+	}
+}

@@ -66,8 +66,9 @@ server -> client  msg2 = e (32) | payload (params JSON, +16) | mac1 (16)
   plus `MambaSession` (a random name for the server session's numbering of
   updates) and `MambaRev` (the newest update those parameters carry). A
   device that already took a newer update in the same numbering keeps it;
-  a new name (the server restarted or replaced the session) starts the
-  numbering over. Devices from before these fields ignore them, and a
+  updates up to `MambaRev` count as done. A new name (the server restarted
+  or replaced the session) starts the numbering over, and so does a message
+  2 with no name after one with a name (an older server build). Devices from before these fields ignore them, and a
   server from before them sends none, so either side may be older.
 - The client retries message 1 every second, with a fresh one each time,
   and takes the answer to either of its last two tries. When the round trip

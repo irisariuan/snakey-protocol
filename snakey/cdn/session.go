@@ -106,7 +106,9 @@ type session struct {
 	closed    chan struct{}
 	closeFn   func()
 	// endErr is why the session ended, if it ended itself (fail).
-	endErr atomic.Value // error
+	// A pointer, not an atomic.Value, which panics when reasons of
+	// different concrete types meet.
+	endErr atomic.Pointer[error]
 }
 
 func newSession(tc *tls.Conn, p tunnel.Params, peer string, policy shape.Policy, closeFn func()) *session {
@@ -399,7 +401,7 @@ func (s *session) keepalive() {
 // (tunnel.Pump takes whichever side fails first) learns the same reason
 // as the reader, such as tunnel.ErrParamsChanged.
 func (s *session) fail(err error) {
-	s.endErr.CompareAndSwap(nil, err)
+	s.endErr.CompareAndSwap(nil, &err)
 	s.Close()
 }
 
@@ -411,8 +413,8 @@ func (s *session) writeErr(err error) error {
 	}
 	select {
 	case <-s.closed:
-		if reason, ok := s.endErr.Load().(error); ok {
-			return reason
+		if reason := s.endErr.Load(); reason != nil {
+			return *reason
 		}
 	default:
 	}

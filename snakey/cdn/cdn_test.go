@@ -852,6 +852,11 @@ func TestEndedSessionGivesReasonOnWrites(t *testing.T) {
 	if err := s.WritePackets([][]byte{pkt}); !errors.Is(err, tunnel.ErrParamsChanged) {
 		t.Errorf("WritePackets: %v, want ErrParamsChanged", err)
 	}
+	// A later reason of another type neither panics nor replaces the first.
+	s.fail(fmt.Errorf("later: %w", io.EOF))
+	if _, err := s.WritePacket(pkt); !errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Errorf("after a second fail: %v, want ErrParamsChanged", err)
+	}
 
 	_, plain := rawWriterAndSession(t)
 	plain.Close()

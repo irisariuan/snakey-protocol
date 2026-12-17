@@ -222,23 +222,24 @@ func (s *Server) readLoop(sock *udpSock) {
 		for i, pkt := range pkts {
 			sl, ss := &slots[i], sess[i]
 			if sl.ok {
-				if sl.keep() {
-					ss.accepted(sl.k, now)
-					if sock.sticky {
-						ss.setLocal(dst[i])
-					}
-					if ipLen(sl.pt) > 0 {
-						queue(ss.in, sl.bp, sl.pt)
-					} else {
-						bye := ss.control(sl.k, sl.pt)
-						bufs.Put(sl.bp)
-						if bye {
-							ss.Close()
-							continue
-						}
-					}
-					ss.keepalive()
+				ss.accepted(sl.k, now)
+				if sock.sticky {
+					ss.setLocal(dst[i])
 				}
+				if ipLen(sl.pt) > 0 {
+					queue(ss.in, sl.bp, sl.pt)
+				} else {
+					bye := ss.control(sl.k, sl.pt)
+					bufs.Put(sl.bp)
+					if bye {
+						ss.Close()
+						continue
+					}
+				}
+				ss.keepalive()
+				continue
+			}
+			if sl.dup {
 				continue
 			}
 			var d local
@@ -591,9 +592,12 @@ func (ss *serverSession) write(pkts [][]byte) error {
 }
 
 // receive decrypts a data packet if it belongs to this session. It runs
-// only on the server's read goroutine. skip, if not nil, are keys the
-// caller already failed to open pkt with: opening it again would fail
-// too (the replay window only moves on this goroutine).
+// on the read goroutine of the socket pkt came in on. skip, if not nil,
+// are keys the caller already failed to open pkt with: opening it again
+// would fail too (the caller's window check happened before this one, and
+// a window only moves forward). A packet that opens but that another
+// goroutine kept first is a duplicate: receive drops it and reports
+// false, so roam does not move the session for it.
 func (ss *serverSession) receive(pkt []byte, skip *keys) bool {
 	var next, alt *keys
 	if p := ss.pend.Load(); p != nil {
@@ -609,7 +613,10 @@ func (ss *serverSession) receive(pkt []byte, skip *keys) bool {
 			bufs.Put(bp)
 			continue
 		}
-		k.window.accept(n)
+		if !k.keep(n) {
+			bufs.Put(bp)
+			return false
+		}
 		ss.accepted(k, time.Now().UnixNano())
 		if ipLen(pt) > 0 {
 			queue(ss.in, bp, pt)

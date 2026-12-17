@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	mrand "math/rand/v2"
 	"net"
 	"net/netip"
 	"slices"
@@ -54,6 +55,10 @@ type Server struct {
 	byAddr map[netip.AddrPort]*serverSession
 	byKey  map[Key]*serverSession
 	lastTS map[Key]uint64 // newest message 1 timestamp per device
+	// sessions is byKey's values, so roam can walk them without mu: a
+	// list never changes; each change of byKey drops it (under mu) and
+	// the next roam lists them again (see roamSessions).
+	sessions atomic.Pointer[[]*serverSession]
 
 	dropped  atomic.Uint64
 	done     chan struct{}
@@ -272,32 +277,145 @@ func (s *Server) slow(sock *udpSock, pkt []byte, from netip.AddrPort, dst local,
 	s.dropped.Add(1)
 }
 
-// roam tries a packet from an unknown address against every session: a
+// roam tries a packet from an unknown address against the sessions: a
 // client whose network changed keeps its keys but not its address.
+//
+// Anyone can send such a packet, so it must not cost an AEAD open per
+// session. A key set is tried only if the packet's counter is one its
+// client could be sending (see keys.roamDistance), which a random
+// counter is for about one key set in 2000; and of those, only the
+// roamTries closest to their newest counter seen, so even a packet made
+// to fit every session costs a few AEAD opens, as one from a known
+// address does. (Finding them still reads every session's keys: cheap,
+// but linear in the number of sessions.) A real client's next packet is
+// just past the newest one seen, so it comes first. A client whose
+// packets are not found starts a new handshake within UnansweredAfter
+// from where it is now; its first packets under the new keys come from
+// the address of that message 1, and are tried first of all.
 func (s *Server) roam(sock *udpSock, pkt []byte, from netip.AddrPort, dst local, skip *serverSession) bool {
-	s.mu.Lock()
-	all := make([]*serverSession, 0, len(s.byKey))
-	for _, ss := range s.byKey {
-		if ss != skip {
-			all = append(all, ss)
-		}
+	if len(pkt) < Overhead {
+		return false
 	}
+	// An earlier packet of the same read batch may have moved a session
+	// here already (the batch looked addresses up before it): that one
+	// alone is tried in full, as for a known address.
+	s.mu.Lock()
+	moved := s.byAddr[from]
 	s.mu.Unlock()
-	for _, ss := range all {
-		if ss.receive(pkt, nil) {
-			s.mu.Lock()
-			if s.byAddr[ss.addr()] == ss {
-				delete(s.byAddr, ss.addr())
-			}
-			ss.setAddr(from)
-			ss.setLocal(dst)
-			ss.sock.Store(sock)
-			s.byAddr[from] = ss
+	if moved != nil && moved != skip && moved.receive(pkt, nil) {
+		moved.setLocal(dst)
+		return true
+	}
+	var best [roamTries]roamCand
+	for _, c := range s.roamCandidates(pkt, from, &best, skip, moved) {
+		if !c.ss.receiveWith(c.k, pkt) {
+			continue
+		}
+		ss := c.ss
+		s.mu.Lock()
+		if s.byKey[ss.key] != ss {
+			// Ended meanwhile: do not register it again.
 			s.mu.Unlock()
 			return true
 		}
+		if s.byAddr[ss.addr()] == ss {
+			delete(s.byAddr, ss.addr())
+		}
+		ss.setAddr(from)
+		ss.setLocal(dst)
+		ss.sock.Store(sock)
+		s.byAddr[from] = ss
+		s.mu.Unlock()
+		return true
 	}
 	return false
+}
+
+// roamCandidates picks the key sets roam tries pkt with, closest first,
+// into best.
+func (s *Server) roamCandidates(pkt []byte, from netip.AddrPort, best *[roamTries]roamCand, skip, moved *serverSession) []roamCand {
+	nbest := 0
+	low := counterOf(pkt)
+	all := s.roamSessions()
+	if len(all) == 0 {
+		return nil
+	}
+	// Ties are broken by the order of the walk: start it anywhere, so no
+	// session always comes last.
+	start := mrand.IntN(len(all))
+	for j := range all {
+		ss := all[(start+j)%len(all)]
+		if ss == skip || ss == moved {
+			continue
+		}
+		var next, alt *keys
+		if p := ss.pend.Load(); p != nil {
+			next, alt = p.next, p.alt
+		}
+		for _, k := range [...]*keys{next, alt, ss.cur.Load(), ss.old.Load()} {
+			if k == nil {
+				continue
+			}
+			d, ok := k.roamDistance(low)
+			if !ok {
+				continue
+			}
+			if !k.window.any && k.from == from {
+				// Unused keys of a handshake from this very address.
+				// Only a holder of a device key can make such keys,
+				// so nobody else can win this way.
+				d = 0
+			}
+			if nbest == roamTries && d >= best[nbest-1].d {
+				continue
+			}
+			// Insert in order of distance, dropping the farthest.
+			i := min(nbest, roamTries-1)
+			for ; i > 0 && best[i-1].d > d; i-- {
+				best[i] = best[i-1]
+			}
+			best[i] = roamCand{ss, k, d}
+			nbest = min(nbest+1, roamTries)
+		}
+	}
+	return best[:nbest]
+}
+
+// roamTries is the most key sets roam opens a packet with: twice what a
+// packet from a known address may cost (see serverSession.receive).
+const roamTries = 8
+
+type roamCand struct {
+	ss *serverSession
+	k  *keys
+	d  uint64
+}
+
+// roamAhead is how far past the newest counter seen under a key set a
+// packet from a new address may be: 2^20 packets is over 5 s of sending
+// at 2 Gbit/s, longer than a client sends unanswered before it starts a
+// new handshake (UnansweredAfter).
+const roamAhead = 1 << 20
+
+// roamDistance reports whether a packet whose counter has these low bits
+// could be from the client of these keys (not seen yet, and at most
+// roamAhead past the newest one seen, or below roamAhead if none was),
+// and how far past the newest one it is (packets a little late count as
+// 1, unused keys count from -1). It costs no cryptography.
+func (k *keys) roamDistance(low uint32) (uint64, bool) {
+	w := &k.window
+	n := decodeCounter(w.top, w.any, low)
+	if !w.fresh(n) {
+		return 0, false
+	}
+	switch {
+	case !w.any:
+		return n + 1, n < roamAhead
+	case n <= w.top:
+		return 1, true
+	default:
+		return n - w.top, n-w.top <= roamAhead
+	}
 }
 
 // handshake answers a message 1 whose mac1 checked out.
@@ -364,7 +482,7 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	if err != nil || send == nil {
 		return
 	}
-	k := &keys{send: send.Cipher(), recv: recv.Cipher(), born: time.Now().UnixNano()}
+	k := &keys{send: send.Cipher(), recv: recv.Cipher(), born: time.Now().UnixNano(), from: from}
 	peerMac := newMacKey(pub)
 	out = peerMac.seal(out)
 
@@ -421,6 +539,7 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		}
 		ss.lastRecv.Store(time.Now().UnixNano())
 		s.byKey[pub] = ss
+		s.sessions.Store(nil)
 	} else if s.byAddr[ss.addr()] == ss {
 		delete(s.byAddr, ss.addr())
 	}
@@ -532,11 +651,32 @@ func (s *Server) reap() {
 	}
 }
 
+// roamSessions returns byKey's values, listing them again only if byKey
+// changed since the last list: so ending many sessions at once (reap)
+// costs one list, not one per session.
+func (s *Server) roamSessions() []*serverSession {
+	if p := s.sessions.Load(); p != nil {
+		return *p
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p := s.sessions.Load(); p != nil {
+		return *p
+	}
+	all := make([]*serverSession, 0, len(s.byKey))
+	for _, ss := range s.byKey {
+		all = append(all, ss)
+	}
+	s.sessions.Store(&all)
+	return all
+}
+
 func (s *Server) remove(ss *serverSession) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.byKey[ss.key] == ss {
 		delete(s.byKey, ss.key)
+		s.sessions.Store(nil)
 	}
 	if s.byAddr[ss.addr()] == ss {
 		delete(s.byAddr, ss.addr())
@@ -656,31 +796,35 @@ func (ss *serverSession) receive(pkt []byte, skip *keys) bool {
 		next, alt = p.next, p.alt
 	}
 	for _, k := range [...]*keys{next, alt, ss.cur.Load(), ss.old.Load()} {
-		if k == nil || k == skip {
-			continue
+		if k != nil && k != skip && ss.receiveWith(k, pkt) {
+			return true
 		}
-		bp := bufs.Get().(*[]byte)
-		pt, n, ok := k.open((*bp)[:0], pkt)
-		if !ok {
-			bufs.Put(bp)
-			continue
-		}
-		k.window.accept(n)
-		ss.accepted(k, time.Now().UnixNano())
-		if ipLen(pt) > 0 {
-			queue(ss.in, bp, pt)
-		} else {
-			bye := ss.control(k, pt)
-			bufs.Put(bp)
-			if bye {
-				ss.Close()
-				return true
-			}
-		}
-		ss.keepalive()
-		return true
 	}
 	return false
+}
+
+// receiveWith is receive with one of the session's key sets.
+func (ss *serverSession) receiveWith(k *keys, pkt []byte) bool {
+	bp := bufs.Get().(*[]byte)
+	pt, n, ok := k.open((*bp)[:0], pkt)
+	if !ok {
+		bufs.Put(bp)
+		return false
+	}
+	k.window.accept(n)
+	ss.accepted(k, time.Now().UnixNano())
+	if ipLen(pt) > 0 {
+		queue(ss.in, bp, pt)
+	} else {
+		bye := ss.control(k, pt)
+		bufs.Put(bp)
+		if bye {
+			ss.Close()
+			return true
+		}
+	}
+	ss.keepalive()
+	return true
 }
 
 // accepted notes a packet that decrypted under k: the session is alive,

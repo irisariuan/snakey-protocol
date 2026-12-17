@@ -476,6 +476,7 @@ type tunDevice interface {
 	Name() string
 	Configure(tun.Settings) error
 	Protect(netip.Addr) error
+	DropPinsExcept(keep netip.Addr)
 }
 
 // clientState is what a client remembers between runs, so that the next
@@ -646,6 +647,17 @@ func (r *clientRunner) saveState(p tunnel.Params) {
 	}
 }
 
+// dropPins removes the routes kept outside the tunnel for every address
+// but keep (none when keep is the zero Addr).
+func (r *clientRunner) dropPins(keep netip.Addr) {
+	r.mu.Lock()
+	dev := r.dev
+	r.mu.Unlock()
+	if dev != nil {
+		dev.DropPinsExcept(keep)
+	}
+}
+
 // protect keeps a server address reachable outside the tunnel while the
 // tunnel's routes are in place.
 func (r *clientRunner) protect(a netip.Addr) error {
@@ -689,6 +701,9 @@ func (r *clientRunner) runOnce(ctx context.Context) (woke bool, err error) {
 	r.mu.Unlock()
 	s, err := transport.Dial(ctx, targets, r.dialer, 0)
 	if err != nil {
+		// Every address tried kept a route outside the tunnel; none is
+		// in use. The next try adds back what it dials.
+		r.dropPins(netip.Addr{})
 		return false, err
 	}
 	defer s.Close()
@@ -703,6 +718,12 @@ func (r *clientRunner) up(s tunnel.Session, p tunnel.Params) (string, *heldDevic
 	dev, created, err := r.applyNew(r.settings(p, s.Underlay()))
 	if err != nil {
 		return "", nil, err
+	}
+	if u := s.Underlay(); u.IsValid() {
+		// Routes kept outside the tunnel for addresses this client
+		// tried but does not use now (failed attempts, an old server
+		// or CDN address) go: only the session's own one stays.
+		dev.DropPinsExcept(u)
 	}
 	r.saveState(p)
 	r.setDNS(p.DNS)
@@ -727,6 +748,11 @@ func (r *clientRunner) serve(ctx context.Context, s tunnel.Session, up func(tunn
 		v4 = v4 || a.Addr().Is4()
 		v6 = v6 || a.Addr().Is6()
 	}
+	// follow is waited for before returning: one still applying this
+	// session's settings could pin its server again after the next
+	// session dropped it.
+	var following sync.WaitGroup
+	defer following.Wait()
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -759,7 +785,11 @@ func (r *clientRunner) serve(ctx context.Context, s tunnel.Session, up func(tunn
 	r.log.Info("tunnel up", "protocol", transport.ProtocolName(s.Transport()), "transport", s.Transport(), "server", s.Peer(), "tun", name,
 		"addresses", p.Addresses, "routes", p.Routes, "dns", p.DNS, "mtu", p.MTU)
 
-	go r.follow(sctx, s, p)
+	following.Add(1)
+	go func() {
+		defer following.Done()
+		r.follow(sctx, s, p)
+	}()
 	var wokeFlag atomic.Bool
 	go watchWake(sctx, time.Now, wakeTick, func(gap time.Duration) {
 		// A sleep shorter than the session's idle limit may have left
@@ -772,7 +802,10 @@ func (r *clientRunner) serve(ctx context.Context, s tunnel.Session, up func(tunn
 	err = tunnel.Pump(sctx, view, s)
 	if r.cfg.NoKillSwitch {
 		// The interface goes away with the session, and its routes
-		// with it.
+		// with it; follow must be done first, or it could open it
+		// again.
+		cancel()
+		following.Wait()
 		r.close()
 	}
 	return wokeFlag.Load(), err

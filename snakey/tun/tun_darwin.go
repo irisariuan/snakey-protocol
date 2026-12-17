@@ -20,6 +20,9 @@ func (d *Device) Configure(s Settings) error {
 	if err := run("ifconfig", d.name, "mtu", strconv.Itoa(s.MTU), "up"); err != nil {
 		return err
 	}
+	// The on-link routes of the addresses are appended below: never into
+	// the caller's array (cmd/snakey passes the session's Params.Routes).
+	s.Routes = slices.Clip(s.Routes)
 	var addedAddrs, addedRoutes []netip.Prefix
 	// On a failure, what was added stays recorded: a retry must not add
 	// it again ("route add" refuses a route that exists) and the next
@@ -62,13 +65,19 @@ func (d *Device) Configure(s Settings) error {
 	// limit: an address pinned later whose exact route is already in
 	// place cannot be pinned (the add fails, so the dial fails; nothing
 	// leaves the tunnel).
+	// DropPinsExcept adds such a route once the pin is gone.
+	var excluded []netip.Prefix
 	d.pmu.Lock()
 	routes = slices.DeleteFunc(routes, func(r netip.Prefix) bool {
 		if r.Bits() != r.Addr().BitLen() {
 			return false
 		}
 		_, pinned := d.pins[r.Addr()]
-		return pinned || r.Addr() == s.Keep.Unmap()
+		if pinned || r.Addr() == s.Keep.Unmap() {
+			excluded = append(excluded, r)
+			return true
+		}
+		return false
 	})
 	d.pmu.Unlock()
 	if covers(routes, s.Keep) {
@@ -144,7 +153,9 @@ func (d *Device) Configure(s Settings) error {
 		}
 	}
 	d.addrs = addrs
-	d.routes = routes
+	d.pmu.Lock()
+	d.routes, d.excluded = routes, excluded
+	d.pmu.Unlock()
 	if covers(routes, s.Keep) {
 		// A network route the server was left on can be less specific
 		// than one of the tunnel's routes; then it goes into the
@@ -289,10 +300,57 @@ func hasAddr(name string, is4 bool) bool {
 	return false
 }
 
+// DropPinsExcept must not run at the same time as Configure (the snakey
+// client calls both from one flow).
+//
+// DropPinsExcept removes every route this device added to keep an address
+// outside the tunnel, except the one for keep. A client calls it once its
+// session is up with keep as the session's outer address: routes for
+// addresses it tried and no longer uses (an old server address, a CDN
+// address shared with other sites) would otherwise let traffic to them
+// skip the tunnel until the device is closed.
+func (d *Device) DropPinsExcept(keep netip.Addr) {
+	keep = keep.Unmap()
+	d.pmu.Lock()
+	defer d.pmu.Unlock()
+	for a := range d.pins {
+		if a != keep {
+			d.deletePinRoutes(a)
+		}
+	}
+	// A tunnel route for exactly an address that was pinned was left
+	// out by Configure; with the pin gone it goes in, or traffic to the
+	// address would leave by the default route.
+	d.excluded = slices.DeleteFunc(d.excluded, func(r netip.Prefix) bool {
+		// keep stays outside even when it has no pin: Configure left
+		// its exact route out because it is the server (Settings.Keep)
+		// and nothing wider covered it.
+		if _, pinned := d.pins[r.Addr()]; pinned || r.Addr() == keep {
+			return false
+		}
+		if run("route", "-n", "add", family(r.Addr()), "-net", r.String(), "-interface", d.name) != nil {
+			return false
+		}
+		d.routes = append(d.routes, r)
+		return true
+	})
+}
+
 // pinOutsideLocked pins a outside the tunnel. d.pmu is held.
 func (d *Device) pinOutsideLocked(a netip.Addr) error {
 	// A pin of ours that no longer keeps a outside goes first.
 	d.deletePinRoutes(a)
+	// So does a tunnel route for exactly a (DropPinsExcept adds those
+	// back when it drops a's pin): it is the same key as the pin for
+	// IPv6 and would make the add fail. Meanwhile a's packets follow the
+	// next wider route; under the kill switch that is the tunnel.
+	if r := netip.PrefixFrom(a, a.BitLen()); slices.Contains(d.routes, r) {
+		if err := run("route", "-n", "delete", family(a), "-net", r.String(), "-interface", d.name); err != nil {
+			return err
+		}
+		d.routes = slices.DeleteFunc(d.routes, func(x netip.Prefix) bool { return x == r })
+		d.excluded = append(d.excluded, r)
+	}
 	if ifname := d.onLinkIface(a); ifname != "" && a.Is4() {
 		// The tunnel's route is more specific than the network's own
 		// route. A host route with a gateway would send a's packets to

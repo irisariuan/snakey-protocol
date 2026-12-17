@@ -3,12 +3,14 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
-	"os/exec"
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/irisariuan/snakey-protocol/snakey/tun"
 )
 
 // systemDNS points the system's resolver at the server's DNS servers while
@@ -39,6 +41,8 @@ type dnsBackup struct {
 // set points the system at servers. Calling it again with the same list
 // does nothing.
 func (d *systemDNS) set(servers []netip.Addr) error {
+	systemChange.Lock()
+	defer systemChange.Unlock()
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if len(servers) == 0 || slices.Equal(d.now, servers) {
@@ -49,6 +53,21 @@ func (d *systemDNS) set(servers []netip.Addr) error {
 		change = setDNS
 	}
 	if err := change(d, servers); err != nil {
+		// A change that failed half way (a command past its time limit,
+		// say) may have reached some network services but not others.
+		// Go back to the servers in place before, rather than leave it
+		// so until the next start: snakey's earlier servers if there
+		// were any (the system's own resolver may sit outside the
+		// tunnel), else what the backup holds.
+		var rerr error
+		if len(d.now) > 0 {
+			rerr = change(d, d.now)
+		} else {
+			rerr = d.restoreLocked()
+		}
+		if rerr != nil {
+			return fmt.Errorf("%w (and going back: %v)", err, rerr)
+		}
 		return err
 	}
 	d.now = slices.Clone(servers)
@@ -58,8 +77,15 @@ func (d *systemDNS) set(servers []netip.Addr) error {
 // restore puts back what set changed, also after a crash: it reads the
 // backup file, not memory.
 func (d *systemDNS) restore() error {
+	systemChange.Lock()
+	defer systemChange.Unlock()
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	return d.restoreLocked()
+}
+
+// restoreLocked is restore with systemChange and d.mu held.
+func (d *systemDNS) restoreLocked() error {
 	b, err := os.ReadFile(d.backup)
 	if errors.Is(err, os.ErrNotExist) {
 		d.now = nil
@@ -98,9 +124,11 @@ func addrStrings(a []netip.Addr) []string {
 }
 
 func command(name string, args ...string) (string, error) {
-	out, err := exec.Command(name, args...).CombinedOutput()
+	cmd, cancel := tun.Command(name, args...)
+	defer cancel()
+	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return string(out), errors.New(name + " " + strings.Join(args, " ") + ": " + strings.TrimSpace(string(out)))
+		return string(out), fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
 	return string(out), nil
 }

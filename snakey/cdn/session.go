@@ -105,6 +105,9 @@ type session struct {
 	closeOnce sync.Once
 	closed    chan struct{}
 	closeFn   func()
+	// writeFailed is set by the first write that fails, which starts
+	// the close.
+	writeFailed atomic.Bool
 }
 
 func newSession(tc *tls.Conn, p tunnel.Params, peer string, policy shape.Policy, closeFn func()) *session {
@@ -377,7 +380,12 @@ func (s *session) writeLocked(typ byte, body []byte, pad int) error {
 func (s *session) writeBytesLocked(buf []byte) error {
 	s.tls.SetWriteDeadline(time.Now().Add(idleTimeout))
 	if _, err := s.tls.Write(buf); err != nil {
-		go s.Close()
+		// Only the first failure starts the close: the router keeps
+		// writing until the reader has ended, and each of those writes
+		// fails too.
+		if s.writeFailed.CompareAndSwap(false, true) {
+			go s.Close()
+		}
 		return err
 	}
 	return nil

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -623,6 +624,17 @@ func writeErrorEndsSession(t *testing.T, write func(*session, func() []byte) err
 		case <-time.After(2 * time.Second):
 			t.Fatal("a write on a broken link waited for the link to close")
 		}
+	}
+	// The router writes on until the reader has ended: those writes
+	// fail too and must not each leave a goroutine waiting for the close.
+	before := runtime.NumGoroutine()
+	for range 2000 {
+		if _, err := s.WritePacket(pkt()); err == nil {
+			t.Fatal("a write on a broken link reported no error")
+		}
+	}
+	if grew := runtime.NumGoroutine() - before; grew > 100 {
+		t.Fatalf("2000 failed writes left %d goroutines behind", grew)
 	}
 	releaseLink()
 	select {

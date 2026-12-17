@@ -25,6 +25,7 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 7
     permissions:
       contents: write # create the release and its tag
       id-token: write # attestations

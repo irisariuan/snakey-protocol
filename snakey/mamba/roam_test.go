@@ -155,7 +155,7 @@ func TestRoamSkipsUnlikelySessions(t *testing.T) {
 	for i := 0; i < 2000; i++ {
 		rand.Read(pkt)
 		sets += 4 * len(s.byKey)
-		passed += len(s.roamCandidates(pkt, &best, nil, nil))
+		passed += len(s.roamCandidates(pkt, netip.AddrPort{}, &best, nil, nil))
 	}
 	// Each key set passes with p ~ 2^20/2^31 (current and old: also the
 	// replay window): ~0.05%.
@@ -174,7 +174,7 @@ func TestRoamCostIsBounded(t *testing.T) {
 	crafted := make([]byte, 200)
 	crafted[1], crafted[2], crafted[3] = 0x0f, 0xff, 0xff // roamAhead-1
 	var best [roamTries]roamCand
-	if n := len(s.roamCandidates(crafted, &best, nil, nil)); n != roamTries {
+	if n := len(s.roamCandidates(crafted, netip.AddrPort{}, &best, nil, nil)); n != roamTries {
 		t.Fatalf("crafted counter: %d candidates, want roamTries (%d)", n, roamTries)
 	}
 	var pub Key
@@ -243,4 +243,39 @@ func BenchmarkRoamCrafted(b *testing.B) {
 			}
 		})
 	}
+}
+
+// TestRoamMovedClientNotCrowdedOut: many sessions hold unused keys (in
+// the middle of a handshake, or a client that never took them), all as
+// close to a counter of 0 as a moved client's new keys. The moved
+// client's packets come from the address of its message 1, so they are
+// tried first.
+func TestRoamMovedClientNotCrowdedOut(t *testing.T) {
+	s, _ := roamServer(t, 64)
+	for _, ss := range s.byKey {
+		if ss.pend.Load() == nil {
+			_, next := rawKeys(t)
+			_, alt := rawKeys(t)
+			ss.pend.Store(&pendingKeys{next: next, alt: alt})
+		}
+	}
+	pt := testkit.UDP4(clientAddr, lanHost, 100, 1)
+	for i := 0; i < 64; i += 7 {
+		var pub Key
+		pub[0] = byte(i)
+		ss := s.byKey[pub]
+		from := netip.AddrPortFrom(netip.AddrFrom4([4]byte{203, 0, 113, byte(i)}), 7000)
+		send, next := rawKeys(t)
+		next.from = from
+		ss.pend.Store(&pendingKeys{next: next, alt: ss.pend.Load().next})
+		for c := uint64(0); c < 3; c++ {
+			if !s.roam(nil, send.seal(nil, c, pt), from, local{}, nil) {
+				t.Fatalf("session %d: packet %d under new keys from its message 1's address not found", i, c)
+			}
+			if ss.addr() != from {
+				t.Fatalf("session %d did not move", i)
+			}
+		}
+	}
+	drain(s)
 }

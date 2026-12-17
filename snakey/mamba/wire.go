@@ -59,6 +59,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -213,6 +214,10 @@ type keys struct {
 	// passthrough packets: it says so again after each handshake.
 	rev    uint64
 	peerRx atomic.Bool
+	// from is where the message 1 that made these keys came from: a
+	// moved client's first packets under them come from there too (see
+	// Server.roamCandidates). Set before the keys are shared.
+	from netip.AddrPort
 }
 
 // seal appends a data packet carrying pt to out, using counter n.

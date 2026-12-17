@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"slices"
@@ -270,17 +271,18 @@ func (s *Server) slow(sock *udpSock, pkt []byte, from netip.AddrPort, dst local,
 // roam tries a packet from an unknown address against the sessions: a
 // client whose network changed keeps its keys but not its address.
 //
-// Anyone can send such a packet, so its cost must not grow with the
-// number of sessions. A key set is tried only if the packet's counter is
-// one its client could be sending (see keys.roamDistance), which a random
+// Anyone can send such a packet, so it must not cost an AEAD open per
+// session. A key set is tried only if the packet's counter is one its
+// client could be sending (see keys.roamDistance), which a random
 // counter is for about one key set in 2000; and of those, only the
 // roamTries closest to their newest counter seen, so even a packet made
 // to fit every session costs a few AEAD opens, as one from a known
-// address does. A real client's next packet is just past the newest one seen
-// (or is the first under new keys), so it comes first. A client whose
+// address does. (Finding them still reads every session's keys: cheap,
+// but linear in the number of sessions.) A real client's next packet is
+// just past the newest one seen, so it comes first. A client whose
 // packets are not found starts a new handshake within UnansweredAfter
-// from where it is now: its message 1 is checked without roam, and the
-// new keys count from 0, closest of all here.
+// from where it is now; its first packets under the new keys come from
+// the address of that message 1, and are tried first of all.
 func (s *Server) roam(sock *udpSock, pkt []byte, from netip.AddrPort, dst local, skip *serverSession) bool {
 	if len(pkt) < Overhead {
 		return false
@@ -296,7 +298,7 @@ func (s *Server) roam(sock *udpSock, pkt []byte, from netip.AddrPort, dst local,
 		return true
 	}
 	var best [roamTries]roamCand
-	for _, c := range s.roamCandidates(pkt, &best, skip, moved) {
+	for _, c := range s.roamCandidates(pkt, from, &best, skip, moved) {
 		if !c.ss.receiveWith(c.k, pkt) {
 			continue
 		}
@@ -322,44 +324,57 @@ func (s *Server) roam(sock *udpSock, pkt []byte, from netip.AddrPort, dst local,
 
 // roamCandidates picks the key sets roam tries pkt with, closest first,
 // into best.
-func (s *Server) roamCandidates(pkt []byte, best *[roamTries]roamCand, skip, moved *serverSession) []roamCand {
+func (s *Server) roamCandidates(pkt []byte, from netip.AddrPort, best *[roamTries]roamCand, skip, moved *serverSession) []roamCand {
 	nbest := 0
 	low := counterOf(pkt)
-	if all := s.sessions.Load(); all != nil {
-		for _, ss := range *all {
-			if ss == skip || ss == moved {
+	p := s.sessions.Load()
+	if p == nil || len(*p) == 0 {
+		return nil
+	}
+	all := *p
+	// Ties are broken by the order of the walk: start it anywhere, so no
+	// session always comes last.
+	start := rand.IntN(len(all))
+	for j := range all {
+		ss := all[(start+j)%len(all)]
+		if ss == skip || ss == moved {
+			continue
+		}
+		var next, alt *keys
+		if p := ss.pend.Load(); p != nil {
+			next, alt = p.next, p.alt
+		}
+		for _, k := range [...]*keys{next, alt, ss.cur.Load(), ss.old.Load()} {
+			if k == nil {
 				continue
 			}
-			var next, alt *keys
-			if p := ss.pend.Load(); p != nil {
-				next, alt = p.next, p.alt
+			d, ok := k.roamDistance(low)
+			if !ok {
+				continue
 			}
-			for _, k := range [...]*keys{next, alt, ss.cur.Load(), ss.old.Load()} {
-				if k == nil {
-					continue
-				}
-				d, ok := k.roamDistance(low)
-				if !ok || (nbest == roamTries && d >= best[nbest-1].d) {
-					continue
-				}
-				// Insert in order of distance, dropping the farthest.
-				i := min(nbest, roamTries-1)
-				for ; i > 0 && best[i-1].d > d; i-- {
-					best[i] = best[i-1]
-				}
-				best[i] = roamCand{ss, k, d}
-				nbest = min(nbest+1, roamTries)
+			if !k.window.any && k.from == from {
+				// Unused keys of a handshake from this very address.
+				// Only a holder of a device key can make such keys,
+				// so nobody else can win this way.
+				d = 0
 			}
+			if nbest == roamTries && d >= best[nbest-1].d {
+				continue
+			}
+			// Insert in order of distance, dropping the farthest.
+			i := min(nbest, roamTries-1)
+			for ; i > 0 && best[i-1].d > d; i-- {
+				best[i] = best[i-1]
+			}
+			best[i] = roamCand{ss, k, d}
+			nbest = min(nbest+1, roamTries)
 		}
 	}
 	return best[:nbest]
 }
 
 // roamTries is the most key sets roam opens a packet with: twice what a
-// packet from a known address may cost (see serverSession.receive), so a
-// few other sessions in the middle of a handshake (whose unused keys are
-// as close to a counter of 0 as a moved client's new keys) cannot crowd
-// that client out.
+// packet from a known address may cost (see serverSession.receive).
 const roamTries = 8
 
 type roamCand struct {
@@ -449,7 +464,7 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	if err != nil || send == nil {
 		return
 	}
-	k := &keys{send: send.Cipher(), recv: recv.Cipher(), born: time.Now().UnixNano()}
+	k := &keys{send: send.Cipher(), recv: recv.Cipher(), born: time.Now().UnixNano(), from: from}
 	peerMac := newMacKey(pub)
 	out = peerMac.seal(out)
 

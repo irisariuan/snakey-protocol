@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -26,6 +27,17 @@ func setupTestServer(t *testing.T) string {
 		t.Fatalf("%v\n%s", err, out.String())
 	}
 	return sdir
+}
+
+// fakeAnnouncer stands in for the mDNS responder in tests.
+type fakeAnnouncer struct{}
+
+func (fakeAnnouncer) Close() error { return nil }
+
+// Every test in this package runs with a fake announcer, so go test never
+// answers mDNS queries on the machine's network with its hostname.
+func init() {
+	pairAnnounce = func(string, int) (io.Closer, error) { return fakeAnnouncer{}, nil }
 }
 
 var iconsRE = regexp.MustCompile(`(?m)^    (\S.* · .*)$`)

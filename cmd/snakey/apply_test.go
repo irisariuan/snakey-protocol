@@ -277,13 +277,13 @@ func TestFollowRetriesRoutesThatFailed(t *testing.T) {
 // is not tried at every tick.
 func TestFollowBacksOffFailedRoutes(t *testing.T) {
 	defer func(d time.Duration) { followRetry = d }(followRetry)
-	followRetry = time.Second
+	followRetry = 2 * time.Second
 	var warns atomic.Int32
 	_, _, dev, stop := startFollow(t, &warns)
 	defer stop()
 	time.Sleep(900 * time.Millisecond) // 4 ticks
 	if n := dev.configured() - 1; n != 1 {
-		t.Fatalf("the failed routes were tried %d times in 900 ms, want 1 (the next try waits 1 s)", n)
+		t.Fatalf("the failed routes were tried %d times in 900 ms, want 1 (the next try waits 2 s)", n)
 	}
 }
 

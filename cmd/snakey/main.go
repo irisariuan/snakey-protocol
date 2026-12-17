@@ -901,6 +901,10 @@ func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, seen tunnel
 			changed = w.Changed()
 		}
 		p := s.Params()
+		if ctx.Err() != nil {
+			// The session is over: what it says no longer applies.
+			return
+		}
 		// retry > 0: the last try failed, and the interface may hold
 		// part of it even if the server is back to the routes it has.
 		switch {

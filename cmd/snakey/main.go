@@ -666,8 +666,13 @@ func (r *clientRunner) block(ctx context.Context) error {
 	// tunnel is up do not go to the local resolver either; but only if
 	// the routes just put in place take it into the tunnel (where it is
 	// blocked until a session is up), not over the normal network.
-	if len(set.Routes) == 0 || dnsInTunnel(st.DNS, st.Addresses, set.Routes) {
+	// Prefixes the kill switch blocks count too: lookups there go
+	// nowhere. Servers that would go over the normal network are left
+	// out; if none is left, the system's own DNS stays.
+	if len(set.Routes) == 0 {
 		r.setDNS(st.DNS)
+	} else {
+		r.setDNS(dnsCovered(st.DNS, st.Addresses, slices.Concat(set.Routes, set.Block)))
 	}
 	return nil
 }
@@ -1013,62 +1018,78 @@ func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, seen tunnel
 	}
 }
 
-// dropUnroutedDNS puts the system's own DNS back when a DNS server in
-// use is no longer taken into the tunnel by the routes in place (from
-// last run, or before the server changed its routes or stopped sending
-// DNS): lookups would otherwise go to it over the normal network. A DNS
-// server the session itself announces without routing it (an older
-// server) is left alone, as setDNS would put it back anyway.
+// dropUnroutedDNS stops using a DNS server that is no longer taken into
+// the tunnel by the routes in place (from last run, or before the server
+// changed its routes or stopped sending DNS): lookups would otherwise go
+// to it over the normal network. The servers still covered stay; if none
+// is, the system's own DNS comes back. A prefix the kill switch blocks
+// counts as covered (lookups there go nowhere). A DNS server the session
+// itself announces without routing it (an older server) is left alone,
+// as setDNS would put it back anyway.
 func (r *clientRunner) dropUnroutedDNS(p tunnel.Params, inPlace []netip.Prefix) {
 	now := r.dns.nowOrNil()
+	r.mu.Lock()
+	covered := slices.Concat(inPlace, r.applied.Block)
+	r.mu.Unlock()
+	var keep []netip.Addr
 	for _, a := range now {
-		if inTunnel(a, p.Addresses, inPlace) ||
+		if inTunnel(a, p.Addresses, covered) ||
 			(slices.Contains(p.DNS, a) && !inTunnel(a, p.Addresses, p.Routes)) {
-			continue
+			keep = append(keep, a)
 		}
-		// A restore that failed is tried again less and less often:
-		// each try runs commands.
+	}
+	if len(keep) == len(now) {
+		// Nothing to drop: a wait from an earlier failure no longer
+		// applies.
 		r.mu.Lock()
-		wait := time.Now().Before(r.dropNext)
+		r.dropWait, r.dropNext = 0, time.Time{}
 		r.mu.Unlock()
-		if wait {
-			return
-		}
-		err := r.restoreDNSErr()
+		return
+	}
+	// A change that failed is tried again less and less often: each try
+	// runs commands.
+	r.mu.Lock()
+	wait := time.Now().Before(r.dropNext)
+	r.mu.Unlock()
+	if wait {
+		return
+	}
+	var err error
+	if len(keep) > 0 {
+		err = r.dns.set(keep)
+	} else {
+		err = r.restoreDNSErr()
 		if err != nil && r.dns.nowOrNil() == nil {
 			// Restored; only the backup file could not be removed.
 			r.log.Warn("could not remove the DNS backup file", "err", err)
 			err = nil
 		}
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		if err == nil {
-			r.log.Warn("the server's DNS was no longer reached through the tunnel; restored the system's", "dns", now, "routes", inPlace)
-			r.dropWait, r.dropNext = 0, time.Time{}
-			return
-		}
-		if r.dropWait == 0 {
-			r.log.Warn("the server's DNS is no longer reached through the tunnel, and the system's could not be restored; trying again", "dns", now, "err", err)
-		}
-		r.dropWait = min(max(2*r.dropWait, followRetry), 30*time.Second)
-		r.dropNext = time.Now().Add(r.dropWait)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err == nil {
+		r.log.Warn("some of the server's DNS servers were no longer reached through the tunnel; stopped using them",
+			"dns", now, "kept", keep, "routes", inPlace)
+		r.dropWait, r.dropNext = 0, time.Time{}
 		return
 	}
-	// Nothing to drop: a wait from an earlier failure no longer applies.
-	r.mu.Lock()
-	r.dropWait, r.dropNext = 0, time.Time{}
-	r.mu.Unlock()
+	if r.dropWait == 0 {
+		r.log.Warn("the server's DNS is no longer reached through the tunnel, and it could not be changed; trying again", "dns", now, "err", err)
+	}
+	r.dropWait = min(max(2*r.dropWait, followRetry), 30*time.Second)
+	r.dropNext = time.Now().Add(r.dropWait)
 }
 
-// dnsInTunnel reports whether routes, or the networks of addrs, take
-// every one of dns into the tunnel.
-func dnsInTunnel(dns []netip.Addr, addrs, routes []netip.Prefix) bool {
+// dnsCovered returns the servers of dns that routes, or the networks of
+// addrs, take into the tunnel.
+func dnsCovered(dns []netip.Addr, addrs, routes []netip.Prefix) []netip.Addr {
+	var in []netip.Addr
 	for _, a := range dns {
-		if !inTunnel(a, addrs, routes) {
-			return false
+		if inTunnel(a, addrs, routes) {
+			in = append(in, a)
 		}
 	}
-	return true
+	return in
 }
 
 // dnsRouted reports whether the DNS servers the session wants to go

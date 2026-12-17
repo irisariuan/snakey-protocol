@@ -192,3 +192,57 @@ func TestDropDNSWaitEndsWhenCovered(t *testing.T) {
 		t.Fatal("the DNS was not dropped: a wait from an earlier failure still held")
 	}
 }
+
+// Prefixes the kill switch blocks count as covered: a DNS server there
+// gets no lookups out, and dropping it would send them to the system's
+// own resolver over the normal network. Of last run's servers, the ones
+// still covered stay; the rest go.
+func TestDNSKeptWhereBlockedOrRouted(t *testing.T) {
+	v6 := netip.MustParseAddr("2606:4700:4700::1111")
+	lan := netip.MustParseAddr("192.168.1.1")
+	both := []netip.Addr{dns1111[0], v6}
+
+	// At start: all IPv4 through the tunnel, IPv6 blocked.
+	dns, sets := recordDNS(t)
+	state := filepath.Join(t.TempDir(), "client.state.json")
+	if err := writeJSON(state, clientState{Addresses: []netip.Prefix{pfx("10.99.0.2/32")},
+		Routes: []netip.Prefix{pfx("0.0.0.0/0")}, MTU: 1280, DNS: both}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o := &fakeOpener{}
+	r := &clientRunner{openTUN: o.open, log: slog.New(slog.DiscardHandler), dns: dns,
+		dialer: &tunnel.Dialer{}, statePath: state}
+	if err := r.block(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := sets(); len(got) != 1 || !slices.Equal(got[0], both) {
+		t.Fatalf("DNS set at start: %v, want %v", got, both)
+	}
+	// A session with the same routes and no DNS keeps both.
+	s := newFakeSession()
+	p := s.Params()
+	p.Routes = []netip.Prefix{pfx("0.0.0.0/0")}
+	if _, _, err := r.up(s, p); err != nil {
+		t.Fatal(err)
+	}
+	if now := dns.nowOrNil(); !slices.Equal(now, both) {
+		t.Fatalf("DNS after the session came up: %v, want %v", now, both)
+	}
+	r.close()
+
+	// Last run's DNS: one server still routed, one not.
+	dns, _ = recordDNS(t)
+	if err := dns.set([]netip.Addr{dns1111[0], lan}); err != nil {
+		t.Fatal(err)
+	}
+	r = &clientRunner{openTUN: o.open, log: slog.New(slog.DiscardHandler), dns: dns,
+		dialer: &tunnel.Dialer{}, statePath: filepath.Join(t.TempDir(), "client.state.json")}
+	defer r.close()
+	p.Routes = []netip.Prefix{pfx("10.0.0.0/8"), pfx("1.1.1.1/32")}
+	if _, _, err := r.up(s, p); err != nil {
+		t.Fatal(err)
+	}
+	if now := dns.nowOrNil(); !slices.Equal(now, dns1111) {
+		t.Fatalf("DNS after the session came up: %v, want %v", now, dns1111)
+	}
+}

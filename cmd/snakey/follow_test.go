@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/netip"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -96,5 +97,49 @@ func TestServeStopsFollowBeforeClosing(t *testing.T) {
 	r.mu.Unlock()
 	if cur != nil {
 		t.Fatal("an interface is left with no session")
+	}
+}
+
+// With the kill switch on the interface outlives the session. A route
+// change follow read just as the session ended must not be put in place:
+// that session no longer speaks for the server.
+func TestFollowIgnoresAnEndedSession(t *testing.T) {
+	o := &fakeOpener{}
+	r := &clientRunner{openTUN: o.open, log: slog.New(slog.DiscardHandler), dialer: &tunnel.Dialer{},
+		statePath: filepath.Join(t.TempDir(), "state.json")}
+	defer r.close()
+	s := &gatedSession{fakeSession: newFakeSession(), waiting: make(chan struct{}), release: make(chan struct{}),
+		later: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}}
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.serve(context.Background(), s, r.up)
+		done <- err
+	}()
+	for deadline := time.Now().Add(5 * time.Second); len(o.opened()) == 0; {
+		if time.Now().After(deadline) {
+			t.Fatal("the session never brought the interface up")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	s.mu.Lock()
+	s.armed = true
+	s.mu.Unlock()
+	select {
+	case <-s.waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("follow never looked at the session again")
+	}
+	dev := o.opened()[0]
+	before := dev.configured()
+	s.Close()
+	time.Sleep(300 * time.Millisecond) // serve sees the end and cancels follow
+	close(s.release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not end after its session did")
+	}
+	if n := dev.configured(); n != before {
+		t.Fatalf("Configure ran %d more times after the session ended", n-before)
 	}
 }

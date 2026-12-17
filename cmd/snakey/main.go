@@ -862,7 +862,9 @@ func (r *clientRunner) up(s tunnel.Session, p tunnel.Params) (string, *heldDevic
 	} else {
 		r.log.Warn("not using the server's DNS: it is on an address of the server itself, which the tunnel runs to outside the tunnel, so lookups would go out unprotected; the system's own resolver stays", "dns", p.DNS)
 	}
-	r.dropUnroutedDNS(p, inPlace, pinned)
+	// pinned again: a dial running meanwhile may have pinned the DNS
+	// server's address after the check above.
+	r.dropUnroutedDNS(p, inPlace, r.pinned(s.Underlay()))
 	r.takeInvite(p.Invite)
 	return dev.Name(), created, nil
 }
@@ -1074,7 +1076,9 @@ func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, seen tunnel
 		}
 		// After the set: a DNS server that took over needs no restore
 		// first, and one that could not be set is still dropped.
-		r.dropUnroutedDNS(p, inPlace, pinned)
+		// pinned again: a dial running meanwhile may have pinned the
+		// DNS server's address after the check above.
+		r.dropUnroutedDNS(p, inPlace, r.pinned(s.Underlay()))
 		if p.Invite != seen.Invite {
 			r.takeInvite(p.Invite)
 		}

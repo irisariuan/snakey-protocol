@@ -415,13 +415,17 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		}
 		ss.lastRecv.Store(time.Now().UnixNano())
 		s.byKey[pub] = ss
-	} else if s.byAddr[ss.addr()] == ss {
-		delete(s.byAddr, ss.addr())
+		ss.setAddr(from)
+		ss.setLocal(dst)
+		ss.sock.Store(sock)
+		s.byAddr[from] = ss
+		ss.hsAt.Store(monoNow())
 	}
-	ss.setAddr(from)
-	ss.setLocal(dst)
-	ss.sock.Store(sock)
-	s.byAddr[from] = ss
+	// A running session keeps its address until the client uses the new
+	// keys: message 2 goes straight back to where message 1 came from,
+	// and a client that moved is found by its next packet (see roam). A
+	// late message 1 from a try the client gave up on (possibly from an
+	// address it has left) so moves nothing.
 	// The client says again after this handshake whether it understands
 	// passthrough packets: that is kept with the new keys (keys.peerRx),
 	// so it starts over only once the client takes them. A message 1
@@ -433,7 +437,6 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	// trip (see Update). Message 2 carries the current parameters, so an
 	// update still waiting for its answer is done once the client takes
 	// these keys (see accepted), not before.
-	ss.hsAt.Store(monoNow())
 	if !fresh && ss == revOf {
 		k.rev = rev
 		// The session's parameters become the ones message 2 carries,
@@ -475,7 +478,7 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	// Both are replaced in one step, so a packet promoting the older
 	// keys at the same moment (on another socket's goroutine) cannot
 	// wipe out these, nor be undone by them. Handshakes run under s.mu
-	// and accepted only clears pend, so this loops at most twice.
+	// and promote only clears pend, so this loops at most twice.
 	for {
 		p := ss.pend.Load()
 		var prev *keys
@@ -488,7 +491,11 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	}
 	s.mu.Unlock()
 
-	ss.write([][]byte{out})
+	if fresh {
+		ss.write([][]byte{out})
+	} else {
+		sock.write([][]byte{out}, from, dst)
+	}
 	if early != nil {
 		ss.deliver(early)
 	}
@@ -571,7 +578,7 @@ type serverSession struct {
 	// Updates (see Update): rev numbers them, acked is the newest the
 	// client confirmed, peerUpdates says the client takes them (it never
 	// goes back to false), noticed is closed when it turns true, and
-	// hsAt is when the last handshake was answered (monoNow).
+	// hsAt is when the session started or last took new keys (monoNow).
 	sid         string // names this numbering of updates in message 2
 	rev, acked  atomic.Uint64
 	upMu        sync.Mutex // orders params with rev (Update, handshake)
@@ -711,8 +718,10 @@ func (ss *serverSession) promote(p *pendingKeys, k *keys) {
 	}
 	ss.old.Store(ss.cur.Load())
 	ss.cur.Store(k)
-	// The client has the parameters message 2 carried.
+	// The client has the parameters message 2 carried, and its notices
+	// for this handshake come next (see awaitingNotice).
 	ss.ack(k.rev)
+	ss.hsAt.Store(monoNow())
 	// Fails only if a handshake replaced p since the check above (it
 	// runs under s.mu, not this lock). k stays current, which is right
 	// (the client showed it has k), and the new pend stays as it is.

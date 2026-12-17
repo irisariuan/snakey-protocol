@@ -25,6 +25,11 @@ jobs:
         env:
           SNAKEY_LIVE_MDNS: "1"
         run: go test -race ./...
+      - name: Test the patches in the copy of quic-go
+        # A module of its own (third_party/quic-go/go.mod), which
+        # "./..." above does not reach into.
+        working-directory: third_party/quic-go
+        run: go test -race .
       - name: Cross-compile
         run: |
           GOOS=linux GOARCH=arm64 go build ./...

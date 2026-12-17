@@ -94,4 +94,7 @@ snakey must add the same line to its own `go.mod`:
 replace github.com/quic-go/quic-go => <path to a copy of snakey>/third_party/quic-go
 ```
 
+The copy of connect-ip-go in `third_party/connect-ip-go` (one added method,
+see `SNAKEY-PATCH.md` there) is part of the snakey module and needs no line.
+
 Speed against WireGuard and OpenVPN on emulated links: [docs/BENCHMARK.md](docs/BENCHMARK.md).

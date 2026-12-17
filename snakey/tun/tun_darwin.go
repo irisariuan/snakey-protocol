@@ -37,7 +37,10 @@ func (d *Device) Configure(s Settings) error {
 	routes := splitDefault(append(append([]netip.Prefix(nil), s.Routes...), s.Block...))
 	// A tunnel route for exactly the server's address would be the same
 	// routing entry as its pin (for IPv6 "-net a/128" and "-host a" are
-	// one key and mask): leave it out, the server stays outside.
+	// one key and mask): leave it out, the server stays outside. Known
+	// limit: an address pinned later whose exact route is already in
+	// place cannot be pinned (the add fails, so the dial fails; nothing
+	// leaves the tunnel).
 	d.pmu.Lock()
 	routes = slices.DeleteFunc(routes, func(r netip.Prefix) bool {
 		if r.Bits() != r.Addr().BitLen() {

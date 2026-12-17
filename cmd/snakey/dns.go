@@ -5,10 +5,11 @@ import (
 	"errors"
 	"net/netip"
 	"os"
-	"os/exec"
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/irisariuan/snakey-protocol/snakey/tun"
 )
 
 // systemDNS points the system's resolver at the server's DNS servers while
@@ -98,7 +99,9 @@ func addrStrings(a []netip.Addr) []string {
 }
 
 func command(name string, args ...string) (string, error) {
-	out, err := exec.Command(name, args...).CombinedOutput()
+	cmd, cancel := tun.Command(name, args...)
+	defer cancel()
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return string(out), errors.New(name + " " + strings.Join(args, " ") + ": " + strings.TrimSpace(string(out)))
 	}

@@ -7,6 +7,7 @@
 package tun
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -273,8 +274,26 @@ func covers(routes []netip.Prefix, a netip.Addr) bool {
 	return false
 }
 
+// CommandTimeout is how long one ip, route or ifconfig command may take.
+// A command that hangs would otherwise hold the client's route changes
+// and its shutdown with it.
+var CommandTimeout = 15 * time.Second
+
+// Command returns a command that is killed after CommandTimeout. The
+// caller must call the returned cancel once the command is done.
+func Command(name string, args ...string) (*exec.Cmd, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), CommandTimeout)
+	cmd := exec.CommandContext(ctx, name, args...)
+	// A child the command left running may keep its output open: stop
+	// waiting for that shortly after the command itself was killed.
+	cmd.WaitDelay = 2 * time.Second
+	return cmd, cancel
+}
+
 func run(name string, args ...string) error {
-	out, err := exec.Command(name, args...).CombinedOutput()
+	cmd, cancel := Command(name, args...)
+	defer cancel()
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
@@ -282,7 +301,9 @@ func run(name string, args ...string) error {
 }
 
 func output(name string, args ...string) (string, error) {
-	out, err := exec.Command(name, args...).Output()
+	cmd, cancel := Command(name, args...)
+	defer cancel()
+	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("%s %s: %w", name, strings.Join(args, " "), err)
 	}

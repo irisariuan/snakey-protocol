@@ -190,6 +190,10 @@ func (s *Server) closing() bool {
 func (s *Server) readLoop(sock *udpSock) {
 	slots := make([]rxSlot, cap(sock.pkts))
 	sess := make([]*serverSession, cap(sock.pkts))
+	// The keys the batch tried for each datagram (openBatch clears
+	// slots[i].k when the counter is out of the window), so the slow
+	// path does not open it with them again.
+	tried := make([]*keys, cap(sock.pkts))
 	for {
 		pkts, from, dst, err := sock.read()
 		if err != nil {
@@ -210,6 +214,7 @@ func (s *Server) readLoop(sock *udpSock) {
 			if ss := sess[i]; ss != nil {
 				slots[i].k = ss.recvKeys()
 			}
+			tried[i] = slots[i].k
 		}
 		openBatch(pkts, slots[:len(pkts)])
 		now := time.Now().UnixNano()
@@ -239,15 +244,16 @@ func (s *Server) readLoop(sock *udpSock) {
 			if sock.sticky {
 				d = dst[i]
 			}
-			s.slow(sock, pkt, from[i], d, ss)
+			s.slow(sock, pkt, from[i], d, ss, tried[i])
 		}
 	}
 }
 
 // slow handles a datagram the batch could not: data under the session's
 // other keys, a message 1, or a client that moved to a new address.
-func (s *Server) slow(sock *udpSock, pkt []byte, from netip.AddrPort, dst local, known *serverSession) {
-	if known != nil && known.receive(pkt) {
+// tried are the keys the batch already failed to open it with.
+func (s *Server) slow(sock *udpSock, pkt []byte, from netip.AddrPort, dst local, known *serverSession, tried *keys) {
+	if known != nil && known.receive(pkt, tried) {
 		known.setLocal(dst)
 		return
 	}
@@ -275,7 +281,7 @@ func (s *Server) roam(sock *udpSock, pkt []byte, from netip.AddrPort, dst local,
 	}
 	s.mu.Unlock()
 	for _, ss := range all {
-		if ss.receive(pkt) {
+		if ss.receive(pkt, nil) {
 			s.mu.Lock()
 			if s.byAddr[ss.addr()] == ss {
 				delete(s.byAddr, ss.addr())
@@ -553,14 +559,16 @@ func (ss *serverSession) write(pkts [][]byte) error {
 }
 
 // receive decrypts a data packet if it belongs to this session. It runs
-// only on the server's read goroutine.
-func (ss *serverSession) receive(pkt []byte) bool {
+// only on the server's read goroutine. skip, if not nil, are keys the
+// caller already failed to open pkt with: opening it again would fail
+// too (the replay window only moves on this goroutine).
+func (ss *serverSession) receive(pkt []byte, skip *keys) bool {
 	var next, alt *keys
 	if p := ss.pend.Load(); p != nil {
 		next, alt = p.next, p.alt
 	}
 	for _, k := range [...]*keys{next, alt, ss.cur.Load(), ss.old.Load()} {
-		if k == nil {
+		if k == nil || k == skip {
 			continue
 		}
 		bp := bufs.Get().(*[]byte)

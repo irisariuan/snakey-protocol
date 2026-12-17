@@ -90,7 +90,7 @@ counter (4) | ChaCha20-Poly1305( IP packet [+ padding] ) | tag (16)
 | WireGuard has | Mamba | How Mamba does without it |
 |---|---|---|
 | type (1) + reserved (3) | nothing | handshake messages are told apart by their mac1, data by decrypting |
-| receiver index (4) | nothing | the server finds the session by source address; a packet from a new address is tried against each session's keys (roaming) |
+| receiver index (4) | nothing | the server finds the session by source address; a packet from a new address is tried against the keys whose counter it could be (roaming, at most 8 decryptions) |
 | 64-bit counter (8) | low 32 bits (4) | the full counter is rebuilt like a QUIC packet number ([RFC 9000 Appendix A.3](https://www.rfc-editor.org/rfc/rfc9000.html#name-sample-packet-number-decodi)) and used as the nonce; works while reordering stays under 2³¹ packets |
 | padding to 16 bytes | none (optional shaping at the start) | IP packets carry their own length, so padding is cut off by the receiver |
 
@@ -184,8 +184,14 @@ Viper also sends ACKs: carrying 200 packets of 1,000 bytes to the device cost
 - No traffic disguise: Mamba has no fixed bytes (unlike WireGuard's type
   byte), but its fixed-size message 1 (121 bytes plus the packet) and the
   timing can still be recognised. Viper and Boa are the ones built to blend in.
-- Roaming costs the server one decryption attempt per session for a packet
-  from an unknown address.
+- No session index, so a packet from an unknown address (roaming) has to
+  be matched to its session. The server first checks the packet's counter
+  against each key set (unseen, at most 2^20 past the newest one seen;
+  no cryptography), then decrypts with at most 8 of the closest fits.
+  A random packet fits about one key set in 2000. Checking the counters
+  still reads every session's keys, so the cost of such a packet grows
+  with the number of sessions (about 3 µs at 256 sessions on a 2.3 GHz
+  x86 core), but the decryptions do not.
 - IPv6 underneath not tested (the test machine has no IPv6). No security
   review.
 

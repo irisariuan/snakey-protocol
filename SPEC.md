@@ -440,8 +440,14 @@ device that did not say it takes updates. A Mamba device also compares the
 parameters in every message 2 (a server that restarted answers its next
 handshake with the new ones) and ends the session when the addresses or MTU
 differ, instead of keeping its old address while the server drops its packets.
-A Mamba server that ends a session tells a device that takes updates so
-(`0 'x'`), and the device connects again at once.
+A Mamba server remembers for the whole session that the device takes
+updates (a rekey does not reset it; a device that restarts within the
+session on a build without updates is cut after the 5 tries instead). In the first 5 s after a handshake, a
+change for a device whose `0 'w'` has not arrived yet waits for it, and the
+session is cut only if it never comes. A Mamba server that ends a session
+tells the device so (`0 'x'`, sent twice, unless the device said goodbye
+itself), and a device that knows it connects again at once; older devices
+drop it like any packet that is not IP.
 
 The `snakey` program: `snakey server` reloads its devices, routes and DNS on
 SIGHUP (`snakey service reload server`; `snakey device` commands offer it), and

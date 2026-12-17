@@ -52,9 +52,10 @@ type Server struct {
 	byKey  map[Key]*serverSession
 	lastTS map[Key]uint64 // newest message 1 timestamp per device
 
-	dropped atomic.Uint64
-	done    chan struct{}
-	once    sync.Once
+	dropped  atomic.Uint64
+	done     chan struct{}
+	once     sync.Once
+	closeErr error // what the first Close returned
 }
 
 // Listen starts a Mamba server on a UDP address.
@@ -142,15 +143,19 @@ func (s *Server) Offload() (tx, rx bool) { return s.socks[0].offloading() }
 // Dropped counts packets the server threw away without answering.
 func (s *Server) Dropped() uint64 { return s.dropped.Load() }
 
-// Close stops the server and ends its sessions.
+// Close stops the server and ends its sessions. The sessions end first,
+// while the sockets are still open, so each can tell its client (a
+// client that takes updates then connects again at once).
+// Every call waits for the first to finish and returns its result.
 func (s *Server) Close() error {
-	s.once.Do(func() { close(s.done) })
-	var err error
-	for _, sock := range s.socks {
-		if e := sock.conn.Close(); e != nil {
-			err = e
-		}
-	}
+	s.once.Do(func() { s.closeErr = s.shutdown() })
+	return s.closeErr
+}
+
+func (s *Server) shutdown() error {
+	close(s.done)
+	// No handshake goes on once done is closed (handshake checks it
+	// under mu), so this list has every session.
 	s.mu.Lock()
 	all := make([]*serverSession, 0, len(s.byKey))
 	for _, ss := range s.byKey {
@@ -160,7 +165,26 @@ func (s *Server) Close() error {
 	for _, ss := range all {
 		ss.Close()
 	}
+	var err error
+	for _, sock := range s.socks {
+		if e := sock.conn.Close(); e != nil {
+			err = e
+		}
+	}
 	return err
+}
+
+// closing reports whether Close has begun. handshake checks it each time
+// it takes mu: Close may already have listed the sessions it ends, so no
+// handshake goes on (a new session would never be ended, a renewed one
+// would race with the session's goodbye).
+func (s *Server) closing() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) readLoop(sock *udpSock) {
@@ -319,6 +343,10 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	out = peerMac.seal(out)
 
 	s.mu.Lock()
+	if s.closing() {
+		s.mu.Unlock()
+		return
+	}
 	ss := s.byKey[pub]
 	if ss != nil && (ss.dev != dev || !tunnel.SameNetwork(ss.Params(), p)) {
 		// The device's address or MTU changed (or the key now belongs to
@@ -330,6 +358,10 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		s.mu.Unlock()
 		old.Close()
 		s.mu.Lock()
+		if s.closing() {
+			s.mu.Unlock()
+			return
+		}
 		if cur := s.byKey[pub]; cur != nil && cur != old {
 			ss = cur
 		}
@@ -337,7 +369,8 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	fresh := ss == nil
 	if fresh {
 		ss = &serverSession{srv: s, key: pub, dev: dev, mtu: p.MTU,
-			in: make(chan *[]byte, queueLen), done: make(chan struct{})}
+			in: make(chan *[]byte, queueLen), done: make(chan struct{}),
+			noticed: make(chan struct{})}
 		ss.params.Store(p)
 		if s.cfg.Passthrough {
 			ss.cls = passthru.New()
@@ -352,17 +385,37 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 	ss.sock.Store(sock)
 	s.byAddr[from] = ss
 	// The client says again after this handshake whether it understands
-	// passthrough packets and updates. Message 2 carries the current
-	// parameters, so an update still waiting for its answer is done.
+	// passthrough packets. That it takes updates is kept: the session
+	// lives on only for the same key, device and network, and forgetting
+	// it until the client's notice arrives would cut the session if the
+	// server's settings changed in that round trip (see Update). Message
+	// 2 carries the current parameters, so an update still waiting for
+	// its answer is done.
 	ss.peerRx.Store(false)
-	ss.peerUpdates.Store(false)
+	ss.hsAt.Store(monoNow())
 	if !fresh {
 		ss.params.Store(p)
 		ss.acked.Store(ss.rev.Load())
 	}
 	// The new keys are used for sending only once the client shows it
-	// has them, so a lost message 2 does not cut the tunnel.
-	ss.next.Store(k)
+	// has them, so a lost message 2 does not cut the tunnel. The keys of
+	// the try before stay too: a client takes the answer to either of its
+	// last two tries (see clientSession.handshake), so when the round trip
+	// is longer than its retry it may finish with the older answer.
+	// Both are replaced in one step, so a packet promoting the older
+	// keys at the same moment (on another socket's goroutine) cannot
+	// wipe out these, nor be undone by them. Handshakes run under s.mu
+	// and accepted only clears pend, so this loops at most twice.
+	for {
+		p := ss.pend.Load()
+		var prev *keys
+		if p != nil {
+			prev = p.next
+		}
+		if ss.pend.CompareAndSwap(p, &pendingKeys{next: k, alt: prev}) {
+			break
+		}
+	}
 	s.mu.Unlock()
 
 	ss.write([][]byte{out})
@@ -422,6 +475,10 @@ func (s *Server) remove(ss *serverSession) {
 	}
 }
 
+// pendingKeys are the keys of a handshake the client has not confirmed
+// yet: next from its latest try, alt from the try before.
+type pendingKeys struct{ next, alt *keys }
+
 type serverSession struct {
 	srv    *Server
 	key    Key
@@ -430,19 +487,26 @@ type serverSession struct {
 	mtu    int // params.MTU, which never changes within a session
 
 	// Updates (see Update): rev numbers them, acked is the newest the
-	// client confirmed, peerUpdates says the client takes them.
+	// client confirmed, peerUpdates says the client takes them (it never
+	// goes back to false), noticed is closed when it turns true, and
+	// hsAt is when the last handshake was answered (monoNow).
 	rev, acked  atomic.Uint64
 	peerUpdates atomic.Bool
+	noticed     chan struct{}
+	noticeOnce  sync.Once
+	hsAt        atomic.Int64
+	noBye       atomic.Bool // the client said goodbye: none needed back
 
-	to             atomic.Pointer[netip.AddrPort]
-	src            atomic.Pointer[local] // address the client sends to
-	sock           atomic.Pointer[udpSock]
-	next, cur, old atomic.Pointer[keys]
-	sent           atomic.Uint64
-	lastSend       atomic.Int64
-	lastRecv       atomic.Int64
-	cls            *passthru.Classifier // nil unless passthrough is on
-	peerRx         atomic.Bool          // the client understands passthrough
+	to       atomic.Pointer[netip.AddrPort]
+	src      atomic.Pointer[local] // address the client sends to
+	sock     atomic.Pointer[udpSock]
+	pend     atomic.Pointer[pendingKeys] // nil once the client confirmed
+	cur, old atomic.Pointer[keys]
+	sent     atomic.Uint64
+	lastSend atomic.Int64
+	lastRecv atomic.Int64
+	cls      *passthru.Classifier // nil unless passthrough is on
+	peerRx   atomic.Bool          // the client understands passthrough
 
 	in        chan *[]byte
 	done      chan struct{}
@@ -490,7 +554,11 @@ func (ss *serverSession) write(pkts [][]byte) error {
 // receive decrypts a data packet if it belongs to this session. It runs
 // only on the server's read goroutine.
 func (ss *serverSession) receive(pkt []byte) bool {
-	for _, k := range []*keys{ss.next.Load(), ss.cur.Load(), ss.old.Load()} {
+	var next, alt *keys
+	if p := ss.pend.Load(); p != nil {
+		next, alt = p.next, p.alt
+	}
+	for _, k := range [...]*keys{next, alt, ss.cur.Load(), ss.old.Load()} {
 		if k == nil {
 			continue
 		}
@@ -519,13 +587,13 @@ func (ss *serverSession) receive(pkt []byte) bool {
 }
 
 // accepted notes a packet that decrypted under k: the session is alive,
-// and if k are the newest keys the client has them, so the server switches
-// to them too.
+// and if k are keys of the latest handshake (either of its last two
+// tries) the client has them, so the server switches to them too. The
+// other try's keys are dropped: the client never uses them.
 func (ss *serverSession) accepted(k *keys, now int64) {
-	if k == ss.next.Load() {
+	if p := ss.pend.Load(); p != nil && (k == p.next || k == p.alt) && ss.pend.CompareAndSwap(p, nil) {
 		ss.old.Store(ss.cur.Load())
 		ss.cur.Store(k)
-		ss.next.CompareAndSwap(k, nil)
 	}
 	ss.lastRecv.Store(now)
 }
@@ -594,7 +662,10 @@ func (ss *serverSession) sendKeys() *keys {
 	if k := ss.cur.Load(); k != nil {
 		return k
 	}
-	return ss.next.Load()
+	if p := ss.pend.Load(); p != nil {
+		return p.next
+	}
+	return nil
 }
 
 // WritePackets sends a batch: encrypted on several cores, sent with as
@@ -673,10 +744,12 @@ func (ss *serverSession) Peer() string          { return ss.dev.Name }
 func (ss *serverSession) Underlay() netip.Addr  { return ss.addr().Addr() }
 func (ss *serverSession) Close() error {
 	ss.closeOnce.Do(func() {
-		if ss.peerUpdates.Load() {
-			// A client that takes updates also understands this: it
-			// connects again at once instead of after its next
-			// unanswered packets.
+		if !ss.noBye.Load() {
+			// A client that takes updates connects again at once
+			// instead of after its next unanswered packets. It is sent
+			// even if the client has not said so yet (its notice may
+			// be lost or still on its way): clients that do not know
+			// it drop it, as it is not an IP packet.
 			ss.sendControl(serverBye)
 			ss.sendControl(serverBye)
 		}
@@ -694,6 +767,10 @@ func (ss *serverSession) control(pt []byte) bool {
 		ss.peerRx.Store(true)
 	case isUpdatesNotice(pt):
 		ss.peerUpdates.Store(true)
+		ss.noticeOnce.Do(func() { close(ss.noticed) })
+	case isBye(pt):
+		ss.noBye.Store(true)
+		return true
 	default:
 		if rev, ok := parseUpdateAck(pt); ok {
 			for {
@@ -704,15 +781,23 @@ func (ss *serverSession) control(pt []byte) bool {
 			}
 		}
 	}
-	return isBye(pt)
+	return false
 }
 
 // Update sends the client new parameters in an update message, sent
 // again every second until the client confirms it. A client that does not
 // confirm within UpdateTries seconds is cut off (it then runs a new
 // handshake, whose message 2 carries the new parameters).
+//
+// Within noticeWait of a handshake, a client that has not yet said it
+// takes updates may still be about to: its notice is one round trip
+// behind message 2. The update then waits for the notice, and the session
+// is cut only if none comes within noticeWait.
 func (ss *serverSession) Update(p tunnel.Params) bool {
-	if !ss.peerUpdates.Load() || !tunnel.SameNetwork(ss.params.Load(), p) {
+	if !tunnel.SameNetwork(ss.params.Load(), p) {
+		return false
+	}
+	if !ss.peerUpdates.Load() && !ss.awaitingNotice() {
 		return false
 	}
 	select {
@@ -729,24 +814,56 @@ func (ss *serverSession) Update(p tunnel.Params) bool {
 	ss.params.Store(p)
 	rev := ss.rev.Add(1)
 	msg := updateMessage(rev, body)
-	go func() {
-		t := time.NewTicker(updateRetry)
-		defer t.Stop()
-		for try := 0; try < UpdateTries; try++ {
-			if ss.acked.Load() >= rev || ss.rev.Load() != rev {
-				return // confirmed, or a newer update took over
-			}
-			ss.sendControl(msg)
-			select {
-			case <-ss.done:
-				return
-			case <-t.C:
-			}
-		}
-		if ss.acked.Load() < rev && ss.rev.Load() == rev {
-			ss.srv.ep.Logger().Info("mamba: client did not confirm an update, cutting it off", "device", ss.dev.Name)
-			ss.Close()
-		}
-	}()
+	go ss.sendUpdate(rev, msg)
 	return true
+}
+
+// awaitingNotice reports whether the last handshake is recent enough that
+// the client's notice that it takes updates may still come.
+func (ss *serverSession) awaitingNotice() bool {
+	return sinceMono(ss.hsAt.Load()) < noticeWait
+}
+
+// sendUpdate sends update rev until the client confirms it, a newer
+// update or a handshake takes over, or the client is cut off.
+func (ss *serverSession) sendUpdate(rev uint64, msg []byte) {
+	done := func() bool { return ss.acked.Load() >= rev || ss.rev.Load() != rev }
+	if !ss.peerUpdates.Load() {
+		wait := time.NewTimer(noticeWait - sinceMono(ss.hsAt.Load()))
+		select {
+		case <-ss.noticed:
+			wait.Stop()
+		case <-ss.done:
+			wait.Stop()
+			return
+		case <-wait.C:
+			// A handshake in the meantime may have carried the new
+			// parameters (done), or opened a new wait for the notice.
+			if done() {
+				return
+			}
+			if !ss.peerUpdates.Load() {
+				ss.srv.ep.Logger().Info("mamba: client did not say it takes updates, cutting it off", "device", ss.dev.Name)
+				ss.Close()
+				return
+			}
+		}
+	}
+	t := time.NewTicker(updateRetry)
+	defer t.Stop()
+	for try := 0; try < UpdateTries; try++ {
+		if done() {
+			return // confirmed, or a newer update took over
+		}
+		ss.sendControl(msg)
+		select {
+		case <-ss.done:
+			return
+		case <-t.C:
+		}
+	}
+	if !done() {
+		ss.srv.ep.Logger().Info("mamba: client did not confirm an update, cutting it off", "device", ss.dev.Name)
+		ss.Close()
+	}
 }

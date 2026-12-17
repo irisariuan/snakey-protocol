@@ -1,6 +1,7 @@
 package cdn
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -25,6 +26,19 @@ const KeepaliveInterval = 20 * time.Second
 const idleTimeout = 3 * KeepaliveInterval
 
 const handshakeTimeout = 10 * time.Second
+
+const (
+	// readBuffer holds what one read of the inner TLS stream returns: at
+	// most one TLS record (16 KiB of frames).
+	readBuffer = 32 << 10
+	// batchBytes bounds the frames joined in one write: at most one full
+	// TLS record (2^14 bytes, RFC 8446 section 5.1). TLS cuts a longer
+	// write into records anyway, and each record is one WebSocket
+	// message and one write to the network. Early in a connection Go
+	// keeps records to one TCP segment (about 1.2 KiB), so the first
+	// batches still leave as several records.
+	batchBytes = 16384
+)
 
 func fillPad(b []byte) { shape.Fill(b) }
 
@@ -74,10 +88,16 @@ type session struct {
 
 	wmu      sync.Mutex
 	wbuf     []byte
+	bbuf     []byte // a batch of frames (WritePackets), made on first use
 	sent     uint64
 	lastSent atomic.Int64
 
+	// br buffers the inner TLS stream, so that a batch read can take
+	// every frame that already arrived (one TLS record holds several
+	// when the peer sends batches) without waiting for the next.
+	br   *bufio.Reader
 	rbuf []byte
+	rerr error // a read error met in the middle of a batch; owned by the reader
 
 	// peerUpdates (server side) says the client takes updates.
 	peerUpdates atomic.Bool
@@ -94,6 +114,7 @@ func newSession(tc *tls.Conn, p tunnel.Params, peer string, policy shape.Policy,
 		peer:    peer,
 		policy:  policy,
 		wbuf:    make([]byte, 0, frameHeader+2+p.MTU+policy.MaxPad),
+		br:      bufio.NewReaderSize(tc, readBuffer),
 		rbuf:    make([]byte, maxFrameBody),
 		closed:  make(chan struct{}),
 		closeFn: closeFn,
@@ -145,38 +166,115 @@ func (s *session) Underlay() netip.Addr { return s.underlay }
 
 func (s *session) ReadPacket(b []byte) (int, error) {
 	for {
-		s.tls.SetReadDeadline(time.Now().Add(idleTimeout))
-		typ, body, err := readFrame(s.tls, s.rbuf)
-		if err != nil {
-			return 0, err
-		}
-		switch typ {
-		case framePacket, framePadded:
-			if len(body) == 0 || len(body) > s.mtu {
-				continue
-			}
-			return copy(b, body), nil
-		case frameUpdates:
-			if s.server {
-				s.peerUpdates.Store(true)
-			}
-		case frameUpdate:
-			if s.server {
-				continue
-			}
-			p, err := fromWire(body)
-			if err != nil {
-				continue
-			}
-			if !tunnel.SameNetwork(s.params.Load(), p) {
-				s.Close()
-				return 0, tunnel.ErrParamsChanged
-			}
-			s.params.Store(p)
-		default:
-			// Keepalives, and frame types a newer peer may send.
+		n, err := s.next(b)
+		if n > 0 || err != nil {
+			return n, err
 		}
 	}
+}
+
+// ReadPackets reads at least one packet, and every further packet whose
+// frame has already arrived (tunnel.BatchSession).
+func (s *session) ReadPackets(bufs [][]byte, sizes []int) (int, error) {
+	n := 0
+	for n < len(bufs) {
+		if n > 0 && s.buffered() < 0 {
+			break
+		}
+		k, err := s.next(bufs[n])
+		if err != nil {
+			if n > 0 {
+				// The packets read so far are good; the next call
+				// meets the error again.
+				s.rerr = err
+				break
+			}
+			return 0, err
+		}
+		if k > 0 {
+			sizes[n] = k
+			n++
+		}
+	}
+	return n, nil
+}
+
+// buffered returns the size of the frame at the front of the read
+// buffer if all of it is there, so that reading it cannot block, and -1
+// otherwise.
+func (s *session) buffered() int {
+	if s.br.Buffered() < frameHeader {
+		return -1
+	}
+	hdr, err := s.br.Peek(frameHeader)
+	if err != nil {
+		return -1
+	}
+	size := frameHeader + int(hdr[1])<<8 + int(hdr[2])
+	if s.br.Buffered() < size {
+		return -1
+	}
+	return size
+}
+
+// next reads one frame. If it carries an IP packet, the packet is copied
+// to dst and its length returned; 0 means the frame carried none.
+func (s *session) next(dst []byte) (int, error) {
+	if err := s.rerr; err != nil {
+		return 0, err
+	}
+	var (
+		typ  byte
+		body []byte
+		err  error
+	)
+	if size := s.buffered(); size >= 0 {
+		// The whole frame is in the read buffer: take it from there,
+		// with no copy in between.
+		raw, _ := s.br.Peek(size)
+		typ = raw[0]
+		body, err = frameBody(typ, raw[frameHeader:])
+		// body stays valid until the next read from br, which is
+		// after this function is done with it.
+		defer s.br.Discard(size)
+	} else {
+		// This read waits for the network: any frame within
+		// idleTimeout (the peer's keepalives at least) keeps the
+		// session.
+		s.tls.SetReadDeadline(time.Now().Add(idleTimeout))
+		typ, body, err = readFrame(s.br, s.rbuf)
+	}
+	if err != nil {
+		return 0, err
+	}
+	switch typ {
+	case framePacket, framePadded:
+		if len(body) > s.mtu {
+			return 0, nil
+		}
+		return copy(dst, body), nil
+	case frameUpdates:
+		if s.server {
+			s.peerUpdates.Store(true)
+		}
+	case frameUpdate:
+		if s.server {
+			return 0, nil
+		}
+		p, err := fromWire(body)
+		if err != nil {
+			return 0, nil
+		}
+		if !tunnel.SameNetwork(s.params.Load(), p) {
+			s.Close()
+			s.rerr = tunnel.ErrParamsChanged
+			return 0, s.rerr
+		}
+		s.params.Store(p)
+	default:
+		// Keepalives, and frame types a newer peer may send.
+	}
+	return 0, nil
 }
 
 func (s *session) WritePacket(b []byte) ([]byte, error) {
@@ -185,13 +283,72 @@ func (s *session) WritePacket(b []byte) ([]byte, error) {
 	}
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
+	return nil, s.writeOneLocked(b)
+}
+
+// writeOneLocked sends one packet as one frame in its own TLS record,
+// padded while the start of the session is shaped.
+func (s *session) writeOneLocked(b []byte) error {
 	typ, pad := byte(framePacket), 0
 	if s.policy.Active(s.sent) {
 		typ = framePadded
 		pad = s.policy.PadLen(len(b), s.mtu+s.policy.MaxPad)
 	}
 	s.sent++
-	return nil, s.writeLocked(typ, b, pad)
+	return s.writeLocked(typ, b, pad)
+}
+
+// WritePackets sends the packets in order (tunnel.BatchSession). After
+// the shaped start of the session, where each packet keeps its own
+// padded record, the frames of a batch are written together: the TLS
+// layer cuts them into full records, and each record is one WebSocket
+// message and one write to the network, instead of one per packet.
+func (s *session) WritePackets(pkts [][]byte) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if s.bbuf == nil {
+		s.bbuf = make([]byte, 0, batchBytes+frameHeader+s.mtu)
+	}
+	buf := s.bbuf[:0]
+	wrote := false
+	flush := func() error {
+		if len(buf) == 0 {
+			return nil
+		}
+		s.tls.SetWriteDeadline(time.Now().Add(idleTimeout))
+		_, err := s.tls.Write(buf)
+		buf = buf[:0]
+		wrote = true
+		return err
+	}
+	for _, b := range pkts {
+		if len(b) == 0 || len(b) > s.mtu {
+			continue
+		}
+		if s.policy.Active(s.sent) {
+			if err := flush(); err != nil {
+				return err
+			}
+			if err := s.writeOneLocked(b); err != nil {
+				return err
+			}
+			continue
+		}
+		s.sent++
+		if len(buf)+frameHeader+len(b) > batchBytes {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		buf, _ = appendFrame(buf, framePacket, b, 0)
+	}
+	if err := flush(); err != nil {
+		return err
+	}
+	if wrote {
+		s.lastSent.Store(time.Now().UnixNano())
+	}
+	return nil
 }
 
 // writeLocked sends one frame as one TLS record, which the WebSocket layer

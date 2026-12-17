@@ -47,6 +47,21 @@ func (d *systemDNS) set(servers []netip.Addr) error {
 		return nil
 	}
 	if err := setDNS(d, servers); err != nil {
+		// A change that failed half way (a command past its time limit,
+		// say) may have reached some network services but not others.
+		// Go back to the servers in place before, rather than leave it
+		// so until the next start: snakey's earlier servers if there
+		// were any (the system's own resolver may sit outside the
+		// tunnel), else what the backup holds.
+		var rerr error
+		if len(d.now) > 0 {
+			rerr = setDNS(d, d.now)
+		} else {
+			rerr = d.restoreLocked()
+		}
+		if rerr != nil {
+			return fmt.Errorf("%w (and going back: %v)", err, rerr)
+		}
 		return err
 	}
 	d.now = slices.Clone(servers)
@@ -60,6 +75,11 @@ func (d *systemDNS) restore() error {
 	defer systemChange.Unlock()
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	return d.restoreLocked()
+}
+
+// restoreLocked is restore with systemChange and d.mu held.
+func (d *systemDNS) restoreLocked() error {
 	b, err := os.ReadFile(d.backup)
 	if errors.Is(err, os.ErrNotExist) {
 		d.now = nil

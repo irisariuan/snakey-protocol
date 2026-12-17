@@ -207,7 +207,12 @@ func signalContext() (context.Context, context.CancelFunc) {
 			return
 		}
 		slog.Warn("second signal: quitting without finishing the clean-up")
-		systemChange.Lock()
+		if !systemChange.TryLock() {
+			// Each command has a limit, but a macOS DNS change runs one
+			// or two per network service: say why nothing happens yet.
+			slog.Warn("waiting for the change to the system's DNS under way to finish")
+			systemChange.Lock()
+		}
 		os.Exit(1)
 	}()
 	return ctx, stop

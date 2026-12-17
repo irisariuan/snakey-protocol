@@ -401,8 +401,8 @@ const roamAhead = 1 << 20
 // roamDistance reports whether a packet whose counter has these low bits
 // could be from the client of these keys (within the replay window or at
 // most roamAhead past the newest one seen, or below roamAhead if none
-// was), and how far past the newest one it is (packets a little late
-// count as 1, unused keys count from -1), and whether no packet was taken
+// was), and how far past the newest one it is (unused keys count from
+// -1; packets a little late rank after all that are ahead), and whether no packet was taken
 // under these keys yet (unused). It costs no cryptography and no lock.
 func (k *keys) roamDistance(low uint32) (d uint64, unused, ok bool) {
 	// Without win: this runs for every key set of every session, for
@@ -421,7 +421,11 @@ func (k *keys) roamDistance(low uint32) (d uint64, unused, ok bool) {
 	case top-n >= windowSize:
 		return 0, false, false
 	default:
-		return 1, false, true
+		// Late, or already seen (the bitmap is not read here): ranked
+		// after every packet past the newest one, so that the many
+		// sessions whose counters lie just above a roaming client's
+		// cannot crowd it out.
+		return roamAhead + 1 + (top - n), false, true
 	}
 }
 

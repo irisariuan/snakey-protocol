@@ -318,10 +318,16 @@ func (s *Server) roam(sock *udpSock, pkt []byte, from netip.AddrPort, dst local,
 			s.mu.Unlock()
 			return true
 		}
-		s.moveTo(ss, from)
+		wasLost := s.moveTo(ss, from)
 		ss.setLocal(dst)
 		ss.sock.Store(sock)
 		s.mu.Unlock()
+		if wasLost {
+			// The answer to this packet (see receiveWith) went nowhere:
+			// send it now that the session has an address again.
+			ss.lastSend.Store(0)
+			ss.keepalive()
+		}
 		return true
 	}
 	return false
@@ -669,8 +675,9 @@ func (s *Server) roamSessions() []*serverSession {
 // that was there has a client that left it (a NAT gave its port to
 // another device, say): it sends nothing until its client turns up
 // again (see serverSession.lost), rather than send that client's traffic
-// to whoever has the address now. Call with mu held.
-func (s *Server) moveTo(ss *serverSession, from netip.AddrPort) {
+// to whoever has the address now. It reports whether ss itself was lost.
+// Call with mu held.
+func (s *Server) moveTo(ss *serverSession, from netip.AddrPort) (wasLost bool) {
 	if s.byAddr[ss.addr()] == ss {
 		delete(s.byAddr, ss.addr())
 	}
@@ -678,8 +685,9 @@ func (s *Server) moveTo(ss *serverSession, from netip.AddrPort) {
 		prev.lost.Store(true)
 	}
 	ss.setAddr(from)
-	ss.lost.Store(false)
+	wasLost = ss.lost.Swap(false)
 	s.byAddr[from] = ss
+	return wasLost
 }
 
 func (s *Server) remove(ss *serverSession) {

@@ -3,11 +3,13 @@ package mamba
 import (
 	"crypto/rand"
 	"fmt"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
 
 	"github.com/irisariuan/snakey-protocol/internal/testkit"
+	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
 )
 
 // rawKeys is a key pair for tests that need no handshake: a sender's
@@ -18,7 +20,12 @@ func rawKeys(tb testing.TB) (send, recv *keys) {
 	if _, err := rand.Read(k[:]); err != nil {
 		tb.Fatal(err)
 	}
-	return &keys{send: suite.Cipher(k)}, &keys{recv: suite.Cipher(k)}
+	var back [32]byte
+	if _, err := rand.Read(back[:]); err != nil {
+		tb.Fatal(err)
+	}
+	// The receiver can answer too (under keys nobody here opens).
+	return &keys{send: suite.Cipher(k)}, &keys{recv: suite.Cipher(k), send: suite.Cipher(back)}
 }
 
 // curTop is the newest counter session i of roamServer has seen under
@@ -297,9 +304,19 @@ func TestRoamSessionsFollowsChanges(t *testing.T) {
 // TestRoamToTakenAddress: a client that turns up at an address another
 // session was registered at takes it over, and the other session stops
 // sending there (to a device that is not its client) until its own
-// client turns up again.
+// client turns up again, which it then answers at once.
 func TestRoamToTakenAddress(t *testing.T) {
 	s, sends := roamServer(t, 4)
+	s.ep = &tunnel.Endpoint{}
+	srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvConn.Close()
+	sock := newSock(srvConn, false, false)
+	for _, ss := range s.byKey {
+		ss.sock.Store(sock)
+	}
 	pt := testkit.UDP4(clientAddr, lanHost, 100, 1)
 	key := func(i int) *serverSession {
 		var pub Key
@@ -308,7 +325,7 @@ func TestRoamToTakenAddress(t *testing.T) {
 	}
 	a, b := key(0), key(1)
 	taken := a.addr()
-	if !s.roam(nil, sends[1].cur.seal(nil, curTop(1)+1, pt), taken, local{}, nil) {
+	if !s.roam(sock, sends[1].cur.seal(nil, curTop(1)+1, pt), taken, local{}, nil) {
 		t.Fatal("packet not taken")
 	}
 	if s.byAddr[taken] != b || b.addr() != taken {
@@ -317,13 +334,15 @@ func TestRoamToTakenAddress(t *testing.T) {
 	if !a.lost.Load() {
 		t.Fatal("the session that had the address still sends there")
 	}
-	// a has no socket in this test: write must not reach it.
-	if err := a.write([][]byte{{1}}); err != nil {
-		t.Fatalf("write of a session whose address was taken: %v", err)
+	// a's client turns up somewhere else, and hears back from there.
+	cli, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
 	}
-	// a's client turns up somewhere else.
-	elsewhere := netip.MustParseAddrPort("198.51.100.40:9000")
-	if !s.roam(nil, sends[0].cur.seal(nil, curTop(0)+1, pt), elsewhere, local{}, nil) {
+	defer cli.Close()
+	elsewhere := cli.LocalAddr().(*net.UDPAddr).AddrPort()
+	a.lastSend.Store(time.Now().UnixNano()) // as if it had just sent
+	if !s.roam(sock, sends[0].cur.seal(nil, curTop(0)+1, pt), elsewhere, local{}, nil) {
 		t.Fatal("packet not taken")
 	}
 	if a.lost.Load() || a.addr() != elsewhere || s.byAddr[elsewhere] != a {
@@ -332,5 +351,34 @@ func TestRoamToTakenAddress(t *testing.T) {
 	if s.byAddr[taken] != b {
 		t.Fatal("moving a took b's address away")
 	}
+	cli.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := cli.Read(make([]byte, 2048)); err != nil {
+		t.Fatalf("no answer at the session's new address: %v", err)
+	}
 	drain(s)
+}
+
+// TestMoveToMarksPreviousOwner: moveTo, which roam and the handshake
+// both use, marks only the session that had the address.
+func TestMoveToMarksPreviousOwner(t *testing.T) {
+	s, _ := roamServer(t, 3)
+	key := func(i int) *serverSession {
+		var pub Key
+		pub[0] = byte(i)
+		return s.byKey[pub]
+	}
+	a, b, c := key(0), key(1), key(2)
+	if s.moveTo(b, a.addr()) {
+		t.Fatal("b was not lost")
+	}
+	if !a.lost.Load() || b.lost.Load() || c.lost.Load() {
+		t.Fatal("only a should be lost")
+	}
+	// b moves on again: a stays lost (its client has not turned up).
+	if s.moveTo(b, netip.MustParseAddrPort("198.51.100.50:1")) || !a.lost.Load() {
+		t.Fatal("b moving on changed a")
+	}
+	if !s.moveTo(a, netip.MustParseAddrPort("198.51.100.51:1")) || a.lost.Load() {
+		t.Fatal("a turning up did not clear its mark")
+	}
 }

@@ -229,23 +229,24 @@ func (s *Server) readLoop(sock *udpSock) {
 		for i, pkt := range pkts {
 			sl, ss := &slots[i], sess[i]
 			if sl.ok {
-				if sl.keep() {
-					ss.accepted(sl.k, now)
-					if sock.sticky {
-						ss.setLocal(dst[i])
-					}
-					if ipLen(sl.pt) > 0 {
-						queue(ss.in, sl.bp, sl.pt)
-					} else {
-						bye := ss.control(sl.k, sl.pt)
-						bufs.Put(sl.bp)
-						if bye {
-							ss.Close()
-							continue
-						}
-					}
-					ss.keepalive()
+				ss.accepted(sl.k, now)
+				if sock.sticky {
+					ss.setLocal(dst[i])
 				}
+				if ipLen(sl.pt) > 0 {
+					queue(ss.in, sl.bp, sl.pt)
+				} else {
+					bye := ss.control(sl.k, sl.pt)
+					bufs.Put(sl.bp)
+					if bye {
+						ss.Close()
+						continue
+					}
+				}
+				ss.keepalive()
+				continue
+			}
+			if sl.dup {
 				continue
 			}
 			var d local
@@ -361,11 +362,11 @@ func (s *Server) roamCandidates(pkt []byte, from netip.AddrPort, best *[roamTrie
 			if k == nil {
 				continue
 			}
-			d, ok := k.roamDistance(low)
+			d, unused, ok := k.roamDistance(low)
 			if !ok {
 				continue
 			}
-			if !k.window.any && (k.from == from || hsFrom && (k == next || k == alt)) {
+			if unused && (k.from == from || hsFrom && (k == next || k == alt)) {
 				// Unused keys of a handshake from this very address.
 				// Only a holder of a device key can make such keys,
 				// so nobody else can win this way.
@@ -406,20 +407,24 @@ const roamAhead = 1 << 20
 // could be from the client of these keys (not seen yet, and at most
 // roamAhead past the newest one seen, or below roamAhead if none was),
 // and how far past the newest one it is (packets a little late count as
-// 1, unused keys count from -1). It costs no cryptography.
-func (k *keys) roamDistance(low uint32) (uint64, bool) {
+// 1, unused keys count from -1), and whether no packet was taken under
+// these keys yet (unused). It costs no cryptography. It reads the window
+// under k.win: another socket's goroutine may be moving it.
+func (k *keys) roamDistance(low uint32) (d uint64, unused, ok bool) {
+	k.win.Lock()
+	defer k.win.Unlock()
 	w := &k.window
-	n := decodeCounter(w.top, w.any, low)
-	if !w.fresh(n) {
-		return 0, false
+	n, fresh := w.check(low)
+	if !fresh {
+		return 0, !w.any, false
 	}
 	switch {
 	case !w.any:
-		return n + 1, n < roamAhead
+		return n + 1, true, n < roamAhead
 	case n <= w.top:
-		return 1, true
+		return 1, false, true
 	default:
-		return n - w.top, n-w.top <= roamAhead
+		return n - w.top, false, n-w.top <= roamAhead
 	}
 }
 
@@ -799,9 +804,12 @@ func (ss *serverSession) write(pkts [][]byte) error {
 }
 
 // receive decrypts a data packet if it belongs to this session. It runs
-// only on the server's read goroutine. skip, if not nil, are keys the
-// caller already failed to open pkt with: opening it again would fail
-// too (the replay window only moves on this goroutine).
+// on the read goroutine of the socket pkt came in on. skip, if not nil,
+// are keys the caller already failed to open pkt with: opening it again
+// would fail too (the caller's window check happened before this one, and
+// a window only moves forward). A packet that opens but that another
+// goroutine kept first is a duplicate: receive drops it and reports
+// false, so roam does not move the session for it.
 func (ss *serverSession) receive(pkt []byte, skip *keys) bool {
 	var next, alt *keys
 	if p := ss.pend.Load(); p != nil {
@@ -823,7 +831,12 @@ func (ss *serverSession) receiveWith(k *keys, pkt []byte) bool {
 		bufs.Put(bp)
 		return false
 	}
-	k.window.accept(n)
+	if !k.keep(n) {
+		// Opened, but another socket's goroutine took it first: a
+		// duplicate, which must not move the session (roam).
+		bufs.Put(bp)
+		return false
+	}
 	ss.accepted(k, time.Now().UnixNano())
 	if ipLen(pt) > 0 {
 		queue(ss.in, bp, pt)

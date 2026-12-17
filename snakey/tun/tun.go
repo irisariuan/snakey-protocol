@@ -40,7 +40,7 @@ type Device struct {
 
 	cmu     sync.Mutex
 	pmu     sync.Mutex              // serializes the routes that keep servers outside the tunnel
-	pins    map[netip.Addr]pinRoute // macOS: the routes it added for servers
+	pins    map[netip.Addr]pinRoute // the routes it added for servers
 	closed  bool                    // set by Close, under pmu
 	cleanup map[string]func()
 
@@ -50,12 +50,12 @@ type Device struct {
 	addrs  []netip.Prefix
 	routes []netip.Prefix
 	// excluded are exact tunnel routes for pinned addresses that
-	// Configure left out (macOS); under pmu, like the writes of routes.
+	// Configure left out; under pmu, like the writes of routes.
 	excluded []netip.Prefix
 }
 
 // pinRoute is a route the device added to keep a server outside the
-// tunnel (macOS).
+// tunnel.
 type pinRoute struct {
 	gateway, iface string
 	onLink         bool      // a cloning route on the interface, not a host route

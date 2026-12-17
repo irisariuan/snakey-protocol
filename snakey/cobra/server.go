@@ -278,6 +278,14 @@ func (s *Server) handshake(c net.Conn, first []byte) bool {
 	}
 	s.mu.Unlock()
 
+	// No need to answer if the server closed meanwhile.
+	select {
+	case <-s.done:
+		ss.Close()
+		c.Close()
+		return true
+	default:
+	}
 	peerMac := newMacKey(pub)
 	c.SetWriteDeadline(time.Now().Add(handshakeTimeout))
 	_, err = c.Write(packHandshake(&peerMac, out))
@@ -291,7 +299,18 @@ func (s *Server) handshake(c net.Conn, first []byte) bool {
 		return true
 	}
 
+	// Close takes its list of sessions under s.mu after closing s.done, so
+	// a session that gets here after that list was taken sees s.done
+	// closed and ends itself; otherwise nothing would ever end it.
 	s.mu.Lock()
+	select {
+	case <-s.done:
+		s.mu.Unlock()
+		ss.Close()
+		c.Close()
+		return true
+	default:
+	}
 	old := s.byKey[pub]
 	s.byKey[pub] = ss
 	s.mu.Unlock()

@@ -737,6 +737,12 @@ func (r *clientRunner) saveState(p tunnel.Params) {
 func (r *clientRunner) dropPins(keep netip.Addr) {
 	r.mu.Lock()
 	dev := r.dev
+	if dev != nil {
+		// Those addresses go back into the tunnel: pinned must no
+		// longer count them as outside it.
+		keep = keep.Unmap()
+		r.protected = slices.DeleteFunc(r.protected, func(a netip.Addr) bool { return a != keep })
+	}
 	r.mu.Unlock()
 	if dev != nil {
 		dev.DropPinsExcept(keep)
@@ -759,7 +765,31 @@ func (r *clientRunner) protect(a netip.Addr) error {
 	if dev == nil || r.cfg.NoRoutes {
 		return nil
 	}
-	return dev.Protect(a)
+	err := dev.Protect(a)
+	r.dropPinnedDNS(a)
+	return err
+}
+
+// dropPinnedDNS stops using a DNS server on a, an address just pinned
+// outside the tunnel (a dial to it, say at a reconnect): lookups to it
+// would go out over the normal network until the next session is up.
+func (r *clientRunner) dropPinnedDNS(a netip.Addr) {
+	now := r.dns.nowOrNil()
+	keep := slices.DeleteFunc(slices.Clone(now), func(d netip.Addr) bool { return d.Unmap() == a })
+	if len(keep) == len(now) {
+		return
+	}
+	r.log.Warn("not using a DNS server on an address of the server: lookups would go outside the tunnel", "dns", a)
+	var err error
+	if len(keep) > 0 {
+		err = r.dns.set(keep)
+	} else {
+		err = r.restoreDNSErr()
+	}
+	if err != nil {
+		// up and follow try again (dropUnroutedDNS).
+		r.log.Warn("could not change the system's DNS", "err", err)
+	}
 }
 
 // early hands the newest packet waiting in the interface to a transport
@@ -819,7 +849,7 @@ func (r *clientRunner) up(s tunnel.Session, p tunnel.Params) (string, *heldDevic
 		// Routes kept outside the tunnel for addresses this client
 		// tried but does not use now (failed attempts, an old server
 		// or CDN address) go: only the session's own one stays.
-		dev.DropPinsExcept(u)
+		r.dropPins(u)
 	}
 	inPlace := withoutKeep(p.Routes, s.Underlay())
 	pinned := r.pinned(s.Underlay())

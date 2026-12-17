@@ -141,28 +141,40 @@ func TestBlockSkipsServerAddressDNS(t *testing.T) {
 	}
 }
 
-// An address Protect pinned stays pinned for as long as the interface,
-// also after a later lookup of the server gave other addresses: a DNS
-// server on it must not be used.
-func TestProtectedAddressStaysPinned(t *testing.T) {
+// An address Protect pinned counts as outside the tunnel while its pin
+// is there, also after a later lookup of the server gave other
+// addresses; a DNS server in use on it is dropped at once. Once the
+// session runs to another address, that pin goes and the address is
+// reached through the tunnel again.
+func TestProtectedAddressPinnedUntilDropped(t *testing.T) {
 	a := netip.MustParseAddr("203.0.113.7")
 	b := netip.MustParseAddr("198.51.100.9")
 	dns, sets := recordDNS(t)
 	o := &fakeOpener{}
 	d := &tunnel.Dialer{}
-	d.Prime("server.test", []netip.Addr{a})
+	d.Prime("server.test", []netip.Addr{b})
 	r := &clientRunner{openTUN: o.open, log: slog.New(slog.DiscardHandler), dns: dns,
 		dialer: d, statePath: filepath.Join(t.TempDir(), "client.state.json")}
 	defer r.close()
 	if _, err := r.apply(killSwitchSettings(pfx("0.0.0.0/0"))); err != nil {
 		t.Fatal(err)
 	}
+	// The system is on a DNS server at a (from last run, routed then).
+	if err := dns.set([]netip.Addr{a, netip.MustParseAddr("10.0.0.53")}); err != nil {
+		t.Fatal(err)
+	}
+	// A reconnect dials a: its pin takes a out of the tunnel.
 	if err := r.protect(a); err != nil {
 		t.Fatal(err)
 	}
-	d2 := &tunnel.Dialer{} // the server's name now resolves to b only
-	d2.Prime("server.test", []netip.Addr{b})
-	r.dialer = d2
+	if now := dns.nowOrNil(); slices.Contains(now, a) {
+		t.Fatalf("still on a DNS server at an address just pinned outside the tunnel: %v", now)
+	}
+	if !slices.Contains(r.pinned(netip.Addr{}), a) {
+		t.Fatal("an address Protect pinned is not counted as pinned")
+	}
+	// The session runs to b: a's pin goes, and a DNS server at a is
+	// reached through the tunnel.
 	s := &underlaySession{fakeSession: newFakeSession(), underlay: b}
 	p := s.Params()
 	p.Routes = []netip.Prefix{pfx("0.0.0.0/0")}
@@ -170,8 +182,14 @@ func TestProtectedAddressStaysPinned(t *testing.T) {
 	if _, _, err := r.up(s, p); err != nil {
 		t.Fatal(err)
 	}
-	if len(sets()) != 0 {
-		t.Fatal("the system was pointed at a DNS server on an address Protect pinned outside the tunnel")
+	if dev := o.opened()[0]; !slices.Contains(dev.dropped, b) {
+		t.Fatalf("pins not dropped down to the session's: %v", dev.dropped)
+	}
+	if got := r.pinned(b); slices.Contains(got, a) {
+		t.Fatalf("a pin that was dropped is still counted: %v", got)
+	}
+	if got := sets(); !slices.Equal(got[len(got)-1], []netip.Addr{a}) {
+		t.Fatalf("the server's DNS, now through the tunnel, was not used: %v", got)
 	}
 	// A new interface has no pins from the old one.
 	r.close()

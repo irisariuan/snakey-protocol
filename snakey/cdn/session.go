@@ -31,10 +31,12 @@ const (
 	// readBuffer holds what one read of the inner TLS stream returns: at
 	// most one TLS record (16 KiB of frames).
 	readBuffer = 32 << 10
-	// batchBytes bounds the frames written in one call: one full TLS
-	// record (2^14 bytes, RFC 8446 section 5.1). TLS cuts a longer write
-	// into records of that size anyway, and each record is one
-	// WebSocket message and one write to the network.
+	// batchBytes bounds the frames joined in one write: at most one full
+	// TLS record (2^14 bytes, RFC 8446 section 5.1). TLS cuts a longer
+	// write into records anyway, and each record is one WebSocket
+	// message and one write to the network. Early in a connection Go
+	// keeps records to one TCP segment (about 1.2 KiB), so the first
+	// batches still leave as several records.
 	batchBytes = 16384
 )
 

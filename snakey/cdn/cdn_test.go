@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -662,5 +663,155 @@ func TestWSBatchKeepsShapedStart(t *testing.T) {
 		if n > recordOverhead+16384 {
 			t.Fatalf("a record of %d bytes", n)
 		}
+	}
+}
+
+// rawWriterAndSession returns the writing end of an inner TLS stream and
+// a session that reads the other end, so a test can put any bytes in
+// front of the session's reader.
+func rawWriterAndSession(t *testing.T) (*tls.Conn, *session) {
+	t.Helper()
+	serverID, serverPin := testkit.Identity(t, "server")
+	clientID, clientPin := testkit.Identity(t, "phone")
+	allow, err := auth.NewAllowList([]auth.Device{{Name: "phone", Pin: clientPin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accepted := make(chan *tls.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			close(accepted)
+			return
+		}
+		tc := tls.Server(c, auth.ServerTLS(serverID, allow, ALPN))
+		if tc.Handshake() != nil {
+			c.Close()
+			close(accepted)
+			return
+		}
+		accepted <- tc
+	}()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf, err := auth.ClientTLS(clientID, serverPin, "snakey", ALPN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each write is one TLS record from the start, so a test decides
+	// what one read of the session gets.
+	conf.DynamicRecordSizingDisabled = true
+	w := tls.Client(c, conf)
+	if err := w.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { w.Close() })
+	tc := <-accepted
+	if tc == nil {
+		t.Fatal("the reading end did not come up")
+	}
+	s := newSession(tc, tunnel.Params{MTU: tunnel.DefaultMTU}, "test", shape.Off, nil)
+	t.Cleanup(func() { s.Close() })
+	return w, s
+}
+
+// A batch read takes frames straight from the read buffer. Frames that
+// carry no packet for the tunnel (empty, larger than the MTU, unknown
+// type) are skipped there exactly as on the slow path, the packets
+// around them arrive whole and in order, and a malformed frame ends the
+// session after the good packets before it were handed over.
+func TestWSBatchReadSkipsAndFails(t *testing.T) {
+	w, s := rawWriterAndSession(t)
+	frame := func(typ byte, body []byte, pad int) []byte {
+		b, err := appendFrame(nil, typ, body, pad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	p1 := testkit.UDP4(clientAddr, lanHost, 200, 1)
+	p2 := testkit.UDP4(clientAddr, lanHost, 700, 2)
+	p3 := testkit.UDP4(clientAddr, lanHost, 90, 3)
+	var stream []byte
+	stream = append(stream, frame(framePacket, p1, 0)...)
+	stream = append(stream, frame(framePacket, make([]byte, tunnel.DefaultMTU+1), 0)...) // larger than the MTU
+	stream = append(stream, frame(framePacket, nil, 0)...)                               // empty
+	stream = append(stream, frame(framePadded, p2, 40)...)
+	stream = append(stream, frame(framePadded, nil, 7)...) // padding alone
+	stream = append(stream, frame(0x7f, []byte("from a newer peer"), 0)...)
+	stream = append(stream, frame(frameKeepalive, nil, 0)...)
+	stream = append(stream, frame(framePacket, p3, 0)...)
+	stream = append(stream, framePadded, 0, 3, 0, 9, 1) // inner length beyond the body
+	stream = append(stream, frame(framePacket, p1, 0)...)
+	if len(stream) > readBuffer/2 {
+		t.Fatalf("the test stream of %d bytes may not arrive in one read", len(stream))
+	}
+	// One write is one TLS record here, so the first read puts all of
+	// it in the read buffer.
+	if _, err := w.Write(stream); err != nil {
+		t.Fatal(err)
+	}
+	bufs, sizes := make([][]byte, 8), make([]int, 8)
+	for i := range bufs {
+		bufs[i] = make([]byte, tunnel.MaxMTU)
+	}
+	// The first call hands over every good packet, all but the first
+	// straight from the read buffer; the error comes with the next.
+	n, err := s.ReadPackets(bufs, sizes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got [][]byte
+	for i := range n {
+		got = append(got, bytes.Clone(bufs[i][:sizes[i]]))
+	}
+	want := [][]byte{p1, p2, p3}
+	if len(got) != len(want) {
+		t.Fatalf("got %d packets in the first read, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if !bytes.Equal(got[i], want[i]) {
+			t.Fatalf("packet %d differs: %d bytes, want %d", i, len(got[i]), len(want[i]))
+		}
+	}
+	// The error stays: nothing after the malformed frame is read.
+	for range 2 {
+		if n, err := s.ReadPackets(bufs, sizes); n != 0 || !errors.Is(err, errFrame) {
+			t.Fatalf("after the malformed frame: n=%d err=%v", n, err)
+		}
+	}
+}
+
+// A frame too large for the read buffer is read the slow way and does
+// not disturb the frames around it.
+func TestWSBatchReadLargeFrame(t *testing.T) {
+	w, s := rawWriterAndSession(t)
+	p1 := testkit.UDP4(clientAddr, lanHost, 300, 1)
+	p2 := testkit.UDP4(clientAddr, lanHost, 400, 2)
+	var stream []byte
+	stream, _ = appendFrame(stream, framePacket, p1, 0)
+	stream, _ = appendFrame(stream, 0x7f, make([]byte, readBuffer+5000), 0)
+	stream, _ = appendFrame(stream, framePacket, p2, 0)
+	go w.Write(stream)
+	bufs, sizes := [][]byte{make([]byte, tunnel.MaxMTU), make([]byte, tunnel.MaxMTU)}, make([]int, 2)
+	var got [][]byte
+	for len(got) < 2 {
+		n, err := s.ReadPackets(bufs, sizes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range n {
+			got = append(got, bytes.Clone(bufs[i][:sizes[i]]))
+		}
+	}
+	if !bytes.Equal(got[0], p1) || !bytes.Equal(got[1], p2) {
+		t.Fatalf("packets around the large frame differ: %d and %d bytes", len(got[0]), len(got[1]))
 	}
 }

@@ -352,15 +352,16 @@ func (s *clientSession) receiveBatch(pkts [][]byte) {
 	for i, p := range pkts {
 		sl := &slots[i]
 		if sl.ok {
-			if sl.keep() {
-				got = true
-				if len(sl.pt) > 0 && sl.pt[0] == 0 {
-					s.fromServer(sl.pt)
-					bufs.Put(sl.bp)
-					continue
-				}
-				queueWait(s.in, s.done, sl.bp, sl.pt)
+			got = true
+			if len(sl.pt) > 0 && sl.pt[0] == 0 {
+				s.fromServer(sl.pt)
+				bufs.Put(sl.bp)
+				continue
 			}
+			queueWait(s.in, s.done, sl.bp, sl.pt)
+			continue
+		}
+		if sl.dup {
 			continue
 		}
 		s.slow(p, k)
@@ -514,8 +515,8 @@ func (s *clientSession) split(pt []byte) int {
 
 // receive decrypts a packet under the current or previous keys. skip, if
 // not nil, are keys the caller already failed to open pkt with: opening it
-// again would fail too (the replay window only moves on the read
-// goroutine).
+// again would fail too (the caller's window check happened before this
+// one, and a window only moves forward).
 func (s *clientSession) receive(pkt []byte, skip *keys) bool {
 	for _, k := range [...]*keys{s.cur.Load(), s.prev.Load()} {
 		if k == nil || k == skip {
@@ -527,7 +528,10 @@ func (s *clientSession) receive(pkt []byte, skip *keys) bool {
 			bufs.Put(bp)
 			continue
 		}
-		k.window.accept(n)
+		if !k.keep(n) {
+			bufs.Put(bp)
+			return false
+		}
 		s.heard(time.Now().UnixNano())
 		if len(pt) > 0 && pt[0] == 0 {
 			s.fromServer(pt)

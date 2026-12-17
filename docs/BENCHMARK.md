@@ -1,7 +1,11 @@
 # snakey against WireGuard and OpenVPN
 
-Measured 2026-12-12 on emulated links. Raw numbers:
+First measured 2026-12-12 on emulated links. Raw numbers:
 [bench/results/2026-12-12.csv](../bench/results/2026-12-12.csv).
+
+Each dated section below is its own run on a shared machine, and the machine
+moves by a quarter or more between runs: compare numbers only inside one table,
+never across sections. The newest section is the current state.
 
 ## Short answer
 
@@ -15,11 +19,93 @@ Measured 2026-12-12 on emulated links. Raw numbers:
 - snakey's fallback (WebSocket over TCP) is slower on lossy links, as every
   TCP tunnel is, OpenVPN over TCP included. It is still faster than OpenVPN
   over TCP there.
-- On a link with no limit, snakey's fast path uses more CPU per byte than
-  wireguard-go (about 400 against 1350 Mbit/s on this machine). This matters
-  on a router and is the next thing to work on.
+- On a link with no limit, where the CPU is the limit, Mamba, Cobra and Boa
+  now carry more than wireguard-go (WireGuard in user space) on this
+  machine, and Viper 80% of it down and 97% up (it carried a quarter before
+  2026-12-17). Kernel WireGuard was not measured. See the next section.
 - Connecting takes one round trip more than WireGuard (the CONNECT-IP request
   after the QUIC handshake), and is far faster than OpenVPN.
+
+## Viper and Boa in batches (2026-12-17)
+
+Viper and Boa now move packets in batches, as Mamba and Cobra do, and Viper
+no longer drops bursts of received packets in its own queues. The protocols
+on the wire did not change. Same machine, same script, 2 runs per cell
+(average), iperf3 8 s, one TCP stream. Down / up in Mbit/s on the clean link
+(no limit, so both ends' CPU is the limit):
+
+| Tunnel | Before | After | Change |
+|---|--:|--:|--:|
+| none (the link alone) | 2332 / 1788 | 2392 / 1812 | |
+| Mamba | 1590 / 1516 | 1750 / 1615 | |
+| Boa | 595 / 450 | **1723 / 1245** | 2.9x / 2.8x |
+| Cobra | 1452 / 1376 | 1582 / 1548 | |
+| WireGuard (wireguard-go) | 1366 / 1154 | 1334 / 1118 | |
+| Viper | 346 / 318 | **1065 / 1083** | 3.1x / 3.4x |
+| OpenVPN UDP | 880 / 816 | 894 / 788 | |
+| OpenVPN TCP | 491 / 491 | 539 / 531 | |
+
+"Before" is commit d46cd6d, "after" is fba11b1 (the state of main after pull
+requests 20, 30 and 46). The two runs were taken hours apart on a shared
+machine, so rows whose code did not change (none, WireGuard, OpenVPN) show
+how much the machine itself moved: up to 10%. Mamba and Cobra moved by 7% to
+13%, close to that, so no change is claimed for them. Raw numbers:
+[before](../bench/results/2026-12-17-before.csv),
+[after, clean link](../bench/results/2026-12-17-after-clean.csv),
+[after, far and lossy links](../bench/results/2026-12-17-after-links.csv).
+
+What changed:
+
+- **Boa** joins the frames of a batch into TLS records of up to 16 KiB, each
+  one WebSocket message, once the padded start of a session is over, and
+  reads every frame that has arrived in one go (pull request 20).
+- **Viper** dropped packets that arrived in a burst: the queue between QUIC
+  and the HTTP/3 stream held 32 datagrams, fewer than one burst from the
+  network. TCP inside the tunnel took each drop for congestion. The queue
+  holds 512 now (pull request 30). With that change alone Viper measured
+  659 / 592 in a run of its own, not comparable with the table.
+- **Viper** sends packets of one size in one system call (UDP segmentation
+  offload; stock quic-go only joins full-size packets, and a tunnelled packet
+  is a little smaller), hands every packet that has arrived to the tunnel
+  device in one write, and takes batches from it (pull request 46). Measured
+  in turn with the step before: 583 / 533 to 874 / 857.
+- Not in the table: since then the connection's own queue in front of the
+  stream's holds 512 datagrams instead of 128 (pull request 37). Measured in
+  turn on top of the table's code: 942 / 945 to 1068 / 1011.
+
+The step measurements are pairs of their own, taken at other times of the
+day, and are not in the raw files. The same code gave 659 / 592 in one pair
+and 583 / 533 in the next. Pull request 46 gave 874 / 857 in its pair (an
+earlier state of it, before its review), and the table's code 942 / 945 in
+the last pair and 1065 / 1083 in the table. Most of that is the machine, so
+read each pair only as a ratio.
+
+On the links with a limit the link is the limit, not the CPU, so no gain
+was expected. On the far link no tunnel's average moved by more than
+4 Mbit/s (the largest is Boa's upload, 32.9 to 36.6), with one exception:
+one of Viper's two downloads before fell to 20 Mbit/s (the other was 42.9),
+and none did after. The lossy link was measured after only. Far link
+(50 Mbit/s, 60 ms RTT, 1% loss) and lossy link (20 Mbit/s, 100 ms RTT, 3%
+loss), after, down / up in Mbit/s and RTT under load:
+
+| Tunnel | Far | Lossy |
+|---|---|---|
+| Mamba | 43.4 / 43.0, 67 ms | 16.6 / 16.2, 109 ms |
+| WireGuard (wireguard-go) | 43.5 / 43.1, 67 ms | 16.2 / 15.4, 112 ms |
+| OpenVPN UDP | 43.7 / 43.6, 67 ms | 16.5 / 12.9, 110 ms |
+| Viper | 41.6 / 42.2, 70 ms | 15.8 / 15.8, 113 ms |
+| Cobra | 38.8 / 36.5, 133 ms | 12.7 / 12.2, 140 ms |
+| OpenVPN TCP | 35.9 / 36.4, 175 ms | 11.7 / 11.0, 246 ms |
+| Boa | 33.4 / 36.6, 123 ms | 10.1 / 11.8, 185 ms |
+
+Where Viper's time goes now (CPU profile of both ends at about 1 Gbit/s):
+no single place. System calls are about 20%, and each packet is still
+copied and allocated about five times on its way through CONNECT-IP, HTTP/3
+and QUIC (about 20% together). Each end uses about one core, and a quarter
+of the machine is idle, so the rest is waiting between the stages. Kernel
+WireGuard, as on a router or a phone, was not measured here and is likely
+ahead of every user-space tunnel in this table; see "Limits of these
+numbers".
 
 ## Mamba after batching (2026-12-13)
 

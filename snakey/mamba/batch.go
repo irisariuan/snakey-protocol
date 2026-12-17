@@ -10,25 +10,44 @@ type rxSlot struct {
 	n  uint64
 	bp *[]byte
 	pt []byte
-	ok bool
+	ok bool // opened and kept: the caller owns bp
+	// dup: opened, but its counter was taken already (by an earlier
+	// datagram of the batch, or by another socket's goroutine). Drop it:
+	// the slow path would only fail on it again.
+	dup bool
 }
 
 // openBatch decrypts each datagram with its slot's keys. Counters are
 // rebuilt and checked against the replay window first, in order; the
-// decryption itself runs on several cores. Nothing is marked as seen: the
-// caller does that, in order, for the packets it keeps.
+// decryption itself runs on several cores; then, in order again, each
+// datagram that opened is marked as seen (ok), or found to be a duplicate
+// (dup). Each pass over the window takes its lock once per run of
+// datagrams under the same keys (usually once per batch), not once per
+// datagram.
 func openBatch(pkts [][]byte, slots []rxSlot) {
+	var held *keys
 	for i, p := range pkts {
 		sl := &slots[i]
-		sl.ok, sl.bp, sl.pt = false, nil, nil
+		sl.ok, sl.dup, sl.bp, sl.pt = false, false, nil, nil
 		if sl.k == nil || len(p) < Overhead {
 			sl.k = nil
 			continue
 		}
-		sl.n = decodeCounter(sl.k.window.top, sl.k.window.any, counterOf(p))
-		if !sl.k.window.fresh(sl.n) {
+		if sl.k != held {
+			if held != nil {
+				held.win.Unlock()
+			}
+			held = sl.k
+			held.win.Lock()
+		}
+		var fresh bool
+		sl.n, fresh = held.window.check(counterOf(p))
+		if !fresh {
 			sl.k = nil
 		}
+	}
+	if held != nil {
+		held.win.Unlock()
 	}
 	parallel(len(pkts), func(i int) {
 		sl := &slots[i]
@@ -44,6 +63,32 @@ func openBatch(pkts [][]byte, slots []rxSlot) {
 		}
 		sl.bp, sl.pt, sl.ok = bp, pt, true
 	})
+	// Another goroutine may have kept some of these counters since the
+	// check above, and a batch may hold the same datagram twice: the
+	// check and the mark are one step only here.
+	held = nil
+	for i := range slots {
+		sl := &slots[i]
+		if !sl.ok {
+			continue
+		}
+		if sl.k != held {
+			if held != nil {
+				held.win.Unlock()
+			}
+			held = sl.k
+			held.win.Lock()
+		}
+		if held.window.fresh(sl.n) {
+			held.window.accept(sl.n)
+			continue
+		}
+		bufs.Put(sl.bp)
+		sl.ok, sl.dup, sl.bp, sl.pt = false, true, nil, nil
+	}
+	if held != nil {
+		held.win.Unlock()
+	}
 }
 
 // sealBatch encrypts each plaintext into a pooled buffer, with counters
@@ -61,17 +106,6 @@ func sealBatch(k *keys, pts [][]byte, outs []*[]byte, splits []int) {
 		}
 		outs[i] = bp
 	})
-}
-
-// keep marks a decrypted datagram as seen. It reports false for a
-// duplicate inside the same batch.
-func (sl *rxSlot) keep() bool {
-	if !sl.k.window.fresh(sl.n) {
-		bufs.Put(sl.bp)
-		return false
-	}
-	sl.k.window.accept(sl.n)
-	return true
 }
 
 // queueLen is how many decrypted packets wait for a session's reader. One

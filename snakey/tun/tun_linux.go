@@ -29,7 +29,11 @@ func (d *Device) Configure(s Settings) error {
 	// Configure that works removes what is no longer wanted.
 	fail := func(err error) error {
 		d.addrs = keepTried(d.addrs, addedAddrs)
-		d.routes = keepTried(d.routes, applied)
+		if len(applied) > 0 {
+			// Only after routes were written, with pmu held, as
+			// Protect and DropPinsExcept change routes under it.
+			d.routes = keepTried(d.routes, applied)
+		}
 		return err
 	}
 	for _, a := range s.Addresses {
@@ -49,6 +53,14 @@ func (d *Device) Configure(s Settings) error {
 		wanted = append(wanted, b)
 	}
 	routes := splitDefault(wanted)
+	// A tunnel route for exactly a pinned address (a /32, or /128 for
+	// IPv6) is the same routing entry as its pin, so "ip route replace"
+	// would swap the pin for the tunnel and send the server's own
+	// packets into the tunnel: leave such routes out, the address stays
+	// outside. DropPinsExcept adds them once the pin is gone.
+	d.pmu.Lock()
+	routes, excluded := d.withoutPinnedLocked(routes, s.Keep)
+	d.pmu.Unlock()
 	if covers(routes, s.Keep) {
 		// Pin the current route to the server before the tunnel's
 		// routes take over, or the tunnel would try to run inside
@@ -58,6 +70,13 @@ func (d *Device) Configure(s Settings) error {
 		}
 	}
 	blockOnly := splitDefault(s.Block)
+	// Held while the routes are written: a Protect running meanwhile
+	// for a dial must not have its new pin replaced by a tunnel route.
+	d.pmu.Lock()
+	defer d.pmu.Unlock()
+	// Again: an address may have been pinned since.
+	routes, more := d.withoutPinnedLocked(routes, s.Keep)
+	excluded = append(excluded, more...)
 	for _, r := range routes {
 		if onLink(s.Addresses, r) {
 			continue
@@ -89,8 +108,24 @@ func (d *Device) Configure(s Settings) error {
 		}
 	}
 	d.addrs = append([]netip.Prefix(nil), s.Addresses...)
-	d.routes = applied
+	d.routes, d.excluded = applied, excluded
 	return nil
+}
+
+// withoutPinnedLocked splits off the routes for exactly keep or an
+// address this device pinned. d.pmu is held.
+func (d *Device) withoutPinnedLocked(routes []netip.Prefix, keep netip.Addr) (kept, excluded []netip.Prefix) {
+	keep = keep.Unmap()
+	for _, r := range routes {
+		if r.Bits() == r.Addr().BitLen() {
+			if _, pinned := d.pins[r.Addr()]; pinned || r.Addr() == keep {
+				excluded = append(excluded, r)
+				continue
+			}
+		}
+		kept = append(kept, r)
+	}
+	return kept, excluded
 }
 
 // pin adds a host route for a through the route the system uses for it
@@ -162,9 +197,18 @@ func (d *Device) protectLocked(a netip.Addr) error {
 
 // addPinLocked adds the host route for a and records it. d.pmu is held.
 func (d *Device) addPinLocked(a netip.Addr, via, dev string) error {
-	host := netip.PrefixFrom(a, a.BitLen()).String()
+	exact := netip.PrefixFrom(a, a.BitLen())
+	host := exact.String()
+	// A tunnel route for exactly a is the same routing entry: the
+	// replace below swaps it for the pin in one step. Keep the books
+	// right so it is not deleted as ours later; DropPinsExcept adds it
+	// back when it drops this pin.
 	if err := run("ip", pinArgs("replace", host, via, dev)...); err != nil {
 		return err
+	}
+	if slices.Contains(d.routes, exact) {
+		d.routes = slices.DeleteFunc(d.routes, func(x netip.Prefix) bool { return x == exact })
+		d.excluded = append(d.excluded, exact)
 	}
 	if d.pins == nil {
 		d.pins = make(map[netip.Addr]pinRoute)
@@ -209,6 +253,21 @@ func (d *Device) DropPinsExcept(keep netip.Addr) {
 		delete(d.pins, a)
 		d.dropCleanup(host)
 	}
+	// A tunnel route for exactly an address that was pinned was left
+	// out; with the pin gone it goes in, or traffic to the address
+	// would leave by the system's own route. Not for keep: its exact
+	// route was left out even when nothing else covered keep (so keep
+	// never got a pin), and it must stay out of the tunnel.
+	d.excluded = slices.DeleteFunc(d.excluded, func(r netip.Prefix) bool {
+		if _, pinned := d.pins[r.Addr()]; pinned || r.Addr() == keep {
+			return false
+		}
+		if run("ip", "route", "replace", r.String(), "dev", d.name) != nil {
+			return false
+		}
+		d.routes = append(d.routes, r)
+		return true
+	})
 }
 
 // ownsLocked reports whether the host route for a is still the one this

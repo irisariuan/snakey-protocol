@@ -92,3 +92,144 @@ func TestLinuxDropPinsExcept(t *testing.T) {
 		}
 	}
 }
+
+// TestLinuxExactRouteKeepsServerOutside checks that a tunnel route for
+// exactly a pinned address (a /32, or a /128 for IPv6) never replaces the
+// pin, which would send the server's own packets into the tunnel. With
+// "ip route replace" the two are one routing entry. Once the pin is
+// dropped, the tunnel route goes in after all. Documentation ranges only.
+func TestLinuxExactRouteKeepsServerOutside(t *testing.T) {
+	rootTest(t)
+	d, err := Open("", 1400)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	keep := netip.MustParseAddr("198.51.100.7")
+	other := netip.MustParseAddr("203.0.113.9")
+	exact := func(a netip.Addr) netip.Prefix { return netip.PrefixFrom(a, a.BitLen()) }
+	nets := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24")}
+	outside := func(a netip.Addr) {
+		t.Helper()
+		if r := hostRoute(t, a); r == "" || strings.Contains(r, "dev "+d.Name()) {
+			t.Fatalf("%s not kept outside the tunnel: %q", a, r)
+		}
+		if _, dev, err := currentRoute(a); err != nil || dev == d.Name() {
+			t.Fatalf("%s goes into the tunnel: %s, %v", a, dev, err)
+		}
+	}
+	inside := func(a netip.Addr) {
+		t.Helper()
+		if r := hostRoute(t, a); !strings.Contains(r, "dev "+d.Name()) {
+			t.Fatalf("exact tunnel route for %s missing: %q", a, r)
+		}
+	}
+	settings := func(extra ...netip.Prefix) Settings {
+		return Settings{
+			MTU:       1400,
+			Addresses: []netip.Prefix{netip.MustParsePrefix("10.99.0.2/32")},
+			Routes:    append(append([]netip.Prefix(nil), nets...), extra...),
+			Keep:      keep,
+		}
+	}
+
+	// The server pushes a route for exactly its own address.
+	if err := d.Configure(settings(exact(keep))); err != nil {
+		t.Fatal(err)
+	}
+	outside(keep)
+
+	// An address pinned later (Protect before a dial) keeps its pin when
+	// a later Configure brings an exact route for it.
+	if err := d.Protect(other); err != nil {
+		t.Fatal(err)
+	}
+	outside(other)
+	if err := d.Configure(settings(exact(keep), exact(other))); err != nil {
+		t.Fatal(err)
+	}
+	outside(keep)
+	outside(other)
+
+	// Dropping the pin brings the tunnel route in.
+	d.DropPinsExcept(keep)
+	inside(other)
+	outside(keep)
+
+	// Protect for an address whose exact tunnel route is in place pins
+	// it, and the next Configure does not put the tunnel route back.
+	if err := d.Protect(other); err != nil {
+		t.Fatal(err)
+	}
+	outside(other)
+	if err := d.Configure(settings(exact(keep), exact(other))); err != nil {
+		t.Fatal(err)
+	}
+	outside(other)
+	d.DropPinsExcept(keep)
+	inside(other)
+
+	// Without the exact route the address follows its network's route.
+	if err := d.Configure(settings(exact(keep))); err != nil {
+		t.Fatal(err)
+	}
+	if r := hostRoute(t, other); r != "" {
+		t.Fatalf("exact route for %s left after Configure: %q", other, r)
+	}
+
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []netip.Addr{keep, other} {
+		if r := hostRoute(t, a); r != "" {
+			t.Fatalf("route for %s left after Close: %q", a, r)
+		}
+	}
+}
+
+// TestLinuxUnpinnedServerExactRoute: a route for exactly the server with
+// no network around it leaves the server on the system's own route, with
+// no pin. Dropping the other pins once the session is up must not put that
+// tunnel route in.
+func TestLinuxUnpinnedServerExactRoute(t *testing.T) {
+	rootTest(t)
+	d, err := Open("", 1400)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	keep := netip.MustParseAddr("198.51.100.7")
+	other := netip.MustParseAddr("203.0.113.9")
+	err = d.Configure(Settings{
+		MTU:       1400,
+		Addresses: []netip.Prefix{netip.MustParsePrefix("10.99.0.2/32")},
+		Routes:    []netip.Prefix{netip.PrefixFrom(keep, 32), netip.MustParsePrefix("203.0.113.0/24")},
+		Keep:      keep,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Protect(other); err != nil {
+		t.Fatal(err)
+	}
+	d.DropPinsExcept(keep)
+	if r := hostRoute(t, keep); r != "" {
+		t.Fatalf("DropPinsExcept put in a route for the server: %q", r)
+	}
+	if _, dev, err := currentRoute(keep); err != nil || dev == d.Name() {
+		t.Fatalf("server goes into the tunnel: %s, %v", dev, err)
+	}
+	if r := hostRoute(t, other); r != "" {
+		t.Fatalf("pin for %s not dropped: %q", other, r)
+	}
+	// After a failed dial every pin goes (no address in use), and the
+	// server's exact route may go in: nothing is up to leak through.
+	// The next dial's Protect takes it out again.
+	d.DropPinsExcept(netip.Addr{})
+	if err := d.Protect(keep); err != nil {
+		t.Fatal(err)
+	}
+	if _, dev, err := currentRoute(keep); err != nil || dev == d.Name() {
+		t.Fatalf("server not taken out of the tunnel by Protect: %s, %v", dev, err)
+	}
+}

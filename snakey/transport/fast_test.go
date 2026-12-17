@@ -338,3 +338,121 @@ func TestFastPathRepliesFromDialedAddress(t *testing.T) {
 		}
 	}
 }
+
+// A burst of packets waits for a reader that is busy elsewhere: nothing
+// that the network delivered is dropped on the way to it. (Stock quic-go
+// keeps 32 datagrams per HTTP/3 stream and drops the rest; the TCP
+// connections in the tunnel then see loss on a clean link.)
+func TestFastPathKeepsBurstForBusyReader(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	s := w.dial(t, shape.Off)
+	buf := make([]byte, tunnel.MaxMTU)
+	// The server takes packets for the session a moment after the
+	// client has it: wait until one comes through.
+	through := make(chan struct{})
+	go func() {
+		defer close(through)
+		for {
+			n, err := s.ReadPacket(buf)
+			if err != nil || testkit.Tag(buf[:n]) == probeTag {
+				return
+			}
+		}
+	}()
+	deadline := time.After(setupTimeout)
+	for up := false; !up; {
+		w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, 100, probeTag)
+		select {
+		case <-through:
+			up = true
+		case <-time.After(20 * time.Millisecond):
+		case <-deadline:
+			t.Fatal("the tunnel never carried a packet")
+		}
+	}
+	const burst = 300
+	for i := range burst {
+		// In small groups, so that the kernel's socket buffers are
+		// not what the burst overflows.
+		if i%20 == 0 {
+			time.Sleep(2 * time.Millisecond)
+		}
+		w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, tunnel.DefaultMTU, uint32(i+1))
+	}
+	// The whole burst is on the client before anything reads it.
+	time.Sleep(500 * time.Millisecond)
+	got := make(chan int, 1)
+	go func() {
+		n := 0
+		for n < burst {
+			k, err := s.ReadPacket(buf)
+			if err != nil {
+				break
+			}
+			if testkit.Tag(buf[:k]) != probeTag {
+				n++
+			}
+		}
+		got <- n
+	}()
+	n := 0
+	select {
+	case n = <-got:
+	case <-time.After(3 * time.Second):
+		s.Close()
+		n = <-got
+	}
+	if n < burst*95/100 {
+		t.Fatalf("%d of %d packets reached a reader that came late", n, burst)
+	}
+}
+
+// probeTag marks packets a test sends only to see that the tunnel is up.
+const probeTag = 0xfffffff0
+
+// One connection gets a handful of request streams, not quic-go's
+// hundred: each stream a peer opens can make this side hold a queue of
+// datagrams, from before its request is read.
+func TestFastPathLimitsStreams(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	tlsConf, err := auth.ClientTLS(w.clientID, w.serverPin, "snakey.test", http3.NextProtoH3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := &quic.Transport{Conn: udp, ConnectionIDGenerator: knockGenerator{key: w.knock}}
+	defer tr.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	qc, err := tr.Dial(ctx, w.srv.Addr().(*net.UDPAddr), tlsConf, quicConfig(tunnel.DefaultMTU, CongestionNone))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer qc.CloseWithError(0, "")
+	opened := 0
+	for ; opened < 50; opened++ {
+		str, err := qc.OpenStream()
+		if err != nil {
+			break
+		}
+		// The type of a HEADERS frame and nothing after it: the server
+		// has the stream and waits for the request.
+		if _, err := str.Write([]byte{0x01}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if opened != maxStreams {
+		t.Fatalf("the server let one connection open %d request streams, want %d", opened, maxStreams)
+	}
+	// And a session on a connection of its own still works.
+	s := w.dial(t, shape.Off)
+	if _, err := s.WritePacket(testkit.UDP4(clientAddr, lanHost, 200, 7)); err != nil {
+		t.Fatal(err)
+	}
+	if got := recv(t, w.srvDev.Out); testkit.Tag(got) != 7 {
+		t.Fatalf("tag %d", testkit.Tag(got))
+	}
+}

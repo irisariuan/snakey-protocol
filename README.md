@@ -74,7 +74,7 @@ Details in [docs/USAGE.md](docs/USAGE.md).
 
 ## Build and test
 
-Needs Go 1.26 or newer.
+Needs Go 1.26.12 or newer (the latest 1.26 patch; Go 1.26.0 and 1.26.1 corrupt memory on Windows UDP reads).
 
 ```
 go build ./cmd/snakey

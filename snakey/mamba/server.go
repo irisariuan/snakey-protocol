@@ -208,7 +208,7 @@ func (s *Server) readLoop(sock *udpSock) {
 		for i := range pkts {
 			slots[i].k = nil
 			if ss := sess[i]; ss != nil {
-				slots[i].k = ss.sendKeys()
+				slots[i].k = ss.recvKeys()
 			}
 		}
 		openBatch(pkts, slots[:len(pkts)])
@@ -497,16 +497,17 @@ type serverSession struct {
 	hsAt        atomic.Int64
 	noBye       atomic.Bool // the client said goodbye: none needed back
 
-	to       atomic.Pointer[netip.AddrPort]
-	src      atomic.Pointer[local] // address the client sends to
-	sock     atomic.Pointer[udpSock]
-	pend     atomic.Pointer[pendingKeys] // nil once the client confirmed
-	cur, old atomic.Pointer[keys]
-	sent     atomic.Uint64
-	lastSend atomic.Int64
-	lastRecv atomic.Int64
-	cls      *passthru.Classifier // nil unless passthrough is on
-	peerRx   atomic.Bool          // the client understands passthrough
+	to        atomic.Pointer[netip.AddrPort]
+	src       atomic.Pointer[local] // address the client sends to
+	sock      atomic.Pointer[udpSock]
+	pend      atomic.Pointer[pendingKeys] // nil once the client confirmed
+	promoteMu sync.Mutex                  // see promote
+	cur, old  atomic.Pointer[keys]
+	sent      atomic.Uint64
+	lastSend  atomic.Int64
+	lastRecv  atomic.Int64
+	cls       *passthru.Classifier // nil unless passthrough is on
+	peerRx    atomic.Bool          // the client understands passthrough
 
 	in        chan *[]byte
 	done      chan struct{}
@@ -591,11 +592,41 @@ func (ss *serverSession) receive(pkt []byte) bool {
 // tries) the client has them, so the server switches to them too. The
 // other try's keys are dropped: the client never uses them.
 func (ss *serverSession) accepted(k *keys, now int64) {
-	if p := ss.pend.Load(); p != nil && (k == p.next || k == p.alt) && ss.pend.CompareAndSwap(p, nil) {
-		ss.old.Store(ss.cur.Load())
-		ss.cur.Store(k)
+	// k != cur: a packet under the keys in use confirms nothing (see
+	// promote), and must not take the lock.
+	if p := ss.pend.Load(); p != nil && (k == p.next || k == p.alt) && k != ss.cur.Load() {
+		ss.promote(p, k)
 	}
 	ss.lastRecv.Store(now)
+}
+
+// promote makes k the keys to send with and clears p. cur is stored
+// before pend is cleared, and senders read pend before cur (see
+// sendKeys): a sender that finds pend cleared then finds cur. In any
+// other order one in between could find neither and drop a new
+// session's packet. The lock lets only one packet promote (packets read
+// by several sockets' goroutines can race here); it is taken once per
+// handshake, not per packet.
+func (ss *serverSession) promote(p *pendingKeys, k *keys) {
+	ss.promoteMu.Lock()
+	defer ss.promoteMu.Unlock()
+	if ss.pend.Load() != p {
+		// Another packet promoted, or a new handshake replaced p.
+		return
+	}
+	if ss.cur.Load() == k {
+		// k is current already: a handshake replaced the pend that
+		// promoted it before that pend could be cleared, and k came
+		// along as the new pend's alt. A packet under the keys in use
+		// confirms nothing; the new pend stays for the client's answer.
+		return
+	}
+	ss.old.Store(ss.cur.Load())
+	ss.cur.Store(k)
+	// Fails only if a handshake replaced p since the check above (it
+	// runs under s.mu, not this lock). k stays current, which is right
+	// (the client showed it has k), and the new pend stays as it is.
+	ss.pend.CompareAndSwap(p, nil)
 }
 
 // keepalive answers a client's packet with an empty one if the server has
@@ -618,11 +649,10 @@ func (ss *serverSession) deliver(p []byte) {
 }
 
 func (ss *serverSession) send(pt []byte) error {
-	k := ss.sendKeys()
+	k, alt := ss.sendKeys()
 	if k == nil {
 		return nil
 	}
-	n := atomic.AddUint64(&k.sendCtr, 1) - 1
 	pol := ss.srv.ep.Shape
 	split := 0
 	if len(pt) > 0 {
@@ -633,8 +663,16 @@ func (ss *serverSession) send(pt []byte) error {
 		}
 	}
 	bp := bufs.Get().(*[]byte)
-	*bp = k.sealSplit((*bp)[:0], n, pt, split)
-	err := ss.write([][]byte{*bp})
+	*bp = k.sealSplit((*bp)[:0], atomic.AddUint64(&k.sendCtr, 1)-1, pt, split)
+	var err error
+	if alt == nil {
+		err = ss.write([][]byte{*bp})
+	} else {
+		ap := bufs.Get().(*[]byte)
+		*ap = alt.sealSplit((*ap)[:0], atomic.AddUint64(&alt.sendCtr, 1)-1, pt, split)
+		err = ss.write([][]byte{*ap, *bp})
+		bufs.Put(ap)
+	}
 	bufs.Put(bp)
 	ss.lastSend.Store(time.Now().UnixNano())
 	return err
@@ -643,14 +681,20 @@ func (ss *serverSession) send(pt []byte) error {
 // sendControl sends a control message as it is: no padding, never
 // passthrough.
 func (ss *serverSession) sendControl(msg []byte) {
-	k := ss.sendKeys()
+	k, alt := ss.sendKeys()
 	if k == nil {
 		return
 	}
-	n := atomic.AddUint64(&k.sendCtr, 1) - 1
 	bp := bufs.Get().(*[]byte)
-	*bp = k.seal((*bp)[:0], n, msg)
-	ss.write([][]byte{*bp})
+	*bp = k.seal((*bp)[:0], atomic.AddUint64(&k.sendCtr, 1)-1, msg)
+	if alt == nil {
+		ss.write([][]byte{*bp})
+	} else {
+		ap := bufs.Get().(*[]byte)
+		*ap = alt.seal((*ap)[:0], atomic.AddUint64(&alt.sendCtr, 1)-1, msg)
+		ss.write([][]byte{*ap, *bp})
+		bufs.Put(ap)
+	}
 	bufs.Put(bp)
 	ss.lastSend.Store(time.Now().UnixNano())
 }
@@ -658,14 +702,32 @@ func (ss *serverSession) sendControl(msg []byte) {
 // sendKeys returns the keys to send with: the confirmed ones, or for a
 // new session the ones message 2 just gave the client (the answer to the
 // packet that came in message 1 must not wait for its confirmation).
-func (ss *serverSession) sendKeys() *keys {
+// alt is set only while a new session holds the answers to two tries and
+// the client has not yet shown which one it took (when the round trip is
+// longer than its retry it usually takes the older one): each packet then
+// goes out under both (alt's copy first), and the client opens the copy
+// under its keys and drops the other. It stops at the client's first
+// packet.
+//
+// pend is read before cur, and promote stores cur before it clears pend,
+// so a sender racing a promotion finds at least one of them.
+func (ss *serverSession) sendKeys() (k, alt *keys) {
+	p := ss.pend.Load()
 	if k := ss.cur.Load(); k != nil {
-		return k
+		return k, nil
 	}
-	if p := ss.pend.Load(); p != nil {
-		return p.next
+	if p != nil {
+		return p.next, p.alt
 	}
-	return nil
+	return nil, nil
+}
+
+// recvKeys returns the keys a packet from the client most likely uses:
+// the confirmed ones, or the newest unconfirmed ones. Others are tried on
+// the slow path (see receive).
+func (ss *serverSession) recvKeys() *keys {
+	k, _ := ss.sendKeys()
+	return k
 }
 
 // WritePackets sends a batch: encrypted on several cores, sent with as
@@ -676,7 +738,7 @@ func (ss *serverSession) WritePackets(pkts [][]byte) error {
 		return tunnel.ErrClosed
 	default:
 	}
-	k := ss.sendKeys()
+	k, alt := ss.sendKeys()
 	if k == nil {
 		return nil
 	}
@@ -692,11 +754,28 @@ func (ss *serverSession) WritePackets(pkts [][]byte) error {
 			splits[i] = ss.cls.Split(pt)
 		}
 	}
-	outs := make([]*[]byte, len(pkts))
-	sealBatch(k, pkts, outs, splits)
+	n := len(pkts)
+	if alt != nil {
+		n *= 2
+	}
+	outs := make([]*[]byte, n)
+	sealBatch(k, pkts, outs[:len(pkts)], splits)
+	if alt != nil {
+		sealBatch(alt, pkts, outs[len(pkts):], splits)
+	}
 	wire := make([][]byte, len(outs))
-	for i, bp := range outs {
-		wire[i] = *bp
+	if alt == nil {
+		for i, bp := range outs {
+			wire[i] = *bp
+		}
+	} else {
+		// Pairs, the older try's copy first: the client usually took
+		// that one, and a failed write drops the rest of the batch.
+		m := len(pkts)
+		for i := 0; i < m; i++ {
+			wire[2*i] = *outs[m+i]
+			wire[2*i+1] = *outs[i]
+		}
 	}
 	// A failed UDP send is lost packets, not the end of the session.
 	ss.write(wire)

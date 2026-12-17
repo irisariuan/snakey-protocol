@@ -521,3 +521,68 @@ func TestPassthroughEndToEnd(t *testing.T) {
 		t.Fatalf("passed through: client %d, server %d; want 20 each", s.Passed(), ss.Passed())
 	}
 }
+
+// A server that drops lane 0 right after message 2, before Dial has
+// started the session, must not crash the client: the lane comes back.
+func TestLaneZeroDropsRightAfterHandshake(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	tg := w.target()
+	me, err := dhKey(tg.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	nd := &net.Dialer{}
+	raddr := netip.MustParseAddrPort(tg.Addr)
+	s, err := handshake(ctx, nd, raddr, tg, me, DefaultLanes, nil, shape.Off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	l0 := s.lanes[0].Load()
+	l0.conn.Close()
+	// readLoop ends, clears the slot and calls laneDown, all before start.
+	select {
+	case <-l0.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("lane 0 never ended")
+	}
+	waitFor(t, "lane 0 to rejoin", func() bool {
+		l := s.lanes[0].Load()
+		return l != nil && l != l0 && l.up.Load()
+	})
+	s.start()
+	waitFor(t, "all lanes", func() bool { return s.LanesUp() == DefaultLanes })
+}
+
+// rejoin on a closed session starts nothing.
+func TestRejoinAfterCloseIsIgnored(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	s := w.dial(t, nil)
+	waitFor(t, "all lanes", func() bool { return s.LanesUp() == DefaultLanes })
+	s.Close()
+	// A lane that ended during the goodbye may still be winding down its
+	// rejoin; it stops once it sees the session closed.
+	idle := func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, j := range s.joining {
+			if j {
+				return false
+			}
+		}
+		return true
+	}
+	waitFor(t, "rejoins to stop", idle)
+	for i := range s.lanes {
+		s.rejoin(i)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, j := range s.joining {
+		if j {
+			t.Fatalf("lane %d started joining after close", i)
+		}
+	}
+}

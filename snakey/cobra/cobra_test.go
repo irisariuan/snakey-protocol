@@ -33,6 +33,8 @@ type world struct {
 	policy   shape.Policy
 	sessions chan tunnel.Session
 	ep       *tunnel.Endpoint
+	// afterReply goes into the Config of servers that listen from now on.
+	afterReply func()
 }
 
 func newWorld(t *testing.T, policy shape.Policy) *world {
@@ -71,7 +73,7 @@ func (w *world) listen(t *testing.T, addr string) *Server {
 	t.Helper()
 	srv, err := Listen(addr, Config{Key: w.srvKey, Device: func(pub mamba.Key) (auth.Device, bool) {
 		return auth.Device{Name: "phone"}, pub == w.cliPub
-	}}, w.ep)
+	}, afterReply: w.afterReply}, w.ep)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,6 +168,24 @@ func TestCarriesPacketsBothWaysOnAllLanes(t *testing.T) {
 		}
 		s.Close()
 		ss.Close()
+	}
+}
+
+// A client opens its other lanes the moment it reads message 2, so the
+// server must accept their joins from then on, even while it is still
+// busy after the write.
+func TestLanesJoinRightAfterMessage2(t *testing.T) {
+	release := make(chan struct{})
+	w := newWorld(t, shape.Off)
+	w.srv.Close()
+	w.afterReply = func() { <-release }
+	w.srv = w.listen(t, "127.0.0.1:0")
+	s := w.dial(t, nil)
+	time.Sleep(300 * time.Millisecond) // the joins arrive while the server waits
+	close(release)
+	waitFor(t, "all lanes", func() bool { return s.LanesUp() == DefaultLanes })
+	if n := w.srv.Dropped(); n != 0 {
+		t.Fatalf("server dropped %d joins as strangers", n)
 	}
 }
 

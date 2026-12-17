@@ -2,6 +2,7 @@ package mamba
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"runtime"
@@ -461,6 +462,13 @@ func TestRecoversFromServerRestart(t *testing.T) {
 	recv(t, w.srvDev.Out)
 
 	addr := w.srv.Addr().String()
+	// A killed process says no goodbye (a clean stop does; see
+	// TestServerCloseTellsClient).
+	w.srv.mu.Lock()
+	for _, ss := range w.srv.byKey {
+		ss.noBye.Store(true)
+	}
+	w.srv.mu.Unlock()
 	w.srv.Close()
 	srv, err := w.listen(addr)
 	if err != nil {
@@ -670,5 +678,50 @@ func TestByeEndsServerSession(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("server session still open 3 s after the client closed")
 		}
+	}
+}
+
+// TestServerCloseTellsClient: a server that stops tells its clients that
+// take updates, so they end at once rather than after UnansweredAfter of
+// unanswered packets.
+func TestServerCloseTellsClient(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	s := w.dial(t, nil)
+	var ss *serverSession
+	select {
+	case v := <-w.sessionsSeen:
+		ss = v.(*serverSession)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no server session")
+	}
+	// The client says it takes updates right after the handshake.
+	for deadline := time.Now().Add(5 * time.Second); !ss.peerUpdates.Load(); {
+		if time.Now().After(deadline) {
+			t.Fatal("the client never said it takes updates")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	ended := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 2000)
+		for {
+			if _, err := s.ReadPacket(buf); err != nil {
+				ended <- err
+				return
+			}
+		}
+	}()
+	start := time.Now()
+	w.srv.Close()
+	select {
+	case err := <-ended:
+		if !errors.Is(err, ErrServerEnded) {
+			t.Fatalf("client ended with %v, want ErrServerEnded", err)
+		}
+		if d := time.Since(start); d > UnansweredAfter/3 {
+			t.Fatalf("client took %v to end", d)
+		}
+	case <-time.After(UnansweredAfter / 3):
+		t.Fatal("client still up after the server closed")
 	}
 }

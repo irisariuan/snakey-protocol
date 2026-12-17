@@ -61,7 +61,6 @@ func roamServer(tb testing.TB, n int) (*Server, []roamSenders) {
 		ss.lastSend.Store(time.Now().Add(time.Hour).UnixNano())
 		sends[i] = roamSenders{cur: send, next: sendNext}
 	}
-	s.listSessions()
 	return s, sends
 }
 
@@ -278,4 +277,19 @@ func TestRoamMovedClientNotCrowdedOut(t *testing.T) {
 		}
 	}
 	drain(s)
+}
+
+// TestRoamSessionsFollowsChanges: the list roam walks is renewed after a
+// session starts or ends.
+func TestRoamSessionsFollowsChanges(t *testing.T) {
+	s, _ := roamServer(t, 4)
+	if n := len(s.roamSessions()); n != 4 {
+		t.Fatalf("%d sessions listed, want 4", n)
+	}
+	var pub Key
+	pub[0] = 2
+	s.remove(s.byKey[pub])
+	if n := len(s.roamSessions()); n != 3 {
+		t.Fatalf("after remove: %d sessions listed, want 3", n)
+	}
 }

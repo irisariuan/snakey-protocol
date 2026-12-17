@@ -53,8 +53,9 @@ type Server struct {
 	byAddr map[netip.AddrPort]*serverSession
 	byKey  map[Key]*serverSession
 	lastTS map[Key]uint64 // newest message 1 timestamp per device
-	// sessions is byKey's values, replaced (never changed) under mu
-	// each time byKey changes, so roam can walk them without mu.
+	// sessions is byKey's values, so roam can walk them without mu: a
+	// list never changes; each change of byKey drops it (under mu) and
+	// the next roam lists them again (see roamSessions).
 	sessions atomic.Pointer[[]*serverSession]
 
 	dropped  atomic.Uint64
@@ -333,11 +334,10 @@ func (s *Server) roam(sock *udpSock, pkt []byte, from netip.AddrPort, dst local,
 func (s *Server) roamCandidates(pkt []byte, from netip.AddrPort, best *[roamTries]roamCand, skip, moved *serverSession) []roamCand {
 	nbest := 0
 	low := counterOf(pkt)
-	p := s.sessions.Load()
-	if p == nil || len(*p) == 0 {
+	all := s.roamSessions()
+	if len(all) == 0 {
 		return nil
 	}
-	all := *p
 	// Ties are broken by the order of the walk: start it anywhere, so no
 	// session always comes last.
 	start := mrand.IntN(len(all))
@@ -509,7 +509,7 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		}
 		ss.lastRecv.Store(time.Now().UnixNano())
 		s.byKey[pub] = ss
-		s.listSessions()
+		s.sessions.Store(nil)
 	} else if s.byAddr[ss.addr()] == ss {
 		delete(s.byAddr, ss.addr())
 	}
@@ -617,13 +617,24 @@ func (s *Server) reap() {
 	}
 }
 
-// listSessions renews s.sessions from byKey. Call with mu held.
-func (s *Server) listSessions() {
+// roamSessions returns byKey's values, listing them again only if byKey
+// changed since the last list: so ending many sessions at once (reap)
+// costs one list, not one per session.
+func (s *Server) roamSessions() []*serverSession {
+	if p := s.sessions.Load(); p != nil {
+		return *p
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p := s.sessions.Load(); p != nil {
+		return *p
+	}
 	all := make([]*serverSession, 0, len(s.byKey))
 	for _, ss := range s.byKey {
 		all = append(all, ss)
 	}
 	s.sessions.Store(&all)
+	return all
 }
 
 func (s *Server) remove(ss *serverSession) {
@@ -631,7 +642,7 @@ func (s *Server) remove(ss *serverSession) {
 	defer s.mu.Unlock()
 	if s.byKey[ss.key] == ss {
 		delete(s.byKey, ss.key)
-		s.listSessions()
+		s.sessions.Store(nil)
 	}
 	if s.byAddr[ss.addr()] == ss {
 		delete(s.byAddr, ss.addr())

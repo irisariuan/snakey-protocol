@@ -247,6 +247,7 @@ func (s *Server) readLoop(sock *udpSock) {
 				continue
 			}
 			if sl.dup {
+				s.dropped.Add(1)
 				continue
 			}
 			var d local

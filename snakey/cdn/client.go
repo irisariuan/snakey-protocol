@@ -93,8 +93,19 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 		ForceAttemptHTTP2:   false,
 		TLSNextProto:        map[string]func(string, *tls.Conn) http.RoundTripper{},
 	}
+	client := &http.Client{
+		Transport: httpTr,
+		// Never follow a redirect, as a browser's WebSocket does not
+		// (WHATWG WebSockets: the handshake's redirect mode is
+		// "error"). The server never sends one, and following it could
+		// move the handshake from wss:// to plaintext or to another
+		// host. The 3xx answer then fails the dial as any non-101 does.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	ws, rsp, err := websocket.Dial(ctx, t.URL, &websocket.DialOptions{
-		HTTPClient:      &http.Client{Transport: httpTr},
+		HTTPClient:      client,
 		CompressionMode: websocket.CompressionDisabled,
 	})
 	if err != nil {

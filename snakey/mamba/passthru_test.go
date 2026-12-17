@@ -174,10 +174,10 @@ func TestPassthroughEndToEnd(t *testing.T) {
 			t.Fatal("the server did not announce passthrough")
 		}
 		deadline := time.Now().Add(2 * time.Second)
-		for !ss.peerRx.Load() && time.Now().Before(deadline) {
+		for !ss.rxNoticed() && time.Now().Before(deadline) {
 			time.Sleep(5 * time.Millisecond)
 		}
-		if !ss.peerRx.Load() {
+		if !ss.rxNoticed() {
 			t.Fatal("the server did not hear the client's notice")
 		}
 		cliDev := testkit.NewDevice(256)

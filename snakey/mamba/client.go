@@ -357,7 +357,7 @@ func (s *clientSession) receiveBatch(pkts [][]byte) {
 			}
 			continue
 		}
-		s.slow(p)
+		s.slow(p, k)
 	}
 	if got {
 		s.heard(time.Now().UnixNano())
@@ -365,9 +365,11 @@ func (s *clientSession) receiveBatch(pkts [][]byte) {
 }
 
 // slow handles a datagram that is not data under the current keys: data
-// under the previous keys, or the answer to a rekey.
-func (s *clientSession) slow(pkt []byte) {
-	if s.receive(pkt) {
+// under the previous keys, or the answer to a rekey. tried are the keys
+// the batch already failed to open it with. They are not always s.cur:
+// a rekey that finished earlier in the same batch changed s.cur.
+func (s *clientSession) slow(pkt []byte, tried *keys) {
+	if s.receive(pkt, tried) {
 		return
 	}
 	s.mu.Lock()
@@ -472,9 +474,13 @@ func (s *clientSession) split(pt []byte) int {
 	return s.cls.Split(pt)
 }
 
-func (s *clientSession) receive(pkt []byte) bool {
-	for _, k := range []*keys{s.cur.Load(), s.prev.Load()} {
-		if k == nil {
+// receive decrypts a packet under the current or previous keys. skip, if
+// not nil, are keys the caller already failed to open pkt with: opening it
+// again would fail too (the replay window only moves on the read
+// goroutine).
+func (s *clientSession) receive(pkt []byte, skip *keys) bool {
+	for _, k := range [...]*keys{s.cur.Load(), s.prev.Load()} {
+		if k == nil || k == skip {
 			continue
 		}
 		bp := bufs.Get().(*[]byte)

@@ -12,6 +12,7 @@ type sender interface {
 	SendProbe(*udp.PacketBuffer, net.Addr, udp.PacketInfo)
 	Run() error
 	WouldBlock() bool
+	CanTakeTwo() bool // SNAKEY PATCH
 	Available() <-chan struct{}
 	Close()
 }
@@ -65,6 +66,14 @@ func (h *sendQueue) Send(p *udp.PacketBuffer, gsoSize uint16, ecn protocol.ECN) 
 
 func (h *sendQueue) SendProbe(p *udp.PacketBuffer, addr net.Addr, info udp.PacketInfo) {
 	h.conn.WriteTo(p.Data, addr, info)
+}
+
+// CanTakeTwo says whether two more Sends are sure not to block.
+// SNAKEY PATCH (see Conn.sendPacketsWithGSO). Only the connection's run
+// loop calls Send, and Run only takes entries out, so the room it
+// reports cannot shrink before those Sends.
+func (h *sendQueue) CanTakeTwo() bool {
+	return len(h.queue) <= sendQueueCapacity-2
 }
 
 func (h *sendQueue) WouldBlock() bool {

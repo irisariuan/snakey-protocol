@@ -21,7 +21,7 @@ import (
 // tells a stranger nothing. A peer that does find the path still has to
 // complete the inner mutual TLS handshake before it is sent anything.
 func Handler(path string, ep *tunnel.Endpoint) http.Handler {
-	inner := auth.ServerTLS(ep.Identity, ep.Allow, ALPN)
+	inner := serverInner(ep)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if subtle.ConstantTimeCompare([]byte(r.URL.Path), []byte(path)) != 1 ||
 			r.Method != http.MethodGet || r.Header.Get("Upgrade") == "" {
@@ -70,4 +70,11 @@ func serve(r *http.Request, ws *websocket.Conn, inner *tls.Config, ep *tunnel.En
 	log.Info("session up", "device", dev.Name, "transport", "ws", "from", r.RemoteAddr)
 	err = ep.Run(dev, s)
 	log.Info("session down", "device", dev.Name, "transport", "ws", "reason", err)
+}
+
+// serverInner is clientInner for the server.
+func serverInner(ep *tunnel.Endpoint) *tls.Config {
+	c := auth.ServerTLS(ep.Identity, ep.Allow, ALPN)
+	c.DynamicRecordSizingDisabled = true
+	return c
 }

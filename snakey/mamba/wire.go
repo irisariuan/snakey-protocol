@@ -63,10 +63,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/flynn/noise"
 	"golang.org/x/crypto/blake2s"
 	"golang.org/x/crypto/curve25519"
+	"golang.org/x/sys/cpu"
 )
 
 const (
@@ -203,9 +205,35 @@ func (k *macKey) open(msg []byte) ([]byte, bool) {
 
 // keys is one direction pair of transport keys from one handshake.
 type keys struct {
+	// Set when the keys are made and only read after: both directions
+	// read these for every packet.
 	send, recv noise.Cipher
-	sendCtr    uint64 // next counter to send; atomic
-	born       int64  // unix nanoseconds
+	born       int64 // unix nanoseconds
+
+	// Server side only. rev is the newest update the parameters in this
+	// handshake's message 2 carried (set before the keys are shared).
+	// peerRx says the client said under these keys that it understands
+	// passthrough packets: it says so again after each handshake.
+	rev uint64
+	// from is where the message 1 that made these keys came from: a
+	// moved client's first packets under them come from there too (see
+	// Server.roamCandidates). Set before the keys are shared.
+	from   netip.AddrPort
+	peerRx atomic.Bool
+	_      [4]byte // keeps sendCtr at a multiple of 8 bytes on 32-bit systems
+
+	// sendCtr is the next counter to send; atomic. The sending goroutine
+	// writes it for every packet or batch, and the receiving goroutine
+	// writes win and window for every packet, while both read the
+	// ciphers above. On one cache line each write takes the line away
+	// from the other core. So the three groups are a cache line apart:
+	// what is only read, the sender's counter, the receiver's window.
+	// BenchmarkBothWays shows the cost: with small packets sent and
+	// received one by one on two cores, a received packet took about
+	// 550 ns before and 295 ns after.
+	_       linePad
+	sendCtr uint64
+	_       linePad
 
 	// win guards window. A server on a bare port reads two sockets (udp4
 	// and udp6), each on its own goroutine, and one session's packets can
@@ -216,18 +244,16 @@ type keys struct {
 	// per packet.
 	win    sync.Mutex
 	window window
-
-	// Server side only. rev is the newest update the parameters in this
-	// handshake's message 2 carried (set before the keys are shared).
-	// peerRx says the client said under these keys that it understands
-	// passthrough packets: it says so again after each handshake.
-	rev    uint64
-	peerRx atomic.Bool
-	// from is where the message 1 that made these keys came from: a
-	// moved client's first packets under them come from there too (see
-	// Server.roamCandidates). Set before the keys are shared.
-	from netip.AddrPort
 }
+
+// linePad is at least one cache line on every system snakey runs on.
+// x/sys/cpu's pad is 32 bytes on 32-bit ARM and MIPS, whose newer cores
+// have lines of 64, so it is never taken under 64.
+type linePad [max(64, unsafe.Sizeof(cpu.CacheLinePad{}))]byte
+
+// sendCtr is used with atomic.AddUint64, which on 32-bit systems needs it
+// at a multiple of 8 bytes: this line stops compiling when it is not.
+var _ [-(unsafe.Offsetof(keys{}.sendCtr) % 8)]byte
 
 // seal appends a data packet carrying pt to out, using counter n.
 func (k *keys) seal(out []byte, n uint64, pt []byte) []byte {

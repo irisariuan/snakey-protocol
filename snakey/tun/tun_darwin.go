@@ -20,6 +20,9 @@ func (d *Device) Configure(s Settings) error {
 	if err := run("ifconfig", d.name, "mtu", strconv.Itoa(s.MTU), "up"); err != nil {
 		return err
 	}
+	// The on-link routes of the addresses are appended below: never into
+	// the caller's array (cmd/snakey passes the session's Params.Routes).
+	s.Routes = slices.Clip(s.Routes)
 	for _, a := range s.Addresses {
 		if a.Bits() < a.Addr().BitLen() {
 			s.Routes = append(s.Routes, a.Masked())

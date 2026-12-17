@@ -220,7 +220,15 @@ type clientSession struct {
 	joining []bool
 
 	lastRev atomic.Uint64
+	// closing is set when Close starts. Close says goodbye and waits a
+	// moment before it shuts the session, and the server drops the lanes
+	// on that goodbye: lanes ending then must not be opened again.
+	closing atomic.Bool
 }
+
+// leaving reports whether the session is closed or being closed, so no
+// lane should be opened for it.
+func (s *clientSession) leaving() bool { return s.closing.Load() || s.closed() }
 
 // fromServer handles a control message from the server: an update.
 func (s *clientSession) fromServer(pt []byte) {
@@ -275,7 +283,7 @@ func (s *clientSession) rejoinLater(l *lane) { s.rejoin(l.idx) }
 
 // rejoin opens lane i in the background, unless that is under way.
 func (s *clientSession) rejoin(i int) {
-	if s.closed() {
+	if s.leaving() {
 		return
 	}
 	s.mu.Lock()
@@ -292,7 +300,7 @@ func (s *clientSession) rejoin(i int) {
 			s.mu.Unlock()
 		}()
 		backoff := 200 * time.Millisecond
-		for !s.closed() {
+		for !s.leaving() {
 			s.mu.Lock()
 			gen := s.gens[i]
 			if gen >= s.acked[i]+maxGenerations {
@@ -330,6 +338,11 @@ func (s *clientSession) join(i int, gen uint32) bool {
 	}()
 	conn, err := s.nd.DialContext(ctx, "tcp", s.raddr.String())
 	if err != nil {
+		return false
+	}
+	if s.leaving() {
+		// Close started while this connection was being dialed.
+		conn.Close()
 		return false
 	}
 	tok := joinToken(&s.secret, uint32(i), gen)
@@ -384,6 +397,7 @@ func (s *clientSession) timers() {
 }
 
 func (s *clientSession) Close() error {
+	s.closing.Store(true)
 	if !s.closed() {
 		s.goodbye()
 	}

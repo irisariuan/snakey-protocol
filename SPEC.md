@@ -440,6 +440,10 @@ device that did not say it takes updates. A Mamba device also compares the
 parameters in every message 2 (a server that restarted answers its next
 handshake with the new ones) and ends the session when the addresses or MTU
 differ, instead of keeping its old address while the server drops its packets.
+Message 2 also names the server session's update numbering (`MambaSession`)
+and the newest update it carries (`MambaRev`): a device keeps a newer update
+it already took in the same numbering, and starts over on a new one (both
+optional; older devices ignore them).
 A Mamba server remembers for the whole session that the device takes
 updates (a rekey does not reset it; a device that restarts within the
 session on a build without updates is cut after the 5 tries instead). In the first 5 s after a handshake, a

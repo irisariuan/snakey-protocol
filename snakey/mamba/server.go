@@ -361,8 +361,11 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		ss.acked.Store(ss.rev.Load())
 	}
 	// The new keys are used for sending only once the client shows it
-	// has them, so a lost message 2 does not cut the tunnel.
-	ss.next.Store(k)
+	// has them, so a lost message 2 does not cut the tunnel. The keys of
+	// the try before stay too: a client takes the answer to either of its
+	// last two tries (see clientSession.handshake), so when the round trip
+	// is longer than its retry it may finish with the older answer.
+	ss.alt.Store(ss.next.Swap(k))
 	s.mu.Unlock()
 
 	ss.write([][]byte{out})
@@ -438,6 +441,7 @@ type serverSession struct {
 	src            atomic.Pointer[local] // address the client sends to
 	sock           atomic.Pointer[udpSock]
 	next, cur, old atomic.Pointer[keys]
+	alt            atomic.Pointer[keys] // the handshake's keys before next
 	sent           atomic.Uint64
 	lastSend       atomic.Int64
 	lastRecv       atomic.Int64
@@ -490,7 +494,7 @@ func (ss *serverSession) write(pkts [][]byte) error {
 // receive decrypts a data packet if it belongs to this session. It runs
 // only on the server's read goroutine.
 func (ss *serverSession) receive(pkt []byte) bool {
-	for _, k := range []*keys{ss.next.Load(), ss.cur.Load(), ss.old.Load()} {
+	for _, k := range [...]*keys{ss.next.Load(), ss.alt.Load(), ss.cur.Load(), ss.old.Load()} {
 		if k == nil {
 			continue
 		}
@@ -519,13 +523,15 @@ func (ss *serverSession) receive(pkt []byte) bool {
 }
 
 // accepted notes a packet that decrypted under k: the session is alive,
-// and if k are the newest keys the client has them, so the server switches
-// to them too.
+// and if k are keys of the latest handshake (either of its last two
+// tries) the client has them, so the server switches to them too. The
+// other try's keys are dropped: the client never uses them.
 func (ss *serverSession) accepted(k *keys, now int64) {
-	if k == ss.next.Load() {
+	if next, alt := ss.next.Load(), ss.alt.Load(); k == next || k == alt {
 		ss.old.Store(ss.cur.Load())
 		ss.cur.Store(k)
-		ss.next.CompareAndSwap(k, nil)
+		ss.next.CompareAndSwap(next, nil)
+		ss.alt.CompareAndSwap(alt, nil)
 	}
 	ss.lastRecv.Store(now)
 }

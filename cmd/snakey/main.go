@@ -754,18 +754,21 @@ func (r *clientRunner) dropPins(keep netip.Addr) {
 func (r *clientRunner) protect(a netip.Addr) error {
 	r.mu.Lock()
 	dev := r.dev
-	if dev != nil && !r.cfg.NoRoutes {
-		// Its pin, if Protect adds one, stays as long as the
-		// interface: pinned must know of it after later dials.
-		if a = a.Unmap(); !slices.Contains(r.protected, a) {
-			r.protected = append(r.protected, a)
-		}
-	}
 	r.mu.Unlock()
 	if dev == nil || r.cfg.NoRoutes {
 		return nil
 	}
+	a = a.Unmap()
 	err := dev.Protect(a)
+	// Its pin, if Protect added one, stays until dropPins: pinned must
+	// know of it. Recorded after the pin, so a dropPins running at the
+	// same time can only leave an address listed that is no longer
+	// pinned (a DNS server there goes unused), never the other way.
+	r.mu.Lock()
+	if r.dev == dev && !slices.Contains(r.protected, a) {
+		r.protected = append(r.protected, a)
+	}
+	r.mu.Unlock()
 	r.dropPinnedDNS(a)
 	return err
 }
@@ -1153,10 +1156,11 @@ func (r *clientRunner) dropUnroutedDNS(p tunnel.Params, inPlace []netip.Prefix, 
 	r.dropNext = time.Now().Add(r.dropWait)
 }
 
-// pinned lists the addresses kept outside the tunnel, or that will be
-// once dialled: the one the session runs to, every one Protect was asked
-// to keep outside this interface, and every address known for the server
-// (Protect pins them at a dial).
+// pinned lists the addresses kept outside the tunnel: the one the session
+// runs to and every one Protect pinned on this interface since the last
+// dropPins. An address of the server not dialled yet is still reached
+// through the tunnel; a dial to it pins it and drops a DNS server on it
+// (dropPinnedDNS).
 func (r *clientRunner) pinned(underlay netip.Addr) []netip.Addr {
 	var out []netip.Addr
 	if underlay.IsValid() {
@@ -1169,16 +1173,6 @@ func (r *clientRunner) pinned(underlay netip.Addr) []netip.Addr {
 		}
 	}
 	r.mu.Unlock()
-	if r.dialer == nil {
-		return out
-	}
-	for _, addrs := range r.dialer.Known() {
-		for _, a := range addrs {
-			if a = a.Unmap(); !slices.Contains(out, a) {
-				out = append(out, a)
-			}
-		}
-	}
 	return out
 }
 

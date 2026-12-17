@@ -83,46 +83,60 @@ func TestServerOwnAddressAsDNS(t *testing.T) {
 
 // With a full tunnel the server's own address needs no host route of its
 // own (0.0.0.0/0 covers it), but lookups to it still go over the pin,
-// outside the tunnel: that DNS server must not be used either. The same
-// holds for another address of the server that a later dial pins.
+// outside the tunnel: that DNS server must not be used. Another address
+// of the server goes through the tunnel until a dial pins it; then a DNS
+// server on it is dropped at once.
 func TestServerAddressDNSFullTunnel(t *testing.T) {
 	server := netip.MustParseAddr("203.0.113.7")
 	other := netip.MustParseAddr("198.51.100.9") // the server's second address
-	for _, dnsAddr := range []netip.Addr{server, other} {
-		dns, sets := recordDNS(t)
-		o := &fakeOpener{}
-		d := &tunnel.Dialer{}
-		d.Prime("server.test", []netip.Addr{server, other})
-		r := &clientRunner{openTUN: o.open, log: slog.New(slog.DiscardHandler), dns: dns,
-			dialer: d, statePath: filepath.Join(t.TempDir(), "client.state.json")}
-		s := &underlaySession{fakeSession: newFakeSession(), underlay: server}
-		p := s.Params()
-		p.Routes = []netip.Prefix{pfx("0.0.0.0/0")}
-		p.DNS = []netip.Addr{dnsAddr}
-		if _, _, err := r.up(s, p); err != nil {
-			t.Fatal(err)
-		}
-		if len(sets()) != 0 {
-			t.Errorf("DNS %v: the system was pointed at a DNS server on an address of the server, reached outside the tunnel", dnsAddr)
-		}
-		// Already in use (from last run): dropped.
-		if err := dns.set([]netip.Addr{dnsAddr}); err != nil {
-			t.Fatal(err)
-		}
-		r.dropUnroutedDNS(p, p.Routes, r.pinned(server))
-		if dns.nowOrNil() != nil {
-			t.Errorf("DNS %v: a DNS server on an address of the server was left in use", dnsAddr)
-		}
-		r.close()
+	dns, sets := recordDNS(t)
+	o := &fakeOpener{}
+	d := &tunnel.Dialer{}
+	d.Prime("server.test", []netip.Addr{server, other})
+	r := &clientRunner{openTUN: o.open, log: slog.New(slog.DiscardHandler), dns: dns,
+		dialer: d, statePath: filepath.Join(t.TempDir(), "client.state.json")}
+	defer r.close()
+	s := &underlaySession{fakeSession: newFakeSession(), underlay: server}
+	p := s.Params()
+	p.Routes = []netip.Prefix{pfx("0.0.0.0/0")}
+	p.DNS = []netip.Addr{server}
+	if _, _, err := r.up(s, p); err != nil {
+		t.Fatal(err)
+	}
+	if len(sets()) != 0 {
+		t.Fatal("the system was pointed at a DNS server on the address the session runs to, outside the tunnel")
+	}
+	// Already in use (from last run): dropped.
+	if err := dns.set([]netip.Addr{server}); err != nil {
+		t.Fatal(err)
+	}
+	r.dropUnroutedDNS(p, p.Routes, r.pinned(server))
+	if dns.nowOrNil() != nil {
+		t.Fatal("a DNS server on the address the session runs to was left in use")
+	}
+	// The other address is not dialled: it goes through the tunnel.
+	p.DNS = []netip.Addr{other}
+	if _, _, err := r.up(s, p); err != nil {
+		t.Fatal(err)
+	}
+	if now := dns.nowOrNil(); !slices.Equal(now, p.DNS) {
+		t.Fatalf("DNS on an address not pinned, inside the tunnel: %v, want %v", now, p.DNS)
+	}
+	// A dial to it (a reconnect) pins it: dropped.
+	if err := r.protect(other); err != nil {
+		t.Fatal(err)
+	}
+	if dns.nowOrNil() != nil {
+		t.Fatal("a DNS server on an address just pinned was left in use")
 	}
 }
 
-// At start, last run's DNS on an address of the server is not put in
-// place, though last run's full-tunnel routes cover it: the dial pins
-// that address outside the tunnel.
-func TestBlockSkipsServerAddressDNS(t *testing.T) {
+// At start, last run's DNS on an address of the server is put in place if
+// last run's routes cover it (it is blocked there until a session is up);
+// the dial that pins that address outside the tunnel drops it.
+func TestDialDropsLastRunServerAddressDNS(t *testing.T) {
 	server := netip.MustParseAddr("203.0.113.7")
-	dns, sets := recordDNS(t)
+	dns, _ := recordDNS(t)
 	state := filepath.Join(t.TempDir(), "client.state.json")
 	st := clientState{Addresses: []netip.Prefix{pfx("10.99.0.2/32")}, Routes: []netip.Prefix{pfx("0.0.0.0/0")}, MTU: 1280,
 		DNS: []netip.Addr{server}, Servers: map[string][]netip.Addr{"server.test": {server}}}
@@ -136,8 +150,11 @@ func TestBlockSkipsServerAddressDNS(t *testing.T) {
 	if err := r.block(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if len(sets()) != 0 {
-		t.Fatal("last run's DNS on the server's own address was put in place at start")
+	if err := r.protect(server); err != nil {
+		t.Fatal(err)
+	}
+	if dns.nowOrNil() != nil {
+		t.Fatal("last run's DNS on the server's address stayed in use after the dial pinned it")
 	}
 }
 

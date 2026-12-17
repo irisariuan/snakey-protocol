@@ -653,6 +653,12 @@ func (r *clientRunner) runOnce(ctx context.Context) (woke bool, err error) {
 	if err != nil {
 		return false, err
 	}
+	if u := s.Underlay(); u.IsValid() {
+		// Routes kept outside the tunnel for addresses this client
+		// tried but does not use now (failed attempts, an old server
+		// or CDN address) go: only the session's own one stays.
+		dev.DropPinsExcept(u)
+	}
 	r.saveState(p)
 	r.setDNS(p.DNS)
 	r.takeInvite(p.Invite)

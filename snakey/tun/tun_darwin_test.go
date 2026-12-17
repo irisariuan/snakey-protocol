@@ -3,7 +3,6 @@ package tun
 import (
 	"net"
 	"net/netip"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -36,20 +35,6 @@ destination: default
 	r = parseRouteGet("destination: fe80::1%en0\n  interface: en0\n")
 	if !r.isHost(netip.MustParseAddr("fe80::1")) {
 		t.Fatalf("scoped address not read: %+v", r)
-	}
-}
-
-// rootTest skips unless the test runs as root with SNAKEY_TUN_ROOT=1: it
-// makes a real utun interface and changes the routing table (CI only).
-// With the variable set the test fails instead of skipping, so a CI job
-// cannot pass without running it.
-func rootTest(t *testing.T) {
-	t.Helper()
-	if os.Getenv("SNAKEY_TUN_ROOT") != "1" {
-		t.Skip("needs root and SNAKEY_TUN_ROOT=1")
-	}
-	if os.Geteuid() != 0 {
-		t.Fatal("SNAKEY_TUN_ROOT=1 but not running as root")
 	}
 }
 
@@ -255,6 +240,18 @@ func TestDarwinServerStaysOutside(t *testing.T) {
 	}
 	if r := mustRoute(t, onLink, onLink.String()); r.iface != def.iface || r.gateway != "" {
 		t.Fatalf("%s not pinned on-link: %+v", onLink, r)
+	}
+
+	// Once a session is up, only its own address keeps a route outside
+	// the tunnel.
+	d.DropPinsExcept(keep)
+	for _, a := range []netip.Addr{other, onLink} {
+		if r := mustRoute(t, a, a.String()); r.isHost(a) {
+			t.Fatalf("pin for %s left after DropPinsExcept: %+v", a, r)
+		}
+	}
+	if r := mustRoute(t, keep, keep.String()); !r.isHost(keep) || r.iface != def.iface {
+		t.Fatalf("pin for the session's address dropped: %+v", r)
 	}
 
 	// Close removes the pins.

@@ -278,6 +278,23 @@ func hasAddr(name string, is4 bool) bool {
 	return false
 }
 
+// DropPinsExcept removes every route this device added to keep an address
+// outside the tunnel, except the one for keep. A client calls it once its
+// session is up with keep as the session's outer address: routes for
+// addresses it tried and no longer uses (an old server address, a CDN
+// address shared with other sites) would otherwise let traffic to them
+// skip the tunnel until the device is closed.
+func (d *Device) DropPinsExcept(keep netip.Addr) {
+	keep = keep.Unmap()
+	d.pmu.Lock()
+	defer d.pmu.Unlock()
+	for a := range d.pins {
+		if a != keep {
+			d.deletePinRoutes(a)
+		}
+	}
+}
+
 // pinOutsideLocked pins a outside the tunnel. d.pmu is held.
 func (d *Device) pinOutsideLocked(a netip.Addr) error {
 	// A pin of ours that no longer keeps a outside goes first.

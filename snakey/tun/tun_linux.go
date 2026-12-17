@@ -88,24 +88,20 @@ func (d *Device) Configure(s Settings) error {
 // pin adds a host route for a through the route the system uses for it
 // right now, which must not be the tunnel.
 func (d *Device) pin(a netip.Addr) error {
+	a = a.Unmap()
+	d.pmu.Lock()
+	defer d.pmu.Unlock()
+	if d.closed {
+		return nil
+	}
 	via, dev, err := currentRoute(a)
 	if err != nil {
 		return err
 	}
 	if dev == d.name {
-		return d.Protect(a)
+		return d.protectLocked(a)
 	}
-	host := netip.PrefixFrom(a, a.BitLen()).String()
-	args := []string{"route", "replace", host}
-	if via != "" {
-		args = append(args, "via", via)
-	}
-	args = append(args, "dev", dev)
-	if err := run("ip", args...); err != nil {
-		return err
-	}
-	d.addCleanup(host, func() { run("ip", "route", "del", host) })
-	return nil
+	return d.addPinLocked(a, via, dev)
 }
 
 // Protect makes sure a stays reachable outside the tunnel. If the routing
@@ -114,6 +110,16 @@ func (d *Device) pin(a netip.Addr) error {
 // system's default route when the network changes.
 func (d *Device) Protect(a netip.Addr) error {
 	a = a.Unmap()
+	d.pmu.Lock()
+	defer d.pmu.Unlock()
+	if d.closed {
+		return nil
+	}
+	return d.protectLocked(a)
+}
+
+// protectLocked is Protect with d.pmu held.
+func (d *Device) protectLocked(a netip.Addr) error {
 	_, dev, err := currentRoute(a)
 	if err != nil {
 		return err
@@ -143,17 +149,65 @@ func (d *Device) Protect(a netip.Addr) error {
 	if gwDev == "" || gwDev == d.name {
 		return fmt.Errorf("tun: no route to %s outside the tunnel", a)
 	}
+	return d.addPinLocked(a, via, gwDev)
+}
+
+// addPinLocked adds the host route for a and records it. d.pmu is held.
+func (d *Device) addPinLocked(a netip.Addr, via, dev string) error {
 	host := netip.PrefixFrom(a, a.BitLen()).String()
-	args := []string{"route", "replace", host}
+	if err := run("ip", pinArgs("replace", host, via, dev)...); err != nil {
+		return err
+	}
+	if d.pins == nil {
+		d.pins = make(map[netip.Addr]pinRoute)
+	}
+	d.pins[a] = pinRoute{gateway: via, iface: dev}
+	d.addCleanup(host, func() { run("ip", "route", "del", host) })
+	return nil
+}
+
+func pinArgs(verb, host, via, dev string) []string {
+	args := []string{"route", verb, host}
 	if via != "" {
 		args = append(args, "via", via)
 	}
-	args = append(args, "dev", gwDev)
-	if err := run("ip", args...); err != nil {
-		return err
+	return append(args, "dev", dev)
+}
+
+// DropPinsExcept removes every route this device added to keep an address
+// outside the tunnel, except the one for keep. A client calls it once its
+// session is up with keep as the session's outer address: routes for
+// addresses it tried and no longer uses (an old server address, a CDN
+// address shared with other sites) would otherwise let traffic to them
+// skip the tunnel until the device is closed.
+func (d *Device) DropPinsExcept(keep netip.Addr) {
+	keep = keep.Unmap()
+	d.pmu.Lock()
+	defer d.pmu.Unlock()
+	for a, p := range d.pins {
+		if a == keep {
+			continue
+		}
+		host := netip.PrefixFrom(a, a.BitLen()).String()
+		// Only the route as this device added it: same next hop.
+		if err := run("ip", pinArgs("del", host, p.gateway, p.iface)...); err != nil {
+			if d.ownsLocked(a, p) {
+				continue // still there: keep the record and its cleanup
+			}
+		}
+		delete(d.pins, a)
+		d.dropCleanup(host)
 	}
-	d.addCleanup(host, func() { run("ip", "route", "del", host) })
-	return nil
+}
+
+// ownsLocked reports whether the host route for a is still the one this
+// device added (same next hop). d.pmu is held.
+func (d *Device) ownsLocked(a netip.Addr, p pinRoute) bool {
+	out, err := output("ip", "route", "show", "exact", netip.PrefixFrom(a, a.BitLen()).String())
+	if err != nil {
+		return false
+	}
+	return strings.Contains(out, "dev "+p.iface) && (p.gateway == "" || strings.Contains(out, "via "+p.gateway))
 }
 
 // onLink reports whether the kernel already added this route when the

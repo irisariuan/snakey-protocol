@@ -2,6 +2,7 @@ package tun
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -60,17 +61,20 @@ func (d *Device) Configure(s Settings) error {
 	if covers(routes, s.Keep) {
 		// A network route the server was left on can be less specific
 		// than one of the tunnel's routes; then it goes into the
-		// tunnel now and needs a host route after all.
-		return d.Protect(s.Keep)
+		// tunnel now and needs a pin after all. Best effort: an error
+		// here must not fail Configure once the routes are in place,
+		// and Protect runs again before every dial.
+		d.Protect(s.Keep)
 	}
 	return nil
 }
 
 // pin adds a host route for a through the route the system uses for it
-// right now. A route that goes into the tunnel is not used: the system's
-// default route is, as in Protect. Nothing is added when a host route for
-// a is already in place, or when a is on a directly connected network
-// (more specific than the tunnel's split default routes).
+// right now. A route that goes into the tunnel is not used: the way out
+// is found as in Protect. Nothing is added when a host route for a is
+// already in place, or when a is on a directly connected network (more
+// specific than the tunnel's split default routes; Configure checks again
+// once the tunnel's routes are in place).
 func (d *Device) pin(a netip.Addr) error {
 	a = a.Unmap()
 	d.pmu.Lock()
@@ -82,15 +86,22 @@ func (d *Device) pin(a netip.Addr) error {
 	if cur.iface == d.name {
 		return d.pinOutsideLocked(a)
 	}
-	if cur.isHost(a) || (cur.gateway == "" && cur.dest != "default") {
+	if cur.isHost(a) {
 		return nil
+	}
+	if cur.gateway == "" {
+		if def, err := d.defaultRoute(a); err != nil || def != cur {
+			return nil // on-link network
+		}
 	}
 	return d.addPinLocked(a, cur)
 }
 
 // Protect makes sure a stays reachable outside the tunnel. If the routing
-// table would send it into the tunnel, a host route through the system's
-// own default route is added. It is safe to call often.
+// table would send it into the tunnel, a route outside it is added: an
+// on-link route when a is on a network one of the other interfaces is
+// directly connected to, else a host route through the system's own
+// default route. It is safe to call often.
 func (d *Device) Protect(a netip.Addr) error {
 	a = a.Unmap()
 	d.pmu.Lock()
@@ -105,16 +116,66 @@ func (d *Device) Protect(a netip.Addr) error {
 	return d.pinOutsideLocked(a)
 }
 
-// pinOutsideLocked pins a to the system's default route. d.pmu is held.
+// pinOutsideLocked pins a outside the tunnel. d.pmu is held.
 func (d *Device) pinOutsideLocked(a netip.Addr) error {
+	// A route for a that leads into the tunnel (left from an older
+	// interface or added by hand) would beat the new one: remove it.
+	d.deletePinRoutes(a)
+	if ifname := d.onLinkIface(a); ifname != "" {
+		// The tunnel's route is more specific than the network's own
+		// route. A host route with a gateway would send a's packets to
+		// the router (and the kernel refuses one whose gateway is a
+		// itself, xnu route.c rt_setgate): add a cloning on-link route
+		// instead, so the system resolves a's link address as usual.
+		return d.addOnLinkPinLocked(a, ifname)
+	}
 	def, err := d.defaultRoute(a)
 	if err != nil {
 		return err
 	}
-	// A host route for a that leads into the tunnel (left from an older
-	// interface or added by hand) would beat the new one: remove it.
-	run("route", "-n", "delete", family(a), "-host", a.String())
 	return d.addPinLocked(a, def)
+}
+
+// onLinkIface names the interface, other than the tunnel, that has an
+// address on a network containing a, or "".
+func (d *Device) onLinkIface(a netip.Addr) string {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, ifi := range ifs {
+		if ifi.Name == d.name || ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifi.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, ad := range addrs {
+			p, err := netip.ParsePrefix(ad.String())
+			if err != nil || p.Bits() == p.Addr().BitLen() {
+				continue
+			}
+			if p.Masked().Contains(a) {
+				return ifi.Name
+			}
+		}
+	}
+	return ""
+}
+
+// deletePinRoutes removes a host route for a, and the on-link route this
+// device added for a, if any. A "-net a/32" delete is never sent for a
+// route the device did not add: it could be one of the tunnel's own
+// routes (a host route and a /32 network route are different entries,
+// xnu route.c rtrequest drops the netmask only for RTF_HOST). d.pmu is
+// held.
+func (d *Device) deletePinRoutes(a netip.Addr) {
+	run("route", "-n", "delete", family(a), "-host", a.String())
+	if p, ok := d.pins[a]; ok && p.onLink {
+		run("route", "-n", "delete", family(a), "-net", netip.PrefixFrom(a, a.BitLen()).String(), "-interface", p.iface)
+	}
+	delete(d.pins, a)
 }
 
 // addPinLocked adds the host route for a through r and records how to
@@ -130,18 +191,43 @@ func (d *Device) addPinLocked(a netip.Addr, r routeInfo) error {
 	if err := run("route", args...); err != nil {
 		return err
 	}
+	d.recordPin(a, pinRoute{gateway: r.gateway, iface: r.iface})
 	d.addCleanup(host, func() { run("route", "-n", "delete", fam, "-host", host) })
 	return nil
 }
 
-// defaultRoute is the system's own default route for a's family.
-//
-// "route get default" asks for the 0.0.0.0/0 (or ::/0) entry itself: the
-// route program sends the destination with a zero-length netmask, and the
-// kernel then looks up that exact key and mask instead of the longest
-// match (network_cmds route.c getaddr "default"; xnu rtsock.c RTM_GET ->
-// rt_lookup with RTAX_NETMASK -> node_lookup -> rnh_lookup_args). Asking
-// for 0.0.0.0 without the mask would find the tunnel's own 0.0.0.0/1.
+// addOnLinkPinLocked adds a cloning on-link route for a alone on ifname,
+// so the system resolves a's link address as for any neighbour (a plain
+// host route to the interface would not clone link-layer entries; an
+// earlier measurement in this project used the same form with -ifscope).
+// d.pmu is held.
+func (d *Device) addOnLinkPinLocked(a netip.Addr, ifname string) error {
+	fam, host := family(a), netip.PrefixFrom(a, a.BitLen()).String()
+	if err := run("route", "-n", "add", fam, "-net", host, "-interface", ifname, "-cloning"); err != nil {
+		return err
+	}
+	d.recordPin(a, pinRoute{iface: ifname, onLink: true})
+	d.addCleanup(a.String(), func() {
+		run("route", "-n", "delete", fam, "-net", host, "-interface", ifname)
+	})
+	return nil
+}
+
+// recordPin remembers a route the device added for a. d.pmu is held.
+func (d *Device) recordPin(a netip.Addr, p pinRoute) {
+	if d.pins == nil {
+		d.pins = make(map[netip.Addr]pinRoute)
+	}
+	d.pins[a] = p
+}
+
+// defaultRoute is the system's own default route for a's family: the
+// 0.0.0.0/0 (or ::/0) entry itself, never the tunnel's 0.0.0.0/1. The
+// route program sends "default" with a zero-length netmask, and with a
+// netmask the kernel looks up that exact key and mask instead of the
+// longest match (network_cmds route.c getaddr "default"; xnu rtsock.c
+// RTM_GET -> rt_lookup with RTAX_NETMASK -> node_lookup ->
+// rnh_lookup_args). A default route on the tunnel is refused.
 func (d *Device) defaultRoute(a netip.Addr) (routeInfo, error) {
 	r, err := routeGet(a, "default")
 	if err != nil {
@@ -175,9 +261,17 @@ func (r routeInfo) isHost(a netip.Addr) bool {
 }
 
 // routeGet asks the kernel which route it uses for dst ("default" for the
-// default route itself) in a's family.
+// default route itself) in a's family. Any other dst is looked up as a
+// host: without "-host" the route program reads an address with a zero
+// host part (10.0.0.0, or an IPv6 address whose low 64 bits are zero) as
+// a network and asks for that exact network instead (route.c getaddr,
+// inet6_makenetandmask; newroute drops the IPv6 mask for "-host").
 func routeGet(a netip.Addr, dst string) (routeInfo, error) {
-	out, err := output("route", "-n", "get", family(a), dst)
+	args := []string{"-n", "get", family(a)}
+	if dst != "default" {
+		args = append(args, "-host")
+	}
+	out, err := output("route", append(args, dst)...)
 	if err != nil {
 		return routeInfo{}, err
 	}

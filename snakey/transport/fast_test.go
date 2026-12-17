@@ -338,3 +338,45 @@ func TestFastPathRepliesFromDialedAddress(t *testing.T) {
 		}
 	}
 }
+
+// A burst of packets waits for a reader that is busy elsewhere: nothing
+// that the network delivered is dropped on the way to it. (Stock quic-go
+// keeps 32 datagrams per HTTP/3 stream and drops the rest; the TCP
+// connections in the tunnel then see loss on a clean link.)
+func TestFastPathKeepsBurstForBusyReader(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	s := w.dial(t, shape.Off)
+	const burst = 300
+	for i := range burst {
+		// In small groups, so that the kernel's socket buffers are
+		// not what the burst overflows.
+		if i%20 == 0 {
+			time.Sleep(2 * time.Millisecond)
+		}
+		w.srvDev.In <- testkit.UDP4(lanHost, clientAddr, tunnel.DefaultMTU, uint32(i+1))
+	}
+	// The whole burst is on the client before anything reads it.
+	time.Sleep(500 * time.Millisecond)
+	got := make(chan int, 1)
+	go func() {
+		buf := make([]byte, tunnel.MaxMTU)
+		n := 0
+		for n < burst {
+			if _, err := s.ReadPacket(buf); err != nil {
+				break
+			}
+			n++
+		}
+		got <- n
+	}()
+	n := 0
+	select {
+	case n = <-got:
+	case <-time.After(3 * time.Second):
+		s.Close()
+		n = <-got
+	}
+	if n < burst*95/100 {
+		t.Fatalf("%d of %d packets reached a reader that came late", n, burst)
+	}
+}

@@ -1,4 +1,4 @@
-# quic-go v0.66.0 with one snakey patch
+# quic-go v0.66.0 with snakey's patches
 
 This is quic-go v0.66.0 (https://github.com/quic-go/quic-go, tag v0.66.0,
 commit d08d86670a1b480bb81a216fb59f6a2b23e8d444, MIT licence, see LICENSE)
@@ -24,7 +24,19 @@ in the code:
   needs. Taken from apernet/quic-go (commit 08fa30b2, "custom congestion
   control interface") and fitted to v0.66.0.
 
-Why: snakey carries IP packets in QUIC DATAGRAM frames. The TCP connections
+- Received datagrams wait in longer queues: 512 instead of 128 per
+  connection (`datagram_queue.go`, `maxDatagramRcvQueueLen`) and 512 instead
+  of 32 per HTTP/3 stream (`http3/state_tracking_stream.go`,
+  `streamDatagramQueueLen`). A datagram that finds its queue full is dropped.
+  With 32, every burst that reached the stream faster than the tunnel wrote
+  packets to its device lost packets: the TCP connections inside saw loss on
+  a clean link and slowed down (346 Mbit/s where WireGuard carried 1366 on
+  the same machine; 660 with the longer queues), and a busy machine lost
+  packets that the link had delivered (`TestFastPathKeepsRateUnderLoss`
+  failed now and then). 512 is the length of snakey's own per-session queue
+  (`tunnel.QueueLen`).
+
+Why (congestion control): snakey carries IP packets in QUIC DATAGRAM frames. The TCP connections
 inside the tunnel already run their own congestion control. Stock quic-go
 puts every DATAGRAM frame under its own Reno controller as well, and on a
 link with random loss Reno cuts its window to 70% on every lost packet, so the

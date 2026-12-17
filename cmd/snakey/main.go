@@ -648,19 +648,65 @@ func (r *clientRunner) runOnce(ctx context.Context) (woke bool, err error) {
 		return false, err
 	}
 	defer s.Close()
-	p := s.Params()
+	return r.serve(ctx, s, r.up)
+}
+
+// up puts a new session's settings in place: the interface and its
+// routes, the server's DNS, its invite. It returns the interface's name.
+func (r *clientRunner) up(s tunnel.Session, p tunnel.Params) (string, error) {
 	dev, err := r.apply(r.settings(p, s.Underlay()))
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	r.saveState(p)
 	r.setDNS(p.DNS)
 	r.takeInvite(p.Invite)
-	r.log.Info("tunnel up", "protocol", transport.ProtocolName(s.Transport()), "transport", s.Transport(), "server", s.Peer(), "tun", dev.Name(),
-		"addresses", p.Addresses, "routes", p.Routes, "dns", p.DNS, "mtu", p.MTU)
+	return dev.Name(), nil
+}
 
+// serve runs an established session until it ends. up puts the session's
+// settings in place (runOnce passes r.up).
+//
+// The session's view of the interface is taken before anything says the
+// tunnel is up: before its routes and DNS are put in place and before the
+// "tunnel up" line. Taking a view discards what queued up while there was
+// no session, and a packet sent once the routes point into the tunnel, or
+// in answer to the log line, must not be among those. An interface that
+// up has only just created holds nothing from before the session, so its
+// view discards nothing.
+func (r *clientRunner) serve(ctx context.Context, s tunnel.Session, up func(tunnel.Session, tunnel.Params) (string, error)) (woke bool, err error) {
+	p := s.Params()
+	var v4, v6 bool
+	for _, a := range p.Addresses {
+		v4 = v4 || a.Addr().Is4()
+		v6 = v6 || a.Addr().Is6()
+	}
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	r.mu.Lock()
+	held := r.held
+	r.mu.Unlock()
+	var view tunnel.Device
+	if held != nil {
+		view = held.view(sctx, v4, v6, true)
+	}
+	name, err := up(s, p)
+	if err != nil {
+		return false, err
+	}
+	if view == nil {
+		r.mu.Lock()
+		held = r.held
+		r.mu.Unlock()
+		if held == nil {
+			return false, errors.New("the tunnel interface is gone")
+		}
+		view = held.view(sctx, v4, v6, false)
+	}
+	r.log.Info("tunnel up", "protocol", transport.ProtocolName(s.Transport()), "transport", s.Transport(), "server", s.Peer(), "tun", name,
+		"addresses", p.Addresses, "routes", p.Routes, "dns", p.DNS, "mtu", p.MTU)
+
 	go r.follow(sctx, s, p)
 	var wokeFlag atomic.Bool
 	go watchWake(sctx, time.Now, wakeTick, func(gap time.Duration) {
@@ -671,15 +717,7 @@ func (r *clientRunner) runOnce(ctx context.Context) (woke bool, err error) {
 			cancel()
 		}
 	})
-	r.mu.Lock()
-	held := r.held
-	r.mu.Unlock()
-	var v4, v6 bool
-	for _, a := range p.Addresses {
-		v4 = v4 || a.Addr().Is4()
-		v6 = v6 || a.Addr().Is6()
-	}
-	err = tunnel.Pump(sctx, held.view(sctx, v4, v6), s)
+	err = tunnel.Pump(sctx, view, s)
 	if r.cfg.NoKillSwitch {
 		// The interface goes away with the session, and its routes
 		// with it.

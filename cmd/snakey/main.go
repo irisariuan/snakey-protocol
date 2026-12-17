@@ -176,7 +176,7 @@ var systemChange sync.Mutex
 // signalContext ends at the first Ctrl-C or SIGTERM, so the program can
 // clean up. A second one ends the program at once, for a clean-up that
 // hangs, but not in the middle of a change to the system's DNS (each
-// command has a time limit, so that wait is short). The system's DNS is
+// command has a time limit, so that wait is bounded). The system's DNS is
 // then left as snakey set it, and is put back at the next start from the
 // backup file. Routes on the interface go with it; host routes outside it
 // (the pin to the server, blackhole routes) stay until removed by hand or

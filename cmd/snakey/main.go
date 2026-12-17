@@ -1002,6 +1002,11 @@ func (r *clientRunner) dropUnroutedDNS(p tunnel.Params, inPlace []netip.Prefix) 
 			return
 		}
 		err := r.restoreDNSErr()
+		if err != nil && r.dns.nowOrNil() == nil {
+			// Restored; only the backup file could not be removed.
+			r.log.Warn("could not remove the DNS backup file", "err", err)
+			err = nil
+		}
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if err == nil {
@@ -1016,6 +1021,10 @@ func (r *clientRunner) dropUnroutedDNS(p tunnel.Params, inPlace []netip.Prefix) 
 		r.dropNext = time.Now().Add(r.dropWait)
 		return
 	}
+	// Nothing to drop: a wait from an earlier failure no longer applies.
+	r.mu.Lock()
+	r.dropWait, r.dropNext = 0, time.Time{}
+	r.mu.Unlock()
 }
 
 // dnsInTunnel reports whether routes, or the networks of addrs, take

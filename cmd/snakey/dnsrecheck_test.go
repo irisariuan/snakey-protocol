@@ -166,3 +166,29 @@ func TestDropDNSBacksOff(t *testing.T) {
 		t.Fatalf("after a restore that worked: DNS %v, wait %v", dns.nowOrNil(), r.dropWait)
 	}
 }
+
+// A wait left by a failed restore ends once nothing needs dropping: a
+// later DNS server that loses its route is dropped at once.
+func TestDropDNSWaitEndsWhenCovered(t *testing.T) {
+	defer func(d time.Duration) { followRetry = d }(followRetry)
+	followRetry = 30 * time.Second
+	dns, _ := recordDNS(t)
+	if err := dns.set(dns1111); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dns.backup, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var warns atomic.Int32
+	r := &clientRunner{log: slog.New(countWarns{&warns}), dns: dns}
+	uncovered := tunnel.Params{Addresses: []netip.Prefix{pfx("10.99.0.2/32")}, Routes: []netip.Prefix{pfx("10.0.0.0/8")}}
+	covered := uncovered
+	covered.Routes = []netip.Prefix{pfx("10.0.0.0/8"), pfx("1.1.1.1/32")}
+	r.dropUnroutedDNS(uncovered, uncovered.Routes) // fails: waits 30 s
+	r.dropUnroutedDNS(covered, covered.Routes)     // covered again
+	os.Remove(dns.backup)
+	r.dropUnroutedDNS(uncovered, uncovered.Routes) // lost its route again
+	if dns.nowOrNil() != nil {
+		t.Fatal("the DNS was not dropped: a wait from an earlier failure still held")
+	}
+}

@@ -159,20 +159,23 @@ type core struct {
 	onBye func()
 	// onControl, if set, is called with any other control message.
 	onControl func(pt []byte)
-	// err is why the session ended, if it ended itself (fail).
-	err atomic.Value
+	// err is why the session ended, if it ended itself (fail). A
+	// pointer, not an atomic.Value, which panics when reasons of
+	// different concrete types meet.
+	err atomic.Pointer[error]
 }
 
 // fail ends the session with err, which reads then return.
 func (c *core) fail(err error) {
-	c.err.CompareAndSwap(nil, err)
+	c.err.CompareAndSwap(nil, &err)
 	c.shutdown()
 }
 
-// ended is the error reads return once the session is over.
+// ended is the error reads and writes return once the session is over:
+// the reason it failed (such as tunnel.ErrParamsChanged), or ErrClosed.
 func (c *core) ended() error {
-	if err, ok := c.err.Load().(error); ok {
-		return err
+	if err := c.err.Load(); err != nil {
+		return *err
 	}
 	return tunnel.ErrClosed
 }
@@ -291,7 +294,7 @@ func (c *core) anyUp() bool {
 // a full queue, is dropped, as on any congested link.
 func (c *core) send(b []byte) error {
 	if c.closed() {
-		return tunnel.ErrClosed
+		return c.ended()
 	}
 	l := c.pick(b)
 	if l == nil {

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -585,6 +587,36 @@ func TestRejoinAfterCloseIsIgnored(t *testing.T) {
 		if j {
 			t.Fatalf("lane %d started joining after close", i)
 		}
+	}
+}
+
+// A session that ended itself over a params change gives that reason on
+// writes too, not only reads: tunnel.Pump reports whichever side fails
+// first, and a caller that sees only "closed pipe" would not fetch the
+// new parameters. A session closed for no reason still says closed.
+func TestEndedSessionGivesReasonOnWrites(t *testing.T) {
+	pkt := testkit.UDP4(clientAddr, lanHost, 100, 1)
+	c := newCore(1, shape.Policy{}, 0)
+	c.fail(tunnel.ErrParamsChanged)
+	c.shutdown()
+	if _, err := c.WritePacket(pkt); !errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Errorf("WritePacket: %v, want ErrParamsChanged", err)
+	}
+	if err := c.WritePackets([][]byte{pkt}); !errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Errorf("WritePackets: %v, want ErrParamsChanged", err)
+	}
+	if _, err := c.ReadPacket(make([]byte, 1500)); !errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Errorf("ReadPacket: %v, want ErrParamsChanged", err)
+	}
+	// A later reason of another type neither panics nor replaces the first.
+	c.fail(fmt.Errorf("later: %w", io.EOF))
+	if _, err := c.WritePacket(pkt); !errors.Is(err, tunnel.ErrParamsChanged) {
+		t.Errorf("after a second fail: %v, want ErrParamsChanged", err)
+	}
+	closed := newCore(1, shape.Policy{}, 0)
+	closed.shutdown()
+	if _, err := closed.WritePacket(pkt); !errors.Is(err, tunnel.ErrClosed) {
+		t.Errorf("closed WritePacket: %v, want ErrClosed", err)
 	}
 }
 

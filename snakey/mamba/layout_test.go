@@ -48,6 +48,9 @@ func TestKeysGroupsAreACacheLineApart(t *testing.T) {
 	if gap := ctr - line - before["peerRx"]; gap >= 8 {
 		t.Errorf("%d bytes between peerRx and the pad before sendCtr: only alignment belongs there", gap)
 	}
+	if got, want := unsafe.Offsetof(k.window), unsafe.Offsetof(k.win)+unsafe.Sizeof(k.win); got != want {
+		t.Errorf("window starts at byte %d, want %d: nothing between win and window", got, want)
+	}
 	// The window must also be last: a field after it would share its line.
 	if end, n := unsafe.Offsetof(k.window)+unsafe.Sizeof(k.window), unsafe.Sizeof(k); n-end >= unsafe.Alignof(k) {
 		t.Errorf("keys is %d bytes but window ends at byte %d: only alignment belongs after it", n, end)

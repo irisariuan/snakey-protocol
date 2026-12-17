@@ -659,8 +659,12 @@ func (r *clientRunner) block(ctx context.Context) error {
 	}
 	r.log.Info("kill switch on before connecting", "tun", dev.Name(), "blocking", what)
 	// The server's DNS from last time, so lookups made before the
-	// tunnel is up do not go to the local resolver either.
-	r.setDNS(st.DNS)
+	// tunnel is up do not go to the local resolver either; but only if
+	// the routes just put in place take it into the tunnel (where it is
+	// blocked until a session is up), not over the normal network.
+	if len(set.Routes) == 0 || dnsInTunnel(st.DNS, st.Addresses, set.Routes) {
+		r.setDNS(st.DNS)
+	}
 	return nil
 }
 
@@ -776,6 +780,7 @@ func (r *clientRunner) up(s tunnel.Session, p tunnel.Params) (string, *heldDevic
 		dev.DropPinsExcept(u)
 	}
 	r.saveState(p)
+	r.dropUnroutedDNS(p, p.Routes)
 	r.setDNS(p.DNS)
 	r.takeInvite(p.Invite)
 	return dev.Name(), created, nil
@@ -971,6 +976,7 @@ func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, seen tunnel
 				routes, retry = p.Routes, 0
 			}
 		}
+		r.dropUnroutedDNS(p, routes)
 		// The server's DNS is used only once the routes that take it
 		// through the tunnel are in place: before, lookups would go to
 		// it over the normal network. (The server routes its DNS
@@ -993,6 +999,36 @@ func (r *clientRunner) follow(ctx context.Context, s tunnel.Session, seen tunnel
 		case <-t.C:
 		}
 	}
+}
+
+// dropUnroutedDNS puts the system's own DNS back when a DNS server in
+// use is no longer taken into the tunnel by the routes in place (from
+// last run, or before the server changed its routes or stopped sending
+// DNS): lookups would otherwise go to it over the normal network. A DNS
+// server the session itself announces without routing it (an older
+// server) is left alone, as setDNS would put it back anyway.
+func (r *clientRunner) dropUnroutedDNS(p tunnel.Params, inPlace []netip.Prefix) {
+	now := r.dns.nowOrNil()
+	for _, a := range now {
+		if inTunnel(a, p.Addresses, inPlace) ||
+			(slices.Contains(p.DNS, a) && !inTunnel(a, p.Addresses, p.Routes)) {
+			continue
+		}
+		r.log.Warn("the server's DNS in use is no longer reached through the tunnel; restoring the system's", "dns", now, "routes", inPlace)
+		r.restoreDNS()
+		return
+	}
+}
+
+// dnsInTunnel reports whether routes, or the networks of addrs, take
+// every one of dns into the tunnel.
+func dnsInTunnel(dns []netip.Addr, addrs, routes []netip.Prefix) bool {
+	for _, a := range dns {
+		if !inTunnel(a, addrs, routes) {
+			return false
+		}
+	}
+	return true
 }
 
 // dnsRouted reports whether the DNS servers the session wants to go

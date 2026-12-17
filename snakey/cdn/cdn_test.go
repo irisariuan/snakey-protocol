@@ -503,6 +503,93 @@ func TestWSBatchReadDoesNotWait(t *testing.T) {
 	}
 }
 
+// failingConn refuses every write once broken is set.
+type failingConn struct {
+	net.Conn
+	broken atomic.Bool
+}
+
+func (c *failingConn) Write(b []byte) (int, error) {
+	if c.broken.Load() {
+		return 0, errors.New("the link is gone")
+	}
+	return c.Conn.Write(b)
+}
+
+// A session whose write fails ends at once, for its reader too. TLS
+// refuses every write after a failed one, and a reader that the peer
+// keeps feeding would otherwise hold the session up while every packet
+// given to it is lost.
+func TestWSWriteErrorEndsSession(t *testing.T) {
+	serverID, serverPin := testkit.Identity(t, "server")
+	clientID, clientPin := testkit.Identity(t, "phone")
+	allow, err := auth.NewAllowList([]auth.Device{{Name: "phone", Pin: clientPin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	// The peer: a server that reads what comes and sends a keepalive
+	// every few milliseconds, so the session's reader never idles.
+	go func() {
+		tc := tls.Server(b, auth.ServerTLS(serverID, allow, ALPN))
+		if tc.Handshake() != nil {
+			return
+		}
+		go io.Copy(io.Discard, tc)
+		frame, _ := appendFrame(nil, frameKeepalive, nil, 0)
+		for {
+			if _, err := tc.Write(frame); err != nil {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	conf, err := auth.ClientTLS(clientID, serverPin, "snakey", ALPN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := &failingConn{Conn: a}
+	tc := tls.Client(link, conf)
+	if err := tc.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	s := newSession(tc, tunnel.Params{MTU: tunnel.DefaultMTU}, "test", shape.Off, nil)
+	defer s.Close()
+	readErr := make(chan error, 1)
+	go func() {
+		buf := make([]byte, tunnel.MaxMTU)
+		for {
+			if _, err := s.ReadPacket(buf); err != nil {
+				readErr <- err
+				return
+			}
+		}
+	}()
+	pkt := func() []byte { return testkit.UDP4(clientAddr, lanHost, 200, 1) }
+	if _, err := s.WritePacket(pkt()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-readErr:
+		t.Fatalf("the reader ended while the link was fine: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	link.broken.Store(true)
+	if err := s.WritePackets([][]byte{pkt(), pkt()}); err == nil {
+		t.Fatal("a write on a broken link reported no error")
+	}
+	select {
+	case <-readErr:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the reader went on after a write had failed")
+	}
+	if _, err := s.WritePacket(pkt()); err == nil {
+		t.Fatal("a write on an ended session reported no error")
+	}
+}
+
 // writeSizes notes the size of every write to a connection once on is
 // set: under a tls.Conn that is one TLS record per write.
 type writeSizes struct {

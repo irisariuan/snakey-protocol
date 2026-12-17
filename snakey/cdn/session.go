@@ -315,8 +315,7 @@ func (s *session) WritePackets(pkts [][]byte) error {
 		if len(buf) == 0 {
 			return nil
 		}
-		s.tls.SetWriteDeadline(time.Now().Add(idleTimeout))
-		_, err := s.tls.Write(buf)
+		err := s.writeBytesLocked(buf)
 		buf = buf[:0]
 		wrote = true
 		return err
@@ -358,11 +357,24 @@ func (s *session) writeLocked(typ byte, body []byte, pad int) error {
 	if err != nil {
 		return err
 	}
-	s.tls.SetWriteDeadline(time.Now().Add(idleTimeout))
-	if _, err := s.tls.Write(buf); err != nil {
+	if err := s.writeBytesLocked(buf); err != nil {
 		return err
 	}
 	s.lastSent.Store(time.Now().UnixNano())
+	return nil
+}
+
+// writeBytesLocked writes to the inner TLS session. A write that fails
+// ends the session at once: TLS refuses every later write after a
+// failed one, while reads would go on for as long as the peer sends,
+// so the session would look alive and lose every packet it is given
+// until the next keepalive found out.
+func (s *session) writeBytesLocked(buf []byte) error {
+	s.tls.SetWriteDeadline(time.Now().Add(idleTimeout))
+	if _, err := s.tls.Write(buf); err != nil {
+		s.Close()
+		return err
+	}
 	return nil
 }
 

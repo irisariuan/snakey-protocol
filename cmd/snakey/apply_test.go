@@ -24,6 +24,7 @@ type fakeTUN struct {
 	failAll   bool           // every Configure fails
 	set       []tun.Settings // settings that were put in place
 	tries     int            // calls of Configure
+	dropped   []netip.Addr   // DropPinsExcept calls
 	closed    bool
 	closeOnce sync.Once
 	done      chan struct{}
@@ -45,9 +46,13 @@ func (d *fakeTUN) Close() error {
 	})
 	return nil
 }
-func (d *fakeTUN) Name() string              { return "tun-fake" }
-func (d *fakeTUN) Protect(netip.Addr) error  { return nil }
-func (d *fakeTUN) DropPinsExcept(netip.Addr) {}
+func (d *fakeTUN) Name() string             { return "tun-fake" }
+func (d *fakeTUN) Protect(netip.Addr) error { return nil }
+func (d *fakeTUN) DropPinsExcept(keep netip.Addr) {
+	d.mu.Lock()
+	d.dropped = append(d.dropped, keep)
+	d.mu.Unlock()
+}
 func (d *fakeTUN) Configure(s tun.Settings) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -322,5 +327,33 @@ func TestFollowCleansUpWhenRoutesGoBack(t *testing.T) {
 			t.Fatal("the old routes were not put in place again after a failed change")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A session whose settings cannot be put on the interface ends; the
+// interface stays as the kill switch, but the routes its dial kept outside
+// the tunnel go, as closing the interface used to remove them.
+func TestUpFailureDropsPins(t *testing.T) {
+	o := &fakeOpener{}
+	r := &clientRunner{openTUN: o.open, log: slog.New(slog.DiscardHandler), dialer: &tunnel.Dialer{}}
+	defer r.close()
+	if _, err := r.apply(killSwitchSettings(pfx("0.0.0.0/0"))); err != nil {
+		t.Fatal(err)
+	}
+	dev := o.opened()[0]
+	dev.mu.Lock()
+	dev.failNext = true
+	dev.mu.Unlock()
+	s := newFakeSession()
+	p := s.Params()
+	p.Routes = []netip.Prefix{pfx("10.0.0.0/8")}
+	if _, _, err := r.up(s, p); err == nil {
+		t.Fatal("up reported no error")
+	}
+	dev.mu.Lock()
+	dropped := slices.Clone(dev.dropped)
+	dev.mu.Unlock()
+	if dev.isClosed() || len(dropped) != 1 || dropped[0].IsValid() {
+		t.Fatalf("closed %v, pins dropped %v: want the interface kept and every pin dropped", dev.isClosed(), dropped)
 	}
 }

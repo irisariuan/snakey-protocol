@@ -29,7 +29,9 @@ func (d *Device) Configure(s Settings) error {
 	// Configure that works removes what is no longer wanted.
 	fail := func(err error) error {
 		d.addrs = keepTriedAddrs(d.addrs, addedAddrs)
+		d.pmu.Lock() // Protect changes routes too
 		d.routes = keepTried(d.routes, addedRoutes)
+		d.pmu.Unlock()
 		return err
 	}
 	for _, a := range s.Addresses {

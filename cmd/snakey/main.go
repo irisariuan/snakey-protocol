@@ -717,6 +717,10 @@ func (r *clientRunner) runOnce(ctx context.Context) (woke bool, err error) {
 func (r *clientRunner) up(s tunnel.Session, p tunnel.Params) (string, *heldDevice, error) {
 	dev, created, err := r.applyNew(r.settings(p, s.Underlay()))
 	if err != nil {
+		// The interface may stay (the kill switch), but this session
+		// ends: the routes its dial kept outside the tunnel go, as
+		// closing the interface used to remove them.
+		r.dropPins(netip.Addr{})
 		return "", nil, err
 	}
 	if u := s.Underlay(); u.IsValid() {

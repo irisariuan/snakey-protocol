@@ -236,7 +236,13 @@ func (d *Device) addPinLocked(a netip.Addr, r routeInfo) error {
 		return err
 	}
 	d.recordPin(a, pinRoute{gateway: r.gateway, iface: r.iface})
-	d.addCleanup(host, func() { run("route", "-n", "delete", fam, "-host", host) })
+	gw, iface := r.gateway, r.iface
+	d.addCleanup(host, func() {
+		// As in deletePinRoutes: only while it is still this pin.
+		if cur, err := routeGet(a, host); err == nil && cur.isHost(a) && cur.iface == iface && cur.gateway == gw {
+			run("route", "-n", "delete", fam, "-host", host)
+		}
+	})
 	return nil
 }
 

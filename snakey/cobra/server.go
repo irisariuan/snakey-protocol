@@ -42,7 +42,10 @@ type Config struct {
 	// bound, as net.ListenConfig.Control: a program uses it to keep
 	// the server's connections outside its own VPN routes (a socket
 	// mark, which accepted connections inherit on Linux, or a bound
-	// interface).
+	// interface). For an address without a host the listener is one
+	// dual-stack socket, which Control sees as "tcp6": set the IPv6
+	// option there, and the IPv4 one too where the platform needs both
+	// for IPv4-mapped traffic (Windows).
 	Control func(network, address string, c syscall.RawConn) error
 
 	// afterReply, if set, runs right after the server wrote message 2;

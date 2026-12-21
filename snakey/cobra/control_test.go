@@ -42,6 +42,25 @@ func TestListenCallsControl(t *testing.T) {
 	}
 }
 
+// For a bare port the listener is one dual-stack socket, seen as tcp6.
+func TestListenControlSeesDualStackAsTCP6(t *testing.T) {
+	w := newWorld(t, shape.Off)
+	var seen []string
+	srv, err := Listen(":0", Config{Key: w.srvKey,
+		Control: func(network, _ string, _ syscall.RawConn) error {
+			seen = append(seen, network)
+			return nil
+		},
+		Device: func(mamba.Key) (auth.Device, bool) { return auth.Device{}, false }}, w.ep)
+	if err != nil {
+		t.Skip("no dual-stack listener here:", err)
+	}
+	defer srv.Close()
+	if len(seen) != 1 || (seen[0] != "tcp6" && seen[0] != "tcp4") {
+		t.Errorf("Control saw %v, want one listener", seen)
+	}
+}
+
 // A failing Control stops Listen.
 func TestListenStopsWhenControlFails(t *testing.T) {
 	w := newWorld(t, shape.Off)

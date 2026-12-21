@@ -1,6 +1,7 @@
 package mamba
 
 import (
+	"net"
 	"sync"
 	"syscall"
 	"testing"
@@ -59,5 +60,27 @@ func TestListenStopsWhenControlFails(t *testing.T) {
 	if srv, err := w.listen("127.0.0.1:0"); err == nil {
 		srv.Close()
 		t.Fatal("Listen succeeded although Control failed")
+	}
+}
+
+// Control refusing only the IPv6 socket of a bare port stops Listen,
+// instead of leaving a server that quietly serves IPv4 only.
+func TestListenReportsControlFailingForIPv6(t *testing.T) {
+	probe, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6unspecified})
+	if err != nil {
+		t.Skip("no IPv6 here:", err)
+	}
+	probe.Close()
+	w := newWorld(t, shape.Off)
+	w.control = func(network, _ string, _ syscall.RawConn) error {
+		if network == "udp6" {
+			return syscall.EPERM
+		}
+		return nil
+	}
+	srv, err := w.listen(":0")
+	if err == nil {
+		srv.Close()
+		t.Fatal("Listen succeeded although Control refused the IPv6 socket")
 	}
 }

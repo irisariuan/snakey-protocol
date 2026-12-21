@@ -321,7 +321,10 @@ type FastOptions struct {
 	// Control, if set, is called for the server's socket before it is
 	// bound, as net.ListenConfig.Control: a program uses it to keep the
 	// socket outside its own VPN routes (a socket mark or a bound
-	// interface), so answers reach the clients directly.
+	// interface), so answers reach the clients directly. For an address
+	// without a host the socket is dual-stack, which Control sees as
+	// "udp6": set the IPv6 option there, and the IPv4 one too where the
+	// platform needs both for IPv4-mapped traffic (Windows).
 	Control func(network, address string, c syscall.RawConn) error
 }
 

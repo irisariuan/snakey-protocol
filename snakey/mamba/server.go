@@ -112,7 +112,19 @@ func Listen(addr string, cfg Config, ep *tunnel.Endpoint) (*Server, error) {
 // one per IP version for a bare port, so each is read in batches with its
 // own address family.
 func listenUDP(addr string, control func(string, string, syscall.RawConn) error) ([]*net.UDPConn, error) {
-	lc := net.ListenConfig{Control: control}
+	// ctlErr is the last error Control itself returned, so a socket
+	// Control refused is told apart from a machine without IPv6.
+	var ctlErr error
+	lc := net.ListenConfig{}
+	if control != nil {
+		lc.Control = func(network, address string, c syscall.RawConn) error {
+			err := control(network, address, c)
+			if err != nil {
+				ctlErr = err
+			}
+			return err
+		}
+	}
 	listen := func(network string, ua *net.UDPAddr) (*net.UDPConn, error) {
 		c, err := lc.ListenPacket(context.Background(), network, ua.String())
 		if err != nil {
@@ -150,8 +162,15 @@ func listenUDP(addr string, control func(string, string, syscall.RawConn) error)
 	conns := []*net.UDPConn{c4}
 	// IPv6 too, on the same port, where the machine has it.
 	p := c4.LocalAddr().(*net.UDPAddr).Port
-	if c6, err := listen("udp6", &net.UDPAddr{IP: net.IPv6unspecified, Port: p}); err == nil {
+	// Control refusing the IPv6 socket is an error, not a missing IPv6:
+	// the server would quietly serve IPv4 only.
+	c6, err := listen("udp6", &net.UDPAddr{IP: net.IPv6unspecified, Port: p})
+	switch {
+	case err == nil:
 		conns = append(conns, c6)
+	case ctlErr != nil:
+		c4.Close()
+		return nil, err
 	}
 	return conns, nil
 }

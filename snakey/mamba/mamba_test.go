@@ -34,6 +34,7 @@ type world struct {
 	sessionsSeen chan tunnel.Session
 	listen       func(addr string) (*Server, error)
 	passthrough  bool // for servers listened to from now on
+	control      func(network, address string, c syscall.RawConn) error
 	// lookupHook, if set, runs each time the server looks up a device's
 	// parameters, before they are returned.
 	lookupHook atomic.Pointer[func()]
@@ -69,7 +70,7 @@ func newWorld(t *testing.T, policy shape.Policy) *world {
 		},
 	}
 	w.listen = func(addr string) (*Server, error) {
-		return Listen(addr, Config{Key: srvKey, Passthrough: w.passthrough, Device: func(pub Key) (auth.Device, bool) {
+		return Listen(addr, Config{Key: srvKey, Passthrough: w.passthrough, Control: w.control, Device: func(pub Key) (auth.Device, bool) {
 			return auth.Device{Name: "phone"}, pub == cliPub
 		}}, ep)
 	}

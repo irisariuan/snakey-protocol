@@ -1,6 +1,7 @@
 package cobra
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net/netip"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/flynn/noise"
@@ -36,6 +38,12 @@ type Config struct {
 	// already encrypted (package passthru). Off by default. The server
 	// understands such frames from clients either way.
 	Passthrough bool
+	// Control, if set, is called for the listening socket before it is
+	// bound, as net.ListenConfig.Control: a program uses it to keep
+	// the server's connections outside its own VPN routes (a socket
+	// mark, which accepted connections inherit on Linux, or a bound
+	// interface).
+	Control func(network, address string, c syscall.RawConn) error
 
 	// afterReply, if set, runs right after the server wrote message 2;
 	// tests use it to hold the server there.
@@ -90,7 +98,7 @@ func Listen(addr string, cfg Config, ep *tunnel.Endpoint) (*Server, error) {
 	if cfg.MaxLanes <= 0 || cfg.MaxLanes > MaxLanes {
 		cfg.MaxLanes = MaxLanes
 	}
-	ln, err := net.Listen("tcp", addr)
+	ln, err := (&net.ListenConfig{Control: cfg.Control}).Listen(context.Background(), "tcp", addr)
 	if err != nil {
 		return nil, err
 	}

@@ -2,6 +2,7 @@ package mamba
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/flynn/noise"
@@ -39,6 +41,11 @@ type Config struct {
 	// it. Off by default. The server understands such packets from
 	// clients either way.
 	Passthrough bool
+	// Control, if set, is called for each of the server's sockets
+	// before it is bound, as net.ListenConfig.Control: a program uses
+	// it to keep the sockets outside its own VPN routes (a socket mark
+	// or a bound interface), so answers reach the clients directly.
+	Control func(network, address string, c syscall.RawConn) error
 }
 
 // Server is a listening Mamba server.
@@ -75,7 +82,7 @@ func Listen(addr string, cfg Config, ep *tunnel.Endpoint) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	conns, err := listenUDP(addr)
+	conns, err := listenUDP(addr, cfg.Control)
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +111,15 @@ func Listen(addr string, cfg Config, ep *tunnel.Endpoint) (*Server, error) {
 // listenUDP opens the server's sockets: one for an address with a host,
 // one per IP version for a bare port, so each is read in batches with its
 // own address family.
-func listenUDP(addr string) ([]*net.UDPConn, error) {
+func listenUDP(addr string, control func(string, string, syscall.RawConn) error) ([]*net.UDPConn, error) {
+	lc := net.ListenConfig{Control: control}
+	listen := func(network string, ua *net.UDPAddr) (*net.UDPConn, error) {
+		c, err := lc.ListenPacket(context.Background(), network, ua.String())
+		if err != nil {
+			return nil, err
+		}
+		return c.(*net.UDPConn), nil
+	}
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -118,7 +133,7 @@ func listenUDP(addr string) ([]*net.UDPConn, error) {
 		if ua.IP.To4() == nil {
 			network = "udp6"
 		}
-		c, err := net.ListenUDP(network, ua)
+		c, err := listen(network, ua)
 		if err != nil {
 			return nil, err
 		}
@@ -128,14 +143,14 @@ func listenUDP(addr string) ([]*net.UDPConn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("mamba: bad port %q", port)
 	}
-	c4, err := net.ListenUDP("udp4", &net.UDPAddr{Port: int(pn)})
+	c4, err := listen("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: int(pn)})
 	if err != nil {
 		return nil, err
 	}
 	conns := []*net.UDPConn{c4}
 	// IPv6 too, on the same port, where the machine has it.
 	p := c4.LocalAddr().(*net.UDPAddr).Port
-	if c6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6unspecified, Port: p}); err == nil {
+	if c6, err := listen("udp6", &net.UDPAddr{IP: net.IPv6unspecified, Port: p}); err == nil {
 		conns = append(conns, c6)
 	}
 	return conns, nil

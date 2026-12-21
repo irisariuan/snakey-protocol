@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	connectip "github.com/irisariuan/snakey-protocol/third_party/connect-ip-go"
@@ -312,14 +313,32 @@ func (s *FastServer) Close() error {
 // ListenFast starts the fast path on a UDP address. cc is the congestion
 // control for what the server sends (downloads).
 func ListenFast(addr string, knock [32]byte, ep *tunnel.Endpoint, cc Congestion) (*FastServer, error) {
+	return ListenFastWith(addr, knock, ep, cc, FastOptions{})
+}
+
+// FastOptions are the less common settings of a fast path server.
+type FastOptions struct {
+	// Control, if set, is called for the server's socket before it is
+	// bound, as net.ListenConfig.Control: a program uses it to keep the
+	// socket outside its own VPN routes (a socket mark or a bound
+	// interface), so answers reach the clients directly. For an address
+	// without a host the socket is dual-stack, which Control sees as
+	// "udp6": set the IPv6 option there, and the IPv4 one too where the
+	// platform needs both for IPv4-mapped traffic (Windows).
+	Control func(network, address string, c syscall.RawConn) error
+}
+
+// ListenFastWith is ListenFast with options.
+func ListenFastWith(addr string, knock [32]byte, ep *tunnel.Endpoint, cc Congestion, o FastOptions) (*FastServer, error) {
 	uaddr, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
 	}
-	udp, err := net.ListenUDP("udp", uaddr)
+	pc, err := (&net.ListenConfig{Control: o.Control}).ListenPacket(context.Background(), "udp", uaddr.String())
 	if err != nil {
 		return nil, err
 	}
+	udp := pc.(*net.UDPConn)
 	kc := newKnockConn(udp, knock)
 	// No StatelessResetKey: the server must not answer packets of
 	// connections it does not know.

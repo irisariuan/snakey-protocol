@@ -27,7 +27,7 @@ func ptrQuery(t *testing.T, id uint16, qu bool) []byte {
 }
 
 func TestAnswerAndParse(t *testing.T) {
-	a := &Announcer{name: dnsLabel("Home router"), port: 7445, host: "rt.local."}
+	a := &Announcer{name: dnsLabel("Home router"), port: 7445, host: "rt.local.", svc: ServiceType}
 	reply, unicast := a.answer(ptrQuery(t, 77, false), true)
 	if reply == nil || !unicast {
 		t.Fatal("legacy query got no unicast reply")
@@ -46,7 +46,7 @@ func TestAnswerAndParse(t *testing.T) {
 		t.Fatalf("legacy answer TTL must be <= 10 s: %+v", ans)
 	}
 	from := netip.MustParseAddr("192.168.50.1")
-	got := parseReply(reply, from)
+	got := Tunnel.parseReply(reply, from)
 	if len(got) != 1 || got[0].Name != "Home router" || got[0].Addr != netip.AddrPortFrom(from, 7445) {
 		t.Fatalf("parsed %+v", got)
 	}

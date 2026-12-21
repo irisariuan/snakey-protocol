@@ -15,7 +15,7 @@ import (
 
 // Nearby discovery uses Multicast DNS service discovery (RFC 6762/6763), so
 // Apple's Bonjour browser finds servers too. The service type is
-// _snakey-pair._tcp; it is only announced while a server waits for a
+// _snakey-pair._tcp (_snake-control._tcp for the Control kind); it is only announced while a server waits for a
 // device.
 //
 // Browse sends one-shot queries from a random port (RFC 6762 section
@@ -43,6 +43,7 @@ type Announcer struct {
 	name string
 	port uint16
 	host string
+	svc  string // the service type
 	done chan struct{}
 	// addrs are the addresses put in A records: those of the interface
 	// the current query came in on.
@@ -56,7 +57,10 @@ type Announcer struct {
 // answers on its LAN bridge, not only on the interface of its default
 // route. It fails if no interface could join; devices can still pair by
 // address or QR code then.
-func Announce(name string, port int) (*Announcer, error) {
+func Announce(name string, port int) (*Announcer, error) { return Tunnel.Announce(name, port) }
+
+// Announce is the package's Announce for a pairing of kind k.
+func (k *Kind) Announce(name string, port int) (*Announcer, error) {
 	lc := net.ListenConfig{Control: reusePort}
 	c, err := lc.ListenPacket(context.Background(), "udp4", "0.0.0.0:5353")
 	if err != nil {
@@ -85,7 +89,7 @@ func Announce(name string, port int) (*Announcer, error) {
 	if host == "" {
 		host = "snakey"
 	}
-	a := &Announcer{conn: conn, pc: pc, name: dnsLabel(name), port: uint16(port), host: host + ".local.", done: make(chan struct{})}
+	a := &Announcer{conn: conn, pc: pc, name: dnsLabel(name), port: uint16(port), host: host + ".local.", svc: k.service, done: make(chan struct{})}
 	go a.serve()
 	return a, nil
 }
@@ -143,8 +147,8 @@ func (a *Announcer) answer(query []byte, legacy bool) ([]byte, bool) {
 	if err != nil {
 		return nil, false
 	}
-	svc := dnsmessage.MustNewName(ServiceType)
-	inst, err := dnsmessage.NewName(a.name + "." + ServiceType)
+	svc := dnsmessage.MustNewName(a.svc)
+	inst, err := dnsmessage.NewName(a.name + "." + a.svc)
 	if err != nil {
 		return nil, false
 	}
@@ -152,7 +156,7 @@ func (a *Announcer) answer(query []byte, legacy bool) ([]byte, bool) {
 	unicastAsked := false
 	for _, q := range qs {
 		name := strings.ToLower(q.Name.String())
-		if name == ServiceType || name == strings.ToLower(inst.String()) {
+		if name == a.svc || name == strings.ToLower(inst.String()) {
 			asked = append(asked, q)
 			// The top bit of the class asks for a unicast reply (QU).
 			if q.Class&(1<<15) != 0 {
@@ -198,6 +202,11 @@ func (a *Announcer) answer(query []byte, legacy bool) ([]byte, bool) {
 // Browse asks the local networks for waiting servers for as long as wait,
 // and returns each one once.
 func Browse(ctx context.Context, wait time.Duration) ([]Found, error) {
+	return Tunnel.Browse(ctx, wait)
+}
+
+// Browse is the package's Browse for a pairing of kind k.
+func (k *Kind) Browse(ctx context.Context, wait time.Duration) ([]Found, error) {
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{})
 	if err != nil {
 		return nil, err
@@ -205,7 +214,7 @@ func Browse(ctx context.Context, wait time.Duration) ([]Found, error) {
 	defer conn.Close()
 	q := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0})
 	q.StartQuestions()
-	q.Question(dnsmessage.Question{Name: dnsmessage.MustNewName(ServiceType), Type: dnsmessage.TypePTR, Class: dnsmessage.ClassINET})
+	q.Question(dnsmessage.Question{Name: dnsmessage.MustNewName(k.service), Type: dnsmessage.TypePTR, Class: dnsmessage.ClassINET})
 	query, err := q.Finish()
 	if err != nil {
 		return nil, err
@@ -229,10 +238,10 @@ func Browse(ctx context.Context, wait time.Duration) ([]Found, error) {
 			return nil, err
 		}
 	}
-	return collect(ctx, conn, wait)
+	return k.collect(ctx, conn, wait)
 }
 
-func collect(ctx context.Context, conn *net.UDPConn, wait time.Duration) ([]Found, error) {
+func (k *Kind) collect(ctx context.Context, conn *net.UDPConn, wait time.Duration) ([]Found, error) {
 	end := time.Now().Add(wait)
 	if d, ok := ctx.Deadline(); ok && d.Before(end) {
 		end = d
@@ -252,7 +261,7 @@ func collect(ctx context.Context, conn *net.UDPConn, wait time.Duration) ([]Foun
 			}
 			return found, err
 		}
-		for _, f := range parseReply(buf[:n], from.Addr().Unmap()) {
+		for _, f := range k.parseReply(buf[:n], from.Addr().Unmap()) {
 			if !seen[f] {
 				seen[f] = true
 				found = append(found, f)
@@ -263,7 +272,7 @@ func collect(ctx context.Context, conn *net.UDPConn, wait time.Duration) ([]Foun
 
 // parseReply reads the servers out of one reply. The address to connect to
 // is the one the reply came from: it is on a network we share.
-func parseReply(msg []byte, from netip.Addr) []Found {
+func (k *Kind) parseReply(msg []byte, from netip.Addr) []Found {
 	var p dnsmessage.Parser
 	h, err := p.Start(msg)
 	if err != nil || !h.Response {
@@ -284,7 +293,7 @@ func parseReply(msg []byte, from netip.Addr) []Found {
 				if err != nil {
 					return
 				}
-				if strings.EqualFold(rh.Name.String(), ServiceType) {
+				if strings.EqualFold(rh.Name.String(), k.service) {
 					insts[strings.ToLower(r.PTR.String())] = r.PTR.String()
 				}
 			case dnsmessage.TypeSRV:
@@ -307,14 +316,14 @@ func parseReply(msg []byte, from netip.Addr) []Found {
 	read(p.AdditionalHeader)
 	var out []Found
 	for inst, sent := range insts {
-		if len(sent) <= len(ServiceType)+1 {
+		if len(sent) <= len(k.service)+1 {
 			continue
 		}
 		port, ok := ports[inst]
 		if !ok {
 			port = Port
 		}
-		name := sent[:len(sent)-len(ServiceType)-1]
+		name := sent[:len(sent)-len(k.service)-1]
 		out = append(out, Found{Name: unescapeLabel(name), Addr: netip.AddrPortFrom(from, port)})
 	}
 	return out

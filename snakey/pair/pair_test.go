@@ -1,8 +1,12 @@
 package pair
 
 import (
+	"errors"
 	"net"
+	"net/netip"
 	"testing"
+
+	"golang.org/x/net/dns/dnsmessage"
 )
 
 func pairUp(t *testing.T) (*Session, *Session) {
@@ -91,8 +95,8 @@ func TestChangedDeviceKeyRefused(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() { _, err := Accept(b); errCh <- err }()
 	// A device that commits to one key and sends another.
-	a.Write(append(append([]byte{}, magic...), make([]byte, 32)...))
-	buf := make([]byte, len(magic)+32)
+	a.Write(append(append([]byte{}, Tunnel.magic[:]...), make([]byte, 32)...))
+	buf := make([]byte, len(Tunnel.magic)+32)
 	if _, err := a.Read(buf); err != nil {
 		t.Fatal(err)
 	}
@@ -137,5 +141,64 @@ func TestEveryIconHasAPicture(t *testing.T) {
 		if err != nil || len(b) == 0 {
 			t.Fatalf("icon %d: %v", i, err)
 		}
+	}
+}
+
+// The wire and the key labels of a tunnel pairing are what the devices
+// and servers out there use; a control pairing shares none of them.
+func TestKinds(t *testing.T) {
+	if Tunnel.magic != [5]byte{'S', 'N', 'K', 'P', 1} || Tunnel.label != "snakey-pair-v1" || Tunnel.service != "_snakey-pair._tcp.local." {
+		t.Errorf("the tunnel kind changed: %+v", Tunnel)
+	}
+	type end struct {
+		s   *Session
+		err error
+	}
+	meet := func(device, server *Kind) (d, s end) {
+		a, b := net.Pipe()
+		done := make(chan end, 1)
+		go func() {
+			defer b.Close() // net.Pipe: a waiting other side must not hang
+			ss, err := server.Accept(b)
+			done <- end{ss, err}
+		}()
+		ds, err := device.Dial(a)
+		a.Close()
+		return end{ds, err}, <-done
+	}
+	if d, s := meet(Control, Control); d.err != nil || s.err != nil || d.s.Icons != s.s.Icons {
+		t.Errorf("control: %v, %v", d.err, s.err)
+	}
+	for _, k := range [][2]*Kind{{Tunnel, Control}, {Control, Tunnel}} {
+		if d, s := meet(k[0], k[1]); !errors.Is(d.err, ErrKind) || !errors.Is(s.err, ErrKind) {
+			t.Errorf("%s with %s: %v, %v", k[0].label, k[1].label, d.err, s.err)
+		}
+	}
+}
+
+// A control pairing's waiting computer is not in the list of snakey
+// servers, nor the other way round.
+func TestKindsAreListedApart(t *testing.T) {
+	a := &Announcer{name: "Mac", port: 7445, host: "mac.local.", svc: Control.service, addrs: nil}
+	ask := func(k *Kind) []byte {
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{})
+		b.StartQuestions()
+		b.Question(dnsmessage.Question{Name: dnsmessage.MustNewName(k.service), Type: dnsmessage.TypePTR, Class: dnsmessage.ClassINET})
+		q, err := b.Finish()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return q
+	}
+	if r, _ := a.answer(ask(Tunnel), true); r != nil {
+		t.Error("answered a question for snakey servers")
+	}
+	r, _ := a.answer(ask(Control), true)
+	from := netip.MustParseAddr("192.168.1.2")
+	if got := Control.parseReply(r, from); len(got) != 1 || got[0].Name != "Mac" || got[0].Addr.Port() != 7445 {
+		t.Errorf("listed as %+v", got)
+	}
+	if got := Tunnel.parseReply(r, from); len(got) != 0 {
+		t.Errorf("among the snakey servers: %+v", got)
 	}
 }

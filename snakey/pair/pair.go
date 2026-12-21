@@ -23,6 +23,11 @@
 // 32-byte key each way. After that every message is a frame: a 2-byte
 // big-endian length and a ChaCha20-Poly1305 box (nonce = message counter)
 // of a JSON Message.
+//
+// That is a Tunnel pairing. A Control pairing, which lets a device manage
+// a computer instead, is the same with "SNKC" for "SNKP" and
+// "snake-control-v1" for "snakey-pair-v1", so neither side can be led
+// into the other kind.
 package pair
 
 import (
@@ -49,13 +54,26 @@ const Port = 7445
 // IconCount is how many icons each side shows.
 const IconCount = 7
 
-var magic = []byte{'S', 'N', 'K', 'P', 1}
+const maxFrame = 16 << 10
 
-const (
-	commitLabel = "snakey-pair-v1 commit"
-	kdfInfo     = "snakey-pair-v1"
-	maxFrame    = 16 << 10
+// Kind is what a pairing is for. Two sides of different kinds do not
+// pair: the wire, the keys and the nearby list all differ.
+type Kind struct {
+	magic   [5]byte
+	label   string
+	service string // its DNS-SD service type
+}
+
+var (
+	// Tunnel pairs a device with a snakey server: it gets an invite. The
+	// package's functions Dial, Accept, Announce and Browse are its.
+	Tunnel = &Kind{magic: [5]byte{'S', 'N', 'K', 'P', 1}, label: "snakey-pair-v1", service: ServiceType}
+	// Control pairs a device with a computer that it may manage.
+	Control = &Kind{magic: [5]byte{'S', 'N', 'K', 'C', 1}, label: "snake-control-v1", service: "_snake-control._tcp.local."}
 )
+
+// ErrKind is returned when the other side pairs for something else.
+var ErrKind = errors.New("pair: the other side is pairing for something else")
 
 // ErrMismatch is returned when the device's key does not match what it
 // committed to: someone changed the messages on the way.
@@ -87,67 +105,90 @@ type cipher interface {
 // Dial is the device side: it connects to a server that is waiting for a
 // device (snakey device pair, or the router's "Pair a device") and runs
 // the key agreement. The caller sets deadlines on conn if it wants them.
-func Dial(conn net.Conn) (*Session, error) {
+func Dial(conn net.Conn) (*Session, error) { return Tunnel.Dial(conn) }
+
+// Accept is the server side: it runs the key agreement with a device that
+// connected.
+func Accept(conn net.Conn) (*Session, error) { return Tunnel.Accept(conn) }
+
+// checkMagic says what is wrong with the other side's first bytes.
+func (k *Kind) checkMagic(b []byte, wrong string) error {
+	if bytes.Equal(b, k.magic[:]) {
+		return nil
+	}
+	for _, o := range []*Kind{Tunnel, Control} {
+		if bytes.Equal(b, o.magic[:]) {
+			return ErrKind
+		}
+	}
+	return errors.New(wrong)
+}
+
+// Dial is the device side of a pairing of kind k (see Dial).
+func (k *Kind) Dial(conn net.Conn) (*Session, error) {
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, err
 	}
 	devicePub := priv.PublicKey().Bytes()
-	commit := commitment(devicePub)
-	if _, err := conn.Write(append(append([]byte{}, magic...), commit...)); err != nil {
+	commit := k.commitment(devicePub)
+	if _, err := conn.Write(append(k.magic[:len(k.magic):len(k.magic)], commit...)); err != nil {
 		return nil, err
 	}
-	buf := make([]byte, len(magic)+32)
+	buf := make([]byte, len(k.magic)+32)
 	if _, err := io.ReadFull(conn, buf); err != nil {
 		return nil, fmt.Errorf("pair: no answer from the server: %w", err)
 	}
-	if !bytes.Equal(buf[:len(magic)], magic) {
-		return nil, errors.New("pair: the other side is not a snakey server waiting for a device")
+	if err := k.checkMagic(buf[:len(k.magic)], "pair: the other side is not waiting for a device"); err != nil {
+		return nil, err
 	}
-	serverPub := buf[len(magic):]
+	serverPub := buf[len(k.magic):]
 	if _, err := conn.Write(devicePub); err != nil {
 		return nil, err
 	}
-	return finish(conn, priv, serverPub, commit, serverPub, devicePub, false)
+	return k.finish(conn, priv, serverPub, commit, serverPub, devicePub, false)
 }
 
-// Accept is the server side: it runs the key agreement with a device that
-// connected.
-func Accept(conn net.Conn) (*Session, error) {
-	buf := make([]byte, len(magic)+32)
+// Accept is the server side of a pairing of kind k (see Accept).
+func (k *Kind) Accept(conn net.Conn) (*Session, error) {
+	buf := make([]byte, len(k.magic)+32)
 	if _, err := io.ReadFull(conn, buf); err != nil {
 		return nil, fmt.Errorf("pair: no hello from the device: %w", err)
 	}
-	if !bytes.Equal(buf[:len(magic)], magic) {
-		return nil, errors.New("pair: the other side is not a snakey device")
+	if err := k.checkMagic(buf[:len(k.magic)], "pair: the other side is not a snakey device"); err != nil {
+		// Its own words for it: a device of another kind can then say so.
+		if errors.Is(err, ErrKind) {
+			conn.Write(append(k.magic[:len(k.magic):len(k.magic)], make([]byte, 32)...))
+		}
+		return nil, err
 	}
-	commit := append([]byte{}, buf[len(magic):]...)
+	commit := append([]byte{}, buf[len(k.magic):]...)
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, err
 	}
 	serverPub := priv.PublicKey().Bytes()
-	if _, err := conn.Write(append(append([]byte{}, magic...), serverPub...)); err != nil {
+	if _, err := conn.Write(append(k.magic[:len(k.magic):len(k.magic)], serverPub...)); err != nil {
 		return nil, err
 	}
 	devicePub := make([]byte, 32)
 	if _, err := io.ReadFull(conn, devicePub); err != nil {
 		return nil, fmt.Errorf("pair: the device stopped: %w", err)
 	}
-	if subtle.ConstantTimeCompare(commitment(devicePub), commit) != 1 {
+	if subtle.ConstantTimeCompare(k.commitment(devicePub), commit) != 1 {
 		return nil, ErrMismatch
 	}
-	return finish(conn, priv, devicePub, commit, serverPub, devicePub, true)
+	return k.finish(conn, priv, devicePub, commit, serverPub, devicePub, true)
 }
 
-func commitment(devicePub []byte) []byte {
+func (k *Kind) commitment(devicePub []byte) []byte {
 	h := sha256.New()
-	h.Write([]byte(commitLabel))
+	h.Write([]byte(k.label + " commit"))
 	h.Write(devicePub)
 	return h.Sum(nil)
 }
 
-func finish(conn net.Conn, priv *ecdh.PrivateKey, peer, commit, serverPub, devicePub []byte, server bool) (*Session, error) {
+func (k *Kind) finish(conn net.Conn, priv *ecdh.PrivateKey, peer, commit, serverPub, devicePub []byte, server bool) (*Session, error) {
 	pub, err := ecdh.X25519().NewPublicKey(peer)
 	if err != nil {
 		return nil, fmt.Errorf("pair: bad key from the other side: %w", err)
@@ -160,7 +201,7 @@ func finish(conn net.Conn, priv *ecdh.PrivateKey, peer, commit, serverPub, devic
 	th.Write(commit)
 	th.Write(serverPub)
 	th.Write(devicePub)
-	okm, err := hkdf.Key(sha256.New, shared, th.Sum(nil), kdfInfo, 6+32+32)
+	okm, err := hkdf.Key(sha256.New, shared, th.Sum(nil), k.label, 6+32+32)
 	if err != nil {
 		return nil, err
 	}

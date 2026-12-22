@@ -22,8 +22,8 @@ import (
 // Nobody confirms on the server: only a device whose person sees the
 // server's screen can send proof A. Someone in the middle has a different
 // th with each side, so the proofs cannot be passed on. A connection that
-// stops before proof A has learnt nothing: up to there the server answers
-// every share alike. Proof A is the one thing that
+// stops before proof A has learnt nothing: up to there the server has
+// not used its share. Proof A is the one thing that
 // tests a guess at the server, and a Code takes a single one, right or
 // wrong: a stranger's chance per wait is 1 in 2^42, as when the person
 // compares icons. A false server likewise tests one guess for each time
@@ -135,16 +135,13 @@ func (c *Code) Check(s *Session) error {
 	if err != nil {
 		return err
 	}
+	if err := checkShare(share); err != nil {
+		return err
+	}
 	p, err := entrySpake(s, c.icons, false)
 	if err != nil {
 		return err
 	}
-	k, bad := p.finish(share)
-	if bad != nil && !errors.Is(bad, errZero) {
-		return bad // no point on the curve, whatever the icons are
-	}
-	// errZero says that the device knows the icons, or guessed them: it
-	// must look like any other share until the guess is counted.
 	if err := s.Send(Message{Type: Entry, Proof: p.share}); err != nil {
 		return err
 	}
@@ -160,7 +157,10 @@ func (c *Code) Check(s *Session) error {
 		s.Send(Message{Type: NoMatch, Error: ErrCodeUsed.Error()})
 		return ErrCodeUsed
 	}
-	if bad != nil || !hmac.Equal(proof, k.proofA) {
+	// Only now that the guess counts is its share used: what comes out of
+	// it, and how long that takes, depends on whether it is right.
+	k, err := p.finish(share)
+	if err != nil || !hmac.Equal(proof, k.proofA) {
 		s.Send(Message{Type: NoMatch, Error: ErrWrongIcons.Error()})
 		return ErrWrongIcons
 	}

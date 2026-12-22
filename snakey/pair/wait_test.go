@@ -3,6 +3,7 @@ package pair
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -486,5 +487,45 @@ func TestWordsOfTheOtherSide(t *testing.T) {
 	}
 	if m, _ := s.Recv(); m.Error != "[2Jfull" {
 		t.Fatalf("got %q", m.Error)
+	}
+}
+
+// Without a code, a stray connection does not end a comparison, and two at
+// once end the wait rather than leave one that takes nobody.
+func TestWaitWithoutCodeStrays(t *testing.T) {
+	w, addr := waitOn(t, WaitOptions{})
+	s := dialTo(t, addr, false)
+	olderOf(t, w)
+	halfway(t, addr).Close()
+	stillWaits(t, w)
+	s.Send(Message{Type: Match, Device: tv})
+	w.Compare(true)
+	if r := result(t, w); r.Err != nil {
+		t.Fatal(r.Err)
+	}
+	w, addr = waitOn(t, WaitOptions{})
+	halfway(t, addr)
+	dialTo(t, addr, false)
+	if r := result(t, w); r.Err != ErrBusy {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestConnLimits(t *testing.T) {
+	w := &Waiter{conns: map[net.Conn]netip.Addr{}}
+	took := func(a string) bool {
+		c, _ := net.Pipe()
+		return w.add(c, netip.MustParseAddr(a))
+	}
+	if !took("192.168.1.2") || !took("192.168.1.2") || took("192.168.1.2") || !took("192.168.1.3") {
+		t.Error("per address")
+	}
+	for i := 0; i < maxConns/2; i++ {
+		if !took(fmt.Sprintf("2001:db8::%x", i+1)) {
+			t.Error("v6", i)
+		}
+	}
+	if took("2001:db8::ff") || !took("2001:db8:0:1::1") || !took("fe80::1%eth0") {
+		t.Error("per IPv6 network")
 	}
 }

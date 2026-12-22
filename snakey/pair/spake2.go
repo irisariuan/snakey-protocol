@@ -42,7 +42,8 @@ var (
 	errShare = errors.New("pair: bad proof from the other side")
 	// errZero: the shared point is infinity. A side that sends w'*M (or
 	// w'*N) for a guess w' gets this only when the guess is right, so it
-	// must not show before the guess is counted.
+	// must not show, in the answer or the time it takes, before the guess
+	// is counted.
 	errZero = errors.New("pair: the shared point is infinity")
 )
 
@@ -103,15 +104,27 @@ type spakeKeys struct {
 	ke, kcA, kcB []byte
 }
 
+// checkShare says whether b can be a share at all, which has nothing to do
+// with the secret.
+func checkShare(b []byte) error {
+	if len(b) != 65 {
+		return errShare // also the point at infinity, which is 1 byte
+	}
+	if _, err := nistec.NewP256Point().SetBytes(b); err != nil {
+		return errShare // not on the curve
+	}
+	return nil
+}
+
 // finish takes the other side's share.
 func (s *spake) finish(peer []byte) (spakeKeys, error) {
 	var out spakeKeys
-	if len(peer) != 65 {
-		return out, errShare // also the point at infinity, which is 1 byte
+	if err := checkShare(peer); err != nil {
+		return out, err
 	}
-	p, err := nistec.NewP256Point().SetBytes(peer) // checks it is on the curve
+	p, err := nistec.NewP256Point().SetBytes(peer)
 	if err != nil {
-		return out, errShare
+		return out, err
 	}
 	mask := append([]byte(nil), spakeM...)
 	if s.a {

@@ -31,6 +31,8 @@ var (
 	ErrDeviceDiffer = errors.New("the device said the icons differ: nothing was added")
 	// ErrGone ends a wait: the device left halfway.
 	ErrGone = errors.New("the device went away before it was paired")
+	// ErrBusy ends a wait: several older devices came at once.
+	ErrBusy = errors.New("several devices connected at once: nothing was added")
 	// ErrLate ends a wait: nobody at the server answered an older device.
 	ErrLate = errors.New("nobody confirmed the icons in time")
 	// ErrNoOlder is returned by Compare when no older device waits.
@@ -198,20 +200,26 @@ func (w *Waiter) add(conn net.Conn, ip netip.Addr) bool {
 	if w.o.Allow != nil && !w.o.Allow(ip) {
 		return false
 	}
-	if ip.Is6() { // a network, not an address, is what one machine has
-		if p, err := ip.WithZone("").Prefix(64); err == nil {
-			ip = p.Addr()
+	// One machine can have any number of addresses in its IPv6 network.
+	net64 := func(a netip.Addr) netip.Prefix {
+		if !a.Is6() || a.IsLinkLocalUnicast() {
+			return netip.Prefix{}
 		}
+		p, _ := a.WithZone("").Prefix(64)
+		return p
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	same := 0
+	same, near, n := 0, 0, net64(ip)
 	for _, a := range w.conns {
 		if a == ip {
 			same++
 		}
+		if n.IsValid() && net64(a) == n {
+			near++
+		}
 	}
-	if w.ended || len(w.conns) >= maxConns || same >= maxPerAddr {
+	if w.ended || len(w.conns) >= maxConns || same >= maxPerAddr || near >= maxConns/2 {
 		return false
 	}
 	w.conns[conn] = ip
@@ -240,7 +248,10 @@ func (w *Waiter) serve(conn net.Conn) {
 		w.mu.Unlock()
 	})
 	if err != nil {
-		if shown && w.o.Code == nil {
+		w.mu.Lock()
+		dead := shown && w.o.Code == nil && !w.hadOlder
+		w.mu.Unlock()
+		if dead {
 			w.end(Result{Err: ErrGone}, nil) // no device can be taken now
 		}
 		w.drop(conn)
@@ -288,8 +299,12 @@ func (w *Waiter) serveOlder(s *Session, conn net.Conn) {
 	// Another device that has not shown its key yet may be the same
 	// stranger's, who shows only the one that fits.
 	if w.ended || w.hadOlder || w.hidden > 0 {
+		dead := w.o.Code == nil && !w.hadOlder
 		w.hadOlder, w.turned = true, true
 		w.mu.Unlock()
+		if dead {
+			w.end(Result{Err: ErrBusy}, nil) // no device can be taken now
+		}
 		w.drop(conn)
 		return
 	}

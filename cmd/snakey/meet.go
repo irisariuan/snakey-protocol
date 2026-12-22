@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"time"
 
@@ -41,13 +40,12 @@ func meetCmd(args []string) error {
 		slog.Warn("serving any room: anyone who finds this address can use it for their own; -room limits it to yours")
 	}
 	if *stun != "" {
-		c, err := net.ListenPacket("udp", *stun)
+		s, err := krait.ListenSTUN(*stun)
 		if err != nil {
 			return err
 		}
-		defer c.Close()
-		go krait.ServeSTUN(c.(*net.UDPConn))
-		slog.Info("STUN server listening", "udp", c.LocalAddr())
+		defer s.Close()
+		slog.Info("STUN server listening", "udp", *stun)
 	}
 	hs := &http.Server{
 		Addr:              *listen,

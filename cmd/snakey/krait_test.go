@@ -101,6 +101,16 @@ func TestInviteCarriesKrait(t *testing.T) {
 	}
 }
 
+// Krait added by hand to a server whose endpoints file has an order.
+func TestKraitAddedLater(t *testing.T) {
+	c := serverConfig{MambaKey: loadServer(t, kraitOnlyServer(t)).MambaKey, Krait: &kraitServerConfig{Meet: "https://m"}}
+	for _, x := range [][2][]string{{{"mamba", "quic"}, {"mamba", "krait", "quic"}}, {{"ws"}, {"krait", "ws"}}, {nil, nil}} {
+		if got := newInvite(&c, "pin", endpoints{Order: x[0]}).Endpoints.Order; !slices.Equal(got, x[1]) {
+			t.Errorf("order %v became %v, want %v", x[0], got, x[1])
+		}
+	}
+}
+
 // A device set up from an invite line (its key made on the device).
 func TestClientSetupWithKraitInvite(t *testing.T) {
 	dir := kraitOnlyServer(t)

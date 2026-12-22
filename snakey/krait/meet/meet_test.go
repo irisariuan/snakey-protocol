@@ -173,3 +173,28 @@ func TestSilentServer(t *testing.T) {
 		t.Errorf("no answer: %d", code)
 	}
 }
+
+// A server that says no frees the device's place at once.
+func TestRefusal(t *testing.T) {
+	u := base(t)
+	s := secret(9)
+	ws, _ := attend(t, u, s, s.Room())
+	go func() {
+		for {
+			_, b, err := ws.Read(context.Background())
+			if err != nil {
+				return
+			}
+			ws.Write(context.Background(), websocket.MessageBinary, b[:IDSize])
+		}
+	}()
+	start := time.Now()
+	for range maxWaiting + 5 {
+		if code, _ := post(t, u+"/v1/"+s.Room(), []byte("x")); code != 403 {
+			t.Fatalf("refused, but %d", code)
+		}
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("took %v", d)
+	}
+}

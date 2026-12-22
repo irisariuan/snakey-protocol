@@ -93,6 +93,7 @@ export class Room extends DurableObject {
 		clearTimeout(timer); // a running timer would keep the object awake
 		this.waiting.delete(id);
 		if (!answer) return text(this.current() ? 504 : 404, "no answer");
+		if (answer.byteLength === 0) return text(403, "the server says no");
 		return new Response(answer, {
 			headers: { "Content-Type": "application/octet-stream", "Cache-Control": "no-store" },
 		});
@@ -113,6 +114,10 @@ export class Room extends DurableObject {
 			// Closed already.
 		}
 		if (!this.current()) for (const resolve of this.waiting.values()) resolve();
+	}
+
+	webSocketError(ws) {
+		this.webSocketClose(ws);
 	}
 }
 

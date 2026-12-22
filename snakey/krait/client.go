@@ -107,7 +107,7 @@ func dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 			s.c.WriteToUDPAddrPort(b, to)
 		}
 	}
-	nets := localNets(nil)
+	nets := localNets(nil, d.Control)
 	seen := a.ask(ctx, out.stunAddrs(ctx, stun, socks[0].v4, len(socks) > 1 || !socks[0].v4), send)
 	var port4, port6 uint16
 	for _, s := range socks {

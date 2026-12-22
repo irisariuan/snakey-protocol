@@ -44,6 +44,9 @@ type offer struct {
 	Candidates []netip.AddrPort `json:"c"`
 }
 
+// clock is replaced in a test.
+var clock = time.Now
+
 var errOffer = errors.New("a message that is not what it should be")
 
 func (o offer) pack() ([]byte, error) {
@@ -89,7 +92,7 @@ func sealOffer(me noise.DHKey, server mamba.Key, o offer) (*noise.HandshakeState
 	if err != nil {
 		return nil, nil, err
 	}
-	o.Version, o.Time = version, time.Now().UnixNano()
+	o.Version, o.Time = version, clock().UnixNano()
 	p, err := o.pack()
 	if err != nil {
 		return nil, nil, err

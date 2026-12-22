@@ -415,9 +415,9 @@ snakey client -config client.json
 - **Clocks.** The fast path's knock depends on the time. If a device's clock is
   more than about a minute off, the server stays silent and the device falls
   back or fails.
-- **Clocks and Krait.** A device whose clock was set back is refused by Krait
-  until the clock passes the time of its last connection, or the server
-  restarts.
+- **Clocks and Krait.** The server refuses a device whose clock is more than an
+  hour off. A device whose clock was set back is refused until the clock
+  passes the time of its last connection, or the server restarts.
 - **Packet size.** The tunnel carries packets up to 1280 bytes by default
   (`"mtu"`, the same value on both sides, at most 1372). The fast path needs a
   network path that carries UDP payloads of MTU + 80 bytes.

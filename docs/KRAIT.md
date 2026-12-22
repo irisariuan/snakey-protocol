@@ -82,6 +82,9 @@ is not:
 "krait": {"meet": "https://meet.example.com", "room": "…", "server_key": "…", "key": "…"}
 ```
 
+A device that already has a `transports` list needs `"krait"` added to it:
+an invite never adds to a list the device chose.
+
 The keys are the Mamba ones, and may be left out if there is a `mamba` block.
 Passes (`snakey pass`) do not carry Krait.
 
@@ -92,11 +95,23 @@ Passes (`snakey pass`) do not carry Krait.
 | Meeting point | the server's and the devices' public addresses, when they connect, the room's name | the messages, the devices' names or keys, the tunnel |
 | STUN server | that an address asked for itself | anything else |
 | Stranger who scans the server | nothing: no answer to anything not signed | |
-| Stranger who knows the room | that the server is online (404 or no answer) | its addresses |
+| Stranger who knows the room | whether the server is online | its addresses |
 
 The meeting point is not trusted: it can refuse to work, but it cannot read
 or change the messages, or stand in for either side. The server tells its
-addresses only to devices on its list.
+addresses only to devices on its list, and says no to everyone else.
+
+The room's name comes from the server's Mamba key, and a removed device still
+knows it. It cannot get in or learn anything new, but it can keep the
+meeting point busy with junk. A new `mamba_key` gives a new room (and new
+invites for all devices).
+
+A device on the list can make the server send some small signed test packets
+to addresses the device names, also inside the server's network; it sees none
+of what comes back unless it is there itself. And while a device connects, the
+addresses of the meeting point, the STUN servers and the server are reached
+outside the tunnel for a few seconds, by every program on the device, as the
+server's address is with the other protocols.
 
 ## Wire format
 
@@ -111,7 +126,7 @@ Mamba keys: message 1 holds the device's offer, message 2 the server's
 answer. The payload is a 2-byte length and JSON (`v`, `t`, ICE user name and
 password, `c` the addresses), filled up to a multiple of 256 bytes. `t` is
 the device's clock; the server takes no offer that is not newer than that
-device's last one.
+device's last one, or that is more than an hour off its own clock.
 
 **Checks.** STUN Binding requests with short-term credentials, as in ICE,
 from the very sockets that will carry the traffic. The device leads

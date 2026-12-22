@@ -124,7 +124,7 @@ wait_log() { # $1 = file, $2 = text, $3 = how many times, $4 = tenths of a secon
 }
 start_meet() {
 	: > meet.log
-	ip netns exec $W "$BIN" meet -listen 192.0.2.10:443 -cert meet.crt -key meet.key -stun 192.0.2.10:3478 -room "$ROOM" 2>> meet.log &
+	ip netns exec $W "$BIN" meet -listen 192.0.2.10:443 -cert meet.crt -key meet.key -stun :3478 -room "$ROOM" 2>> meet.log &
 	MPID=$!
 	PIDS="$PIDS $MPID"
 	wait_log meet.log "meeting point listening" 1 50 || fail "the meeting point did not start"

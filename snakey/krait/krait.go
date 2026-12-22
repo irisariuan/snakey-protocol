@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -113,7 +114,12 @@ func (o outside) client() *http.Client {
 	nd := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second, Control: o.control}
 	return &http.Client{
 		Transport: &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
+			Proxy: func(r *http.Request) (*url.URL, error) {
+				if r.URL.Scheme != "https" {
+					return nil, nil // near, and in clear text: straight there
+				}
+				return http.ProxyFromEnvironment(r)
+			},
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 				host, port, err := net.SplitHostPort(addr)
 				if err != nil {
@@ -150,10 +156,12 @@ func (o outside) client() *http.Client {
 
 // stunAddrs looks the STUN servers up, at most one address per server and
 // IP version. Servers that cannot be found are left out: without an
-// answer there are still the local addresses to try.
+// answer there are still the local addresses to try. All at once, as each
+// may wait for a resolver that is not there.
 func (o outside) stunAddrs(ctx context.Context, servers []string, v4, v6 bool) []netip.AddrPort {
-	var out []netip.AddrPort
-	for _, s := range servers {
+	found := make([][]netip.AddrPort, len(servers))
+	var wg sync.WaitGroup
+	for i, s := range servers {
 		host, port, err := net.SplitHostPort(s)
 		if err != nil {
 			continue
@@ -162,24 +170,27 @@ func (o outside) stunAddrs(ctx context.Context, servers []string, v4, v6 bool) [
 		if err != nil {
 			continue
 		}
-		ips, err := o.resolve(ctx, host)
-		if err != nil {
-			continue
-		}
-		had4, had6 := !v4, !v6
-		for _, ip := range ips {
-			had := &had6
-			if ip.Is4() {
-				had = &had4
+		wg.Go(func() {
+			ips, err := o.resolve(ctx, host)
+			if err != nil {
+				return
 			}
-			if *had || o.guard(ip) != nil {
-				continue
+			had4, had6 := !v4, !v6
+			for _, ip := range ips {
+				had := &had6
+				if ip.Is4() {
+					had = &had4
+				}
+				if *had || o.guard(ip) != nil {
+					continue
+				}
+				*had = true
+				found[i] = append(found[i], netip.AddrPortFrom(ip, uint16(pn)))
 			}
-			*had = true
-			out = append(out, netip.AddrPortFrom(ip, uint16(pn)))
-		}
+		})
 	}
-	return out
+	wg.Wait()
+	return slices.Concat(found...)
 }
 
 // CheckSTUN checks a STUN server's address.
@@ -205,6 +216,15 @@ func stunOrDefault(s []string) ([]string, error) {
 	return s, nil
 }
 
+// withoutURL takes the URL, which names the room, out of an HTTP error.
+func withoutURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
+}
+
 // exchange sends a client's message to the room and returns the answer.
 func exchange(ctx context.Context, hc *http.Client, room string, msg []byte) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, room, strings.NewReader(string(msg)))
@@ -214,20 +234,17 @@ func exchange(ctx context.Context, hc *http.Client, room string, msg []byte) ([]
 	req.Header.Set("Content-Type", "application/octet-stream")
 	rsp, err := hc.Do(req)
 	if err != nil {
-		// Without the URL, which names the room.
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			err = ue.Err
-		}
-		return nil, fmt.Errorf("meeting point: %w", err)
+		return nil, fmt.Errorf("meeting point: %w", withoutURL(err))
 	}
 	defer rsp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(rsp.Body, meet.MaxMessage+1))
 	switch {
 	case rsp.StatusCode == http.StatusNotFound:
 		return nil, errors.New("the server is not at the meeting point: it is off, offline, or uses another one")
+	case rsp.StatusCode == http.StatusForbidden:
+		return nil, errors.New("the server said no: it does not know this device, one of the two clocks is wrong, or it is busy")
 	case rsp.StatusCode == http.StatusGatewayTimeout:
-		return nil, errors.New("the server did not answer at the meeting point: it does not know this device, or lost its connection")
+		return nil, errors.New("the server did not answer at the meeting point: it may have lost its connection")
 	case rsp.StatusCode != http.StatusOK:
 		return nil, fmt.Errorf("the meeting point answered %d", rsp.StatusCode)
 	case err != nil:

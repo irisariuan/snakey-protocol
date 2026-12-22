@@ -12,8 +12,10 @@
 //	                       is the response body.
 //
 // On the WebSocket every message is binary: 8 bytes naming the exchange,
-// then the message. The server answers with the same 8 bytes in front.
+// then the message. The server answers with the same 8 bytes in front; with
+// nothing behind them, it says no.
 //
+//	403  the server says no
 //	404  nobody waits in the room     413  the message is too long
 //	429  too many devices at once     504  the server did not answer
 //
@@ -262,6 +264,10 @@ func (s *server) guest(w http.ResponseWriter, r *http.Request, room string) {
 	}
 	select {
 	case b := <-got:
+		if len(b) == 0 {
+			http.Error(w, "the server says no", http.StatusForbidden)
+			return
+		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Write(b)

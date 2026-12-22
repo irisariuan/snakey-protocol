@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -53,7 +54,9 @@ func newCreds() creds {
 }
 
 func (c creds) ok() bool {
-	return len(c.Ufrag) >= 4 && len(c.Ufrag) <= 256 && len(c.Pwd) >= 22 && len(c.Pwd) <= 256
+	// Shorter than ICE allows: the other side's name goes into every
+	// check, and must not be a way to send text of its choice anywhere.
+	return len(c.Ufrag) >= 4 && len(c.Ufrag) <= 32 && len(c.Pwd) >= 22 && len(c.Pwd) <= 64
 }
 
 // checker runs the checks of one attempt on one side.
@@ -126,6 +129,19 @@ func rank(a netip.Addr) int {
 		return 1
 	}
 	return 0
+}
+
+// owns reports whether a message can belong to this attempt, at little
+// cost. handle decides.
+func (c *checker) owns(m stunMsg, from netip.AddrPort) bool {
+	if m.typ == bindingRequest {
+		return m.username == c.me.Ufrag+":"+c.peer.Ufrag
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.ContainsFunc(c.pairs, func(p *pair) bool {
+		return p.to == from && slices.Contains(p.sent[:min(p.n, len(p.sent))], m.id)
+	})
 }
 
 // handle takes a STUN message from the network and reports whether it
@@ -351,7 +367,8 @@ func public(a netip.Addr) bool {
 // localNets returns this machine's addresses with their networks, without
 // loopback and link-local ones and without those in skip (the tunnel's
 // own: a path inside the tunnel would carry the tunnel through itself).
-func localNets(skip []netip.Addr) []netip.Prefix {
+// control is for the sockets it may open, as net.ListenConfig.Control.
+func localNets(skip []netip.Addr, control func(string, string, syscall.RawConn) error) []netip.Prefix {
 	var out []netip.Prefix
 	add := func(p netip.Prefix) {
 		a := p.Addr()
@@ -372,12 +389,15 @@ func localNets(skip []netip.Addr) []netip.Prefix {
 	}
 	// Android refuses apps the list of interfaces. The address the
 	// system would send from is the one that matters most; connecting a
-	// UDP socket shows it without sending anything.
+	// UDP socket shows it without sending anything. Through control, which
+	// keeps the socket out of the app's own VPN: inside it, the answer
+	// would be the tunnel's address.
+	nd := net.Dialer{Control: control}
 	for _, probe := range []struct {
 		to   string
 		bits int
 	}{{"192.0.2.1:9", 24}, {"[2001:db8::1]:9", 64}} {
-		c, err := net.Dial("udp", probe.to)
+		c, err := nd.Dial("udp", probe.to)
 		if err != nil {
 			continue
 		}
@@ -407,8 +427,19 @@ func usable(nets []netip.Prefix, skip []netip.Addr) func(netip.AddrPort) bool {
 		if !a.IsGlobalUnicast() && !(allowLoopback && a.IsLoopback()) {
 			return false
 		}
-		return slices.ContainsFunc(nets, func(n netip.Prefix) bool { return n.Contains(a) })
+		return slices.ContainsFunc(nets, func(n netip.Prefix) bool { return n.Contains(a) && a != broadcast(n) })
 	}
+}
+
+// broadcast is the address of n that means every machine on it. IPv6 has
+// none.
+func broadcast(n netip.Prefix) netip.Addr {
+	if !n.Addr().Is4() || n.Bits() > 30 {
+		return netip.Addr{}
+	}
+	b := n.Addr().As4()
+	binary.BigEndian.PutUint32(b[:], binary.BigEndian.Uint32(b[:])|(1<<(32-n.Bits())-1))
+	return netip.AddrFrom4(b)
 }
 
 // candidates lists where the sockets at ports can be reached: the local

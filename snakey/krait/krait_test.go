@@ -26,13 +26,12 @@ func init() { allowLoopback = true }
 
 // stunServer answers Binding requests like a public STUN server.
 func stunServer(t *testing.T) string {
-	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	s, err := ListenSTUN("127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { c.Close() })
-	go ServeSTUN(c)
-	return c.LocalAddr().String()
+	t.Cleanup(func() { s.Close() })
+	return s.Addr().String()
 }
 
 type rig struct {
@@ -241,6 +240,90 @@ func TestServerAway(t *testing.T) {
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Error("a missing server took too long to notice")
+	}
+}
+
+// A device that offers again at once (an app restarting) must not cost the
+// server its place at the meeting point, nor must junk fill that up.
+func TestManyOffers(t *testing.T) {
+	r := newRig(t)
+	silent, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	r.srv.stunMu.Lock() // answers wait for this one for 1.5 s
+	r.srv.stun, r.srv.stunTime = []netip.AddrPort{silent.LocalAddr().(*net.UDPAddr).AddrPort()}, time.Now()
+	r.srv.stunMu.Unlock()
+	me, _ := dhKey(r.t.Key)
+	room, _ := roomURL(r.t.Meet, r.t.Room)
+	var wg sync.WaitGroup
+	for i := range 40 {
+		_, msg, err := sealOffer(me, r.t.ServerKey, offer{creds: newCreds()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i%2 == 1 {
+			msg = make([]byte, 300)
+		}
+		wg.Go(func() { exchange(t.Context(), http.DefaultClient, room, msg) })
+		time.Sleep(20 * time.Millisecond)
+		if !r.srv.Online() {
+			t.Fatalf("offline after %d offers", i+1)
+		}
+	}
+	wg.Wait()
+	if n := r.hits.Load(); n != 41 {
+		t.Errorf("%d requests at the meeting point, want 41: the server connected again", n)
+	}
+	s, err := Dial(t.Context(), r.t, dialer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	roundTrip(t, s, 1)
+}
+
+// With the resolver away, the names are waited for once, not one by one.
+func TestSlowLookups(t *testing.T) {
+	o := outside{resolve: func(context.Context, string) ([]netip.Addr, error) {
+		time.Sleep(100 * time.Millisecond)
+		return []netip.Addr{netip.MustParseAddr("192.0.2.1")}, nil
+	}, guard: func(netip.Addr) error { return nil }}
+	start := time.Now()
+	got := o.stunAddrs(t.Context(), []string{"a:1", "b:2", "c:3", "d:4", "e:5"}, true, true)
+	if len(got) != 5 || got[4].Port() != 5 || time.Since(start) > 350*time.Millisecond {
+		t.Errorf("%v after %v", got, time.Since(start))
+	}
+}
+
+func TestUsableEdges(t *testing.T) {
+	may := usable([]netip.Prefix{netip.MustParsePrefix("192.168.1.10/24")}, []netip.Addr{netip.MustParseAddr("192.168.1.77")})
+	for a, want := range map[string]bool{
+		"192.168.1.20:5": true, "8.8.8.8:5": true, "192.168.1.255:5": false, "192.168.1.77:5": false,
+		"192.168.2.1:5": false, "255.255.255.255:5": false, "224.0.0.1:5": false, "0.0.0.0:5": false, "8.8.8.8:0": false,
+	} {
+		if may(netip.MustParseAddrPort(a)) != want {
+			t.Errorf("%s: %v", a, !want)
+		}
+	}
+}
+
+// A device whose clock is far off is told no, so an offer recorded long
+// ago is worth nothing after a restart either.
+func TestOldOffer(t *testing.T) {
+	r := newRig(t)
+	me, _ := dhKey(r.t.Key)
+	now := time.Now
+	defer func() { clock = now }()
+	clock = func() time.Time { return now().Add(-2 * clockOff) }
+	_, msg, err := sealOffer(me, r.t.ServerKey, offer{creds: newCreds()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room, _ := roomURL(r.t.Meet, r.t.Room)
+	if _, err := exchange(t.Context(), http.DefaultClient, room, msg); err == nil || !strings.Contains(err.Error(), "said no") {
+		t.Fatalf("an offer from two hours ago: %v", err)
 	}
 }
 

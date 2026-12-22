@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -44,10 +45,21 @@ type Config struct {
 }
 
 const (
-	// checksFor is how long a server goes on checking after an offer.
+	// checksFor is how long a server goes on checking after its answer.
 	checksFor = 8 * time.Second
-	// maxOffers is how many offers are worked on at once.
+	// answerIn is how long making and sending an answer may take.
+	answerIn = 8 * time.Second
+	// maxOffers is how many offers are answered at once, maxChecks how
+	// many devices are checked at once.
 	maxOffers = 16
+	maxChecks = 256
+	// clockOff is how far a device's clock may be from the server's. It
+	// bounds how old a recorded offer can be after a restart, when the
+	// server no longer knows which it has seen; and how long a device
+	// whose clock was ahead stays locked out.
+	clockOff = time.Hour
+	// stunKeep is how long the STUN servers' addresses are kept.
+	stunKeep = 5 * time.Minute
 	// pingEvery keeps the connection to the meeting point open, and
 	// notices when it is gone.
 	pingEvery = 30 * time.Second
@@ -72,6 +84,10 @@ type Server struct {
 	wg     sync.WaitGroup
 	slots  chan struct{}
 
+	stunMu   sync.Mutex
+	stun     []netip.AddrPort
+	stunTime time.Time
+
 	mu sync.Mutex
 	// checks holds each device's running attempt, lastTime the time of
 	// its newest offer.
@@ -80,7 +96,10 @@ type Server struct {
 }
 
 type attempt struct {
+	key    mamba.Key
+	theirs []netip.AddrPort // the device's addresses
 	c      *checker
+	ctx    context.Context
 	cancel context.CancelFunc
 }
 
@@ -162,20 +181,17 @@ func (s *Server) stray(pkt []byte, from netip.AddrPort, reply func([]byte)) bool
 	if !ok || s.ask.handle(m, from) {
 		return true
 	}
+	var c *checker
 	s.mu.Lock()
-	var all [maxOffers]*checker
-	n := 0
 	for _, a := range s.checks {
-		if n < len(all) {
-			all[n] = a.c
-			n++
+		if a.c.owns(m, from) {
+			c = a.c
+			break
 		}
 	}
 	s.mu.Unlock()
-	for _, c := range all[:n] {
-		if c.handle(m, from, reply) {
-			break
-		}
+	if c != nil {
+		c.handle(m, from, reply)
 	}
 	return true // STUN is never Mamba; strangers get no answer
 }
@@ -224,7 +240,7 @@ func (s *Server) attend(ctx context.Context, hc *http.Client) error {
 		if rsp != nil {
 			return fmt.Errorf("the meeting point answered %d", rsp.StatusCode)
 		}
-		return err
+		return withoutURL(err)
 	}
 	// Attempts already answered go on if this connection breaks.
 	server := ctx
@@ -234,6 +250,7 @@ func (s *Server) attend(ctx context.Context, hc *http.Client) error {
 	ws.SetReadLimit(meet.IDSize + meet.MaxMessage)
 	s.online.Store(true)
 	s.ep.Logger().Info("krait: waiting at the meeting point")
+	go s.stunServers(ctx) // so that the first device need not wait for it
 	go func() {
 		t := time.NewTicker(pingEvery)
 		defer t.Stop()
@@ -260,65 +277,48 @@ func (s *Server) attend(ctx context.Context, hc *http.Client) error {
 		if typ != websocket.MessageBinary || len(b) < meet.IDSize {
 			continue
 		}
+		// Every message gets an answer, if only an empty one ("no"):
+		// one left open would hold a place at the meeting point, of
+		// which there are few, and anyone may send one.
+		say := func(answer []byte) error {
+			// With a limit of its own: a write cut short closes the
+			// connection, for all devices.
+			wctx, cancel := context.WithTimeout(server, 10*time.Second)
+			defer cancel()
+			return ws.Write(wctx, websocket.MessageBinary, append(b[:meet.IDSize:meet.IDSize], answer...))
+		}
 		select {
 		case s.slots <- struct{}{}:
 		default:
-			continue // busy: the device tries again
+			say(nil)
+			continue
 		}
 		s.wg.Go(func() {
-			defer func() { <-s.slots }()
-			s.answer(server, ws, b[:meet.IDSize], b[meet.IDSize:])
+			at := s.answer(server, b[meet.IDSize:], say)
+			<-s.slots
+			if at != nil {
+				s.check(at)
+			}
 		})
 	}
 }
 
-// answer handles one offer: it answers with the server's addresses and
-// checks the device's, which opens the way for the device.
-func (s *Server) answer(ctx context.Context, ws *websocket.Conn, id, msg []byte) {
-	hs, key, theirs, err := openOffer(s.me, msg)
-	if err != nil {
-		return // not from a device: say nothing
-	}
-	dev, ok := s.cfg.Device(key)
-	if !ok {
-		return
-	}
-	p, ok := s.ep.Params(dev)
-	if !ok {
-		return
-	}
-	// Not a path inside the tunnel itself.
-	skip := append([]netip.Addr{}, s.ep.Gateways...)
-	for _, a := range p.Addresses {
-		skip = append(skip, a.Addr().Unmap())
-	}
-	nets := localNets(skip)
-	mine := newCreds()
-	c := newChecker(mine, theirs.creds, false, func(b []byte, to netip.AddrPort) { s.ms.WriteTo(b, to) }, usable(nets, skip))
-	ctx, cancel := context.WithTimeout(ctx, checksFor)
-	defer cancel()
-	at := &attempt{c, cancel}
-
-	s.mu.Lock()
-	if theirs.Time <= s.lastTime[key] {
-		s.mu.Unlock()
-		return // a copy of an old offer
-	}
-	s.lastTime[key] = theirs.Time
-	if old := s.checks[key]; old != nil {
-		old.cancel()
-	}
-	s.checks[key] = at
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		if s.checks[key] == at {
-			delete(s.checks, key)
+// stunServers returns the STUN servers' addresses. They are looked up only
+// now and then, so that a slow resolver does not hold up every device.
+func (s *Server) stunServers(ctx context.Context) []netip.AddrPort {
+	s.stunMu.Lock()
+	defer s.stunMu.Unlock()
+	if len(s.stun) == 0 || time.Since(s.stunTime) > stunKeep {
+		port4, port6 := s.ports()
+		if got := s.out.stunAddrs(ctx, s.cfg.STUN, port4 != 0, port6 != 0); len(got) > 0 {
+			s.stun, s.stunTime = got, time.Now()
 		}
-		s.mu.Unlock()
-	}()
+	}
+	return s.stun
+}
 
-	var port4, port6 uint16
+// ports are the server's UDP ports, 0 for an IP version it does not have.
+func (s *Server) ports() (port4, port6 uint16) {
 	for _, a := range s.ms.Addrs() {
 		if a.Addr().Is4() {
 			port4 = a.Port()
@@ -326,17 +326,102 @@ func (s *Server) answer(ctx context.Context, ws *websocket.Conn, id, msg []byte)
 			port6 = a.Port()
 		}
 	}
-	seen := s.ask.ask(ctx, s.out.stunAddrs(ctx, s.cfg.STUN, port4 != 0, port6 != 0), c.send)
-	out, err := sealAnswer(hs, offer{creds: mine, Candidates: candidates(nets, port4, port6, seen)})
+	return port4, port6
+}
+
+// reachable is nets, without those the server does not listen on.
+func (s *Server) reachable(nets []netip.Prefix) []netip.Prefix {
+	addrs := s.ms.Addrs()
+	return slices.DeleteFunc(slices.Clone(nets), func(n netip.Prefix) bool {
+		return !slices.ContainsFunc(addrs, func(a netip.AddrPort) bool {
+			return a.Addr() == n.Addr() || a.Addr().IsUnspecified() && a.Addr().Is4() == n.Addr().Is4()
+		})
+	})
+}
+
+// answer handles one offer: it answers with the server's addresses. The
+// attempt it returns is to be checked, which opens the way for the device;
+// nil if the offer was refused.
+func (s *Server) answer(server context.Context, msg []byte, say func([]byte) error) *attempt {
+	hs, key, theirs, err := openOffer(s.me, msg)
 	if err != nil {
-		return
+		say(nil) // not from a device
+		return nil
 	}
-	if err := ws.Write(ctx, websocket.MessageBinary, append(id[:len(id):len(id)], out...)); err != nil {
-		return
+	var p tunnel.Params
+	dev, ok := s.cfg.Device(key)
+	if ok {
+		p, ok = s.ep.Params(dev)
+	}
+	if off := time.Since(time.Unix(0, theirs.Time)); ok && off.Abs() > clockOff {
+		s.ep.Logger().Warn("krait: refused a device whose clock is wrong, or a copy of an old message", "device", dev.Name, "off", off.Round(time.Minute))
+		ok = false
+	}
+	if !ok {
+		say(nil)
+		return nil
+	}
+	// Not a path inside the tunnel itself.
+	skip := append([]netip.Addr{}, s.ep.Gateways...)
+	for _, a := range p.Addresses {
+		skip = append(skip, a.Addr().Unmap())
+	}
+	nets := localNets(skip, s.cfg.Control)
+	mine := newCreds()
+	at := &attempt{key: key, theirs: theirs.Candidates,
+		c: newChecker(mine, theirs.creds, false, func(b []byte, to netip.AddrPort) { s.ms.WriteTo(b, to) }, usable(nets, skip))}
+	at.ctx, at.cancel = context.WithCancel(server)
+
+	s.mu.Lock()
+	old := s.checks[key]
+	if theirs.Time <= s.lastTime[key] || old == nil && len(s.checks) >= maxChecks {
+		s.mu.Unlock()
+		at.cancel()
+		say(nil) // a copy of an old offer, or too many at once
+		return nil
+	}
+	s.lastTime[key] = theirs.Time
+	if old != nil {
+		old.cancel()
+	}
+	s.checks[key] = at
+	s.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(at.ctx, answerIn)
+	defer cancel()
+	port4, port6 := s.ports()
+	seen := s.ask.ask(ctx, s.stunServers(ctx), at.c.send)
+	out, err := sealAnswer(hs, offer{creds: mine, Candidates: candidates(s.reachable(nets), port4, port6, seen)})
+	if err != nil || ctx.Err() != nil {
+		say(nil) // the device made a newer offer, most likely
+		s.drop(at)
+		return nil
+	}
+	if err := say(out); err != nil {
+		s.drop(at)
+		return nil
 	}
 	s.ep.Logger().Debug("krait: a device is looking for a path", "device", dev.Name, "addresses", len(theirs.Candidates))
-	for _, ap := range theirs.Candidates {
-		c.add(ap, false)
+	return at
+}
+
+// check runs an attempt's checks.
+func (s *Server) check(at *attempt) {
+	defer s.drop(at)
+	ctx, cancel := context.WithTimeout(at.ctx, checksFor)
+	defer cancel()
+	for _, ap := range at.theirs {
+		at.c.add(ap, false)
 	}
-	c.run(ctx)
+	at.c.run(ctx)
+}
+
+// drop ends an attempt.
+func (s *Server) drop(at *attempt) {
+	at.cancel()
+	s.mu.Lock()
+	if s.checks[at.key] == at {
+		delete(s.checks, at.key)
+	}
+	s.mu.Unlock()
 }

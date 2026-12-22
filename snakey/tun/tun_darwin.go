@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -90,11 +91,22 @@ func (d *Device) Configure(s Settings) error {
 			return fail(err)
 		}
 	}
+	// macOS adds IPv6 routes only to an interface that has an IPv6
+	// address ("Network is unreachable" otherwise); a link-local one will
+	// do, and nobody is reached or reachable by it. It stays: the ones
+	// macOS makes next to a session's address do too.
+	is6 := func(p netip.Prefix) bool { return p.Addr().Is6() }
+	if !d.linkLocal && slices.ContainsFunc(routes, is6) && !slices.ContainsFunc(s.Addresses, is6) {
+		if err := run("ifconfig", d.name, "inet6", "fe80::1%"+d.name, "prefixlen", "64", "alias"); err != nil {
+			return fail(err)
+		}
+		d.linkLocal = true
+	}
 	for _, r := range routes {
 		if slices.Contains(d.routes, r) {
 			continue
 		}
-		if err := run("route", "-n", "add", family(r.Addr()), "-net", r.String(), "-interface", d.name); err != nil {
+		if err := addRoute(family(r.Addr()), "-net", r.String(), "-interface", d.name); err != nil {
 			return fail(err)
 		}
 		addedRoutes = append(addedRoutes, r)
@@ -167,6 +179,42 @@ func (d *Device) Configure(s Settings) error {
 		d.Protect(s.Keep)
 	}
 	return nil
+}
+
+// addRoute runs "route add" and says when the system refused the route:
+// route itself ends with 0 all the same. One that is there already, of
+// another program's, is left as it is.
+func addRoute(args ...string) error {
+	args = append([]string{"-n", "add"}, args...)
+	cmd, cancel := Command("route", args...)
+	defer cancel()
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		if why := routeRefused(string(out)); why != "" && why != "File exists" {
+			err = errors.New(why)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("route %s: %w", strings.Join(args, " "), err)
+	}
+	return nil
+}
+
+// routeRefused is the reason in the output of a route command that was
+// refused, else "". It prints "add net DEST: gateway GW" and, when
+// refused, ": REASON" after that (Apple's network_cmds, route.c newroute).
+func routeRefused(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.HasPrefix(line, "add ") {
+			continue
+		}
+		if _, rest, ok := strings.Cut(line, ": gateway "); ok {
+			if _, why, ok := strings.Cut(rest, ": "); ok {
+				return strings.TrimSpace(why)
+			}
+		}
+	}
+	return ""
 }
 
 // pin adds a host route for a through the route the system uses for it

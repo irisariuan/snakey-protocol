@@ -45,6 +45,9 @@ type Device struct {
 	pins    map[netip.Addr]pinRoute // the routes it added for servers
 	closed  bool                    // set by Close, under pmu
 	cleanup map[string]func()
+	// linkLocal: the interface was given an IPv6 link-local address of
+	// its own to hold IPv6 routes (macOS). Only Configure uses it.
+	linkLocal bool
 
 	// What Configure applied last, so the next call can change it in
 	// place: new routes are added before old ones are removed, and the

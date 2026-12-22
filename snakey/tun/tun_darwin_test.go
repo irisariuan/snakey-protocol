@@ -397,6 +397,20 @@ func TestDarwinUnpinnedServerExactRoute(t *testing.T) {
 	}
 }
 
+func TestRouteRefused(t *testing.T) {
+	for out, want := range map[string]string{
+		"add net 2001:db8::/32: gateway utun4\n": "",
+		"add net 0.0.0.0: gateway utun4\n":       "",
+		"route: writing to routing socket: Network is unreachable\nadd net 2001:db8::/32: gateway utun4: Network is unreachable\n": "Network is unreachable",
+		"route: writing to routing socket: File exists\nadd net 10.0.0.0: gateway utun4: File exists\n":                            "File exists",
+		"add host 2001:db8::1: gateway fe80::1%en0\n":                                                                              "",
+	} {
+		if got := routeRefused(out); got != want {
+			t.Errorf("%q: %q, want %q", out, got, want)
+		}
+	}
+}
+
 // TestDarwinBlocksIPv6 checks that an interface with no IPv6 address, also
 // one too small for IPv6 (MTU below 1280), takes a blocked IPv6 prefix.
 // Documentation ranges only.

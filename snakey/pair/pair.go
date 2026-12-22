@@ -1,8 +1,10 @@
 // Package pair lets a device and a snakey server meet without copying
-// codes: the two make a throwaway key together, each screen shows the same
-// 7 icons, the person checks they match and confirms on both sides, and
-// then the device's public keys and the server's invite cross over the
-// link that the icons proved.
+// codes: the server shows 7 icons, the person enters them on the device,
+// and then the device's public keys and the server's invite cross over the
+// link that the icons proved (enter.go). With a side too old for that,
+// both screens show the same 7 icons instead, and the person checks they
+// match and confirms on both; the rest of this comment is about the link
+// and that comparison.
 //
 // The key agreement follows the hash-commitment design of ZRTP (RFC 6189
 // section 4.4.1.1) and Matrix's SAS verification: the device commits to its
@@ -24,6 +26,12 @@
 // big-endian length and a ChaCha20-Poly1305 box (nonce = message counter)
 // of a JSON Message.
 //
+// X25519 ignores the top bit of a public key (RFC 7748 section 5), and
+// programs that only compare icons always send it as 0. A side that can
+// do more sets it in its key: that is how two sides find out, without a
+// new version that older programs would refuse. The bit is part of what
+// commit and th cover, so changing it on the way changes the icons.
+//
 // That is a Tunnel pairing. A Control pairing, which lets a device manage
 // a computer instead, is the same with "SNKC" for "SNKP" and
 // "snake-control-v1" for "snakey-pair-v1", so neither side can be led
@@ -43,7 +51,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
+	"time"
+	"unicode"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -51,8 +62,11 @@ import (
 // Port is the TCP port a server listens on while it waits for a device.
 const Port = 7445
 
-// IconCount is how many icons each side shows.
+// IconCount is how many icons a side shows, or the person enters.
 const IconCount = 7
+
+// Icons are icon numbers (0-63), in order.
+type Icons = [IconCount]int
 
 const maxFrame = 16 << 10
 
@@ -82,10 +96,15 @@ var ErrMismatch = errors.New("pair: the device's key does not match its commitme
 // Session is one pairing link after the key agreement. Icons are what both
 // screens show; Send and Recv carry Messages over the link.
 type Session struct {
-	// Icons are the 7 icon numbers (0-63) to show, in order.
-	Icons [IconCount]int
+	// Icons are the 7 icon numbers (0-63) to show, in order, when the
+	// person compares them (Entering is false).
+	Icons Icons
+	// Entering says that both sides can do without comparing: the person
+	// enters the server's icons on the device (Enter, Code.Check).
+	Entering bool
 
 	conn       net.Conn
+	th         []byte // the hash of the key agreement's messages
 	send, recv cipherState
 	sendMu     sync.Mutex
 	recvMu     sync.Mutex
@@ -125,12 +144,29 @@ func (k *Kind) checkMagic(b []byte, wrong string) error {
 }
 
 // Dial is the device side of a pairing of kind k (see Dial).
-func (k *Kind) Dial(conn net.Conn) (*Session, error) {
+func (k *Kind) Dial(conn net.Conn) (*Session, error) { return k.dial(conn, false) }
+
+// DialEnter is Dial for a device on which the person can enter the
+// server's icons; the session's Entering says whether the server can too.
+func (k *Kind) DialEnter(conn net.Conn) (*Session, error) { return k.dial(conn, true) }
+
+// enterBit is the top bit of an X25519 public key's last byte.
+const enterBit = 0x80
+
+func publicKey(priv *ecdh.PrivateKey, enter bool) []byte {
+	b := priv.PublicKey().Bytes()
+	if enter {
+		b[31] |= enterBit
+	}
+	return b
+}
+
+func (k *Kind) dial(conn net.Conn, enter bool) (*Session, error) {
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, err
 	}
-	devicePub := priv.PublicKey().Bytes()
+	devicePub := publicKey(priv, enter)
 	commit := k.commitment(devicePub)
 	if _, err := conn.Write(append(k.magic[:len(k.magic):len(k.magic)], commit...)); err != nil {
 		return nil, err
@@ -150,7 +186,16 @@ func (k *Kind) Dial(conn net.Conn) (*Session, error) {
 }
 
 // Accept is the server side of a pairing of kind k (see Accept).
-func (k *Kind) Accept(conn net.Conn) (*Session, error) {
+func (k *Kind) Accept(conn net.Conn) (*Session, error) { return k.accept(conn, false, nil) }
+
+// AcceptEnter is Accept for a server that shows icons to enter; the
+// session's Entering says whether the device can take them.
+func (k *Kind) AcceptEnter(conn net.Conn) (*Session, error) { return k.accept(conn, true, nil) }
+
+// accept calls showing just before it sends the server's key. From then
+// on the device can work out the icons to compare, before it has shown its
+// own key: one that leaves there has had a guess at them.
+func (k *Kind) accept(conn net.Conn, enter bool, showing func()) (*Session, error) {
 	buf := make([]byte, len(k.magic)+32)
 	if _, err := io.ReadFull(conn, buf); err != nil {
 		return nil, fmt.Errorf("pair: no hello from the device: %w", err)
@@ -167,7 +212,10 @@ func (k *Kind) Accept(conn net.Conn) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	serverPub := priv.PublicKey().Bytes()
+	serverPub := publicKey(priv, enter)
+	if showing != nil {
+		showing()
+	}
 	if _, err := conn.Write(append(k.magic[:len(k.magic):len(k.magic)], serverPub...)); err != nil {
 		return nil, err
 	}
@@ -201,11 +249,17 @@ func (k *Kind) finish(conn net.Conn, priv *ecdh.PrivateKey, peer, commit, server
 	th.Write(commit)
 	th.Write(serverPub)
 	th.Write(devicePub)
-	okm, err := hkdf.Key(sha256.New, shared, th.Sum(nil), k.label, 6+32+32)
+	sum := th.Sum(nil)
+	okm, err := hkdf.Key(sha256.New, shared, sum, k.label, 6+32+32)
 	if err != nil {
 		return nil, err
 	}
-	s := &Session{Icons: IconsFrom(okm[:6]), conn: conn}
+	s := &Session{
+		Icons:    IconsFrom(okm[:6]),
+		Entering: serverPub[31]&enterBit != 0 && devicePub[31]&enterBit != 0,
+		conn:     conn,
+		th:       sum,
+	}
 	toServer, toDevice := okm[6:38], okm[38:70]
 	if server {
 		s.send.box, s.recv.box = mustAEAD(toDevice), mustAEAD(toServer)
@@ -225,12 +279,12 @@ func mustAEAD(key []byte) cipher {
 
 // IconsFrom turns 6 bytes into 7 icon numbers: the first 42 bits, 6 bits
 // each, most significant first (as Matrix does for its emoji).
-func IconsFrom(b []byte) [IconCount]int {
+func IconsFrom(b []byte) Icons {
 	var v uint64
 	for _, c := range b[:6] {
 		v = v<<8 | uint64(c)
 	}
-	var out [IconCount]int
+	var out Icons
 	for i := range out {
 		out[i] = int(v>>(48-6*(i+1))) & 63
 	}
@@ -282,13 +336,38 @@ func (s *Session) Recv() (Message, error) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return m, fmt.Errorf("pair: bad message: %w", err)
 	}
+	m.Error, m.Name = plain(m.Error), plain(m.Name)
 	return m, nil
 }
+
+// plain makes the other side's words safe to show: one short line without
+// control or formatting characters (terminal escapes, bidi overrides).
+func plain(s string) string {
+	n := 0
+	return strings.Map(func(r rune) rune {
+		if n++; n > 200 || !unicode.IsPrint(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// LocalAddr is this side's address on the link.
+func (s *Session) LocalAddr() net.Addr { return s.conn.LocalAddr() }
 
 // Close closes the link.
 func (s *Session) Close() error { return s.conn.Close() }
 
-// Message is what crosses the link once the icons are shown.
+// SetDeadline is the link's net.Conn SetDeadline.
+func (s *Session) SetDeadline(t time.Time) error { return s.conn.SetDeadline(t) }
+
+// Message is what crosses the link.
+//
+// When the person enters the icons, Entry messages come first (enter.go).
+// Once they are proven, the device sends Match with its Device, and the
+// server answers with Match and the Invite, or NoMatch.
+//
+// When the person compares them:
 //
 // The device sends Match (with its Device) once the person confirms on the
 // device, or NoMatch. The server sends Match with the Invite once the
@@ -306,12 +385,15 @@ type Message struct {
 	Name string `json:"name,omitempty"`
 	// Error says why a side gave up (with Type NoMatch).
 	Error string `json:"error,omitempty"`
+	// Proof is a step of proving the entered icons (with Type Entry).
+	Proof []byte `json:"proof,omitempty"`
 }
 
 // Message types.
 const (
 	Match   = "match"
 	NoMatch = "nomatch"
+	Entry   = "entry"
 )
 
 // Device is a device's public side: what a snakey-device: code holds.

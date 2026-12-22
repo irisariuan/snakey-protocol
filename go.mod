@@ -3,6 +3,7 @@ module github.com/irisariuan/snakey-protocol
 go 1.26.12
 
 require (
+	filippo.io/nistec v0.0.4
 	github.com/coder/websocket v1.8.16
 	github.com/dunglas/httpsfv v1.1.1
 	github.com/flynn/noise v1.1.0

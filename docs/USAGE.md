@@ -97,7 +97,7 @@ start `snakey server` from the system's own init scripts. Windows has no build
 The wizards ask a few questions and write everything described in the rest of
 this page.
 
-### Pairing by matching icons
+### Pairing by icons
 
 The easiest way to add a device: nothing to copy.
 
@@ -105,24 +105,40 @@ The easiest way to add a device: nothing to copy.
  server                                  device
  ──────                                  ──────
  snakey device pair                      snakey setup client
-   waits up to 10 min,                     (name, then press Enter)
-   listed on the local network ◀──────── picks the server from the list,
-   (or type its address / scan             or types its address
+   shows 7 icons, for example              (name, then press Enter)
+   Key · Router · Globe · Fork ·
+   Bell · Anchor · Pulse
+   waits up to 10 min,                   picks the server from the list,
+   listed on the local network ◀──────── or types its address
+   (or type its address / scan
     its QR code)
-        both screens show the same 7 icons, for example
-        Key · Router · Globe · Fork · Bell · Anchor · Pulse
- "same icons?" y                         "same icons?" y
-   → device added                          → client.json, ready to connect
+                                         types the 7 icons, in order
+   → device added                        → client.json, ready to connect
 ```
 
-How it stays safe: the two sides make a one-time key together, and the device
-locks in its half before it sees the server's (a hash commitment, as in ZRTP,
-RFC 6189 section 4.4.1.1, and Matrix's emoji verification). Someone in between
-gets one blind guess: it shows the same icons on both screens 1 time in 2^42
-(7 icons out of 64), and otherwise the icons differ. Say n on either side if
-they differ: nothing is added and nothing secret is sent. Nothing secret
-crosses before the person says y on that side: the device sends its public
-keys after its y, the server sends the invite after its y and the device's.
+Nothing to confirm on the server: the right icons are the proof. Names can be
+cut short (`rout`), in any case, with spaces or commas between them.
+
+How it stays safe: the two sides make a one-time key together and then prove
+to each other that they know the same icons, without sending them (SPAKE2,
+RFC 9382, tied to that key). Someone who does not see the server's screen, on
+the network or in between, can only guess: 7 icons out of 64 are right 1 time
+in 2^42 (about 4.4 trillion). A wrong entry ends the server's wait, typing
+mistakes included; run `snakey device pair` again and it shows new icons. The
+device checks the server in the same way. So if you typed the icons right and
+they are still refused, someone may be in between: pair on a network you trust.
+
+**With an older version on one side** the two compare icons, as they did
+before. The device then shows 7 icons of its own and says that the server has
+an older version. On the server, an older device never takes over: the server
+says that one connected and from where, and asks whether to compare icons with
+it. Answer n if you did not expect it. After a y on both sides that the icons
+are the same, the device is added. These icons come from the one-time key, to
+which the device commits before it sees the server's half (as in ZRTP, RFC
+6189 section 4.4.1.1, and Matrix's emoji verification), so someone in between
+gets one blind guess here too. For that a wait takes one older device, and none
+after a connection that broke off halfway; the server says so when it turns one
+away.
 
 The nearby list uses multicast DNS (service `_snakey-pair._tcp`, as Bonjour
 does); the server waits on TCP port 7445. From away, that port must reach the

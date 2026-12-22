@@ -316,9 +316,9 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 	var mambaPriv *mamba.Key
 	w.say("")
 	w.say("The easiest way: run  snakey device pair  on the server (or open \"Pair a device\"")
-	w.say("on the router page), then press Enter here and check both show the same icons.")
+	w.say("on the router page), then press Enter here and type the icons it shows.")
 	w.say("Other ways: paste the server's invite (snakey device invite), or type manual.")
-	raw, err := w.askValid("Press Enter to match icons, or paste the invite", "", func(s string) error {
+	raw, err := w.askValid("Press Enter to pair by icons, or paste the invite", "", func(s string) error {
 		if s == "" || strings.EqualFold(s, "manual") {
 			return nil
 		}

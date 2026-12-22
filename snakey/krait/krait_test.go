@@ -31,20 +31,7 @@ func stunServer(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.Close() })
-	go func() {
-		buf := make([]byte, 1500)
-		for {
-			n, from, err := c.ReadFromUDPAddrPort(buf)
-			if err != nil {
-				return
-			}
-			if m, ok := parseSTUN(buf[:n]); ok && m.typ == bindingRequest {
-				b := newSTUN(bindingSuccess, m.id)
-				b.addAddr(from)
-				c.WriteToUDPAddrPort(b.finish(""), from)
-			}
-		}
-	}()
+	go ServeSTUN(c)
 	return c.LocalAddr().String()
 }
 

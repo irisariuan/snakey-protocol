@@ -40,10 +40,10 @@ var DefaultSTUN = []string{"stun.cloudflare.com:3478"}
 func CheckMeet(s string) error {
 	u, err := url.Parse(s)
 	if err != nil {
-		return fmt.Errorf("krait: bad meeting point URL: %w", err)
+		return fmt.Errorf("bad meeting point URL: %w", err)
 	}
 	if u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("krait: the meeting point is a URL like https://meet.example.com")
+		return errors.New("the meeting point is a URL like https://meet.example.com")
 	}
 	switch u.Scheme {
 	case "https":
@@ -54,7 +54,7 @@ func CheckMeet(s string) error {
 			return nil
 		}
 	}
-	return errors.New("krait: the meeting point's URL must start with https://")
+	return errors.New("the meeting point's URL must start with https://")
 }
 
 // roomURL is the address of a room at a meeting point.
@@ -63,7 +63,7 @@ func roomURL(base, room string) (string, error) {
 		return "", err
 	}
 	if !meet.ValidRoom(room) {
-		return "", errors.New("krait: bad room name")
+		return "", errors.New("bad room name")
 	}
 	return strings.TrimRight(base, "/") + "/v1/" + room, nil
 }
@@ -190,7 +190,7 @@ func CheckSTUN(s string) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("krait: a STUN server is host:port, not %q", s)
+	return fmt.Errorf("a STUN server is host:port, not %q", s)
 }
 
 func stunOrDefault(s []string) ([]string, error) {

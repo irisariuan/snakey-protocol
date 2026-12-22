@@ -107,7 +107,7 @@ func usage() {
   snakey keygen -name NAME [-dir DIR]
   snakey knockkey
   snakey mambakey
-  snakey meet [-listen ADDR] [-cert FILE -key FILE] [-room ROOM]…   Krait's meeting point
+  snakey meet [-listen ADDR] [-cert FILE -key FILE] [-stun ADDR] [-room ROOM]…   Krait's meeting point
   snakey server -config FILE
   snakey client -config FILE
   snakey pass issue|client ...   short-lived access for another device (snakey pass help)

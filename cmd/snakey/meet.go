@@ -6,9 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"time"
 
+	"github.com/irisariuan/snakey-protocol/snakey/krait"
 	"github.com/irisariuan/snakey-protocol/snakey/krait/meet"
 )
 
@@ -19,6 +21,7 @@ func meetCmd(args []string) error {
 	listen := fs.String("listen", "127.0.0.1:8080", "TCP address to listen on")
 	cert := fs.String("cert", "", "TLS certificate file, for the name devices use")
 	key := fs.String("key", "", "TLS key file")
+	stun := fs.String("stun", "", "also run a STUN server on this UDP address, e.g. :3478 (default: none; Krait then asks Cloudflare's)")
 	var rooms []string
 	fs.Func("room", "serve only this room (a server prints its room when it starts); may be given more than once", func(s string) error {
 		if !meet.ValidRoom(s) {
@@ -36,6 +39,15 @@ func meetCmd(args []string) error {
 	}
 	if len(rooms) == 0 {
 		slog.Warn("serving any room: anyone who finds this address can use it for their own; -room limits it to yours")
+	}
+	if *stun != "" {
+		c, err := net.ListenPacket("udp", *stun)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		go krait.ServeSTUN(c.(*net.UDPConn))
+		slog.Info("STUN server listening", "udp", c.LocalAddr())
 	}
 	hs := &http.Server{
 		Addr:              *listen,

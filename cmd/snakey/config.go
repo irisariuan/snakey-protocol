@@ -96,11 +96,11 @@ type kraitServerConfig struct {
 
 func (k *kraitServerConfig) check() error {
 	if err := krait.CheckMeet(k.Meet); err != nil {
-		return err
+		return fmt.Errorf("krait: %w", err)
 	}
 	for _, s := range k.STUN {
 		if err := krait.CheckSTUN(s); err != nil {
-			return err
+			return fmt.Errorf("krait: %w", err)
 		}
 	}
 	return nil
@@ -436,7 +436,7 @@ func (c *clientConfig) kraitTarget() (krait.Target, error) {
 		key = cmp.Or(key, c.Mamba.Key)
 	}
 	if err := krait.CheckMeet(t.Meet); err != nil {
-		return t, err
+		return t, fmt.Errorf("krait: %w", err)
 	}
 	var err error
 	if t.ServerKey, err = mamba.ParseKey(srv); err != nil {

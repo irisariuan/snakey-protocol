@@ -87,8 +87,16 @@ type attempt struct {
 // Listen starts a Krait server: it waits at the meeting point until Close,
 // connecting again whenever the connection breaks.
 func Listen(cfg Config, ep *tunnel.Endpoint) (*Server, error) {
+	s, err := listenServer(cfg, ep)
+	if err != nil {
+		return nil, fmt.Errorf("krait: %w", err)
+	}
+	return s, nil
+}
+
+func listenServer(cfg Config, ep *tunnel.Endpoint) (*Server, error) {
 	if cfg.Device == nil {
-		return nil, errors.New("krait: no device lookup")
+		return nil, errors.New("no device lookup")
 	}
 	me, err := dhKey(cfg.Key)
 	if err != nil {

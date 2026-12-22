@@ -44,7 +44,7 @@ type offer struct {
 	Candidates []netip.AddrPort `json:"c"`
 }
 
-var errOffer = errors.New("krait: a message that is not what it should be")
+var errOffer = errors.New("a message that is not what it should be")
 
 func (o offer) pack() ([]byte, error) {
 	b, err := json.Marshal(o)

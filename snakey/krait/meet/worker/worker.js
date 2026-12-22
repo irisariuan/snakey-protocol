@@ -29,7 +29,8 @@ export default {
 		const room = new URL(request.url).pathname.match(/\/v1\/([0-9a-f]{64})$/)?.[1];
 		// ROOMS lists the rooms that may be used, separated by commas or
 		// spaces. Empty: anyone who finds this address can use it for
-		// rooms of their own, on this account's quota.
+		// rooms of their own. A request for a room that is not listed
+		// ends here, but runs this Worker and counts as one all the same.
 		const only = (env.ROOMS ?? "").split(/[\s,]+/).filter(Boolean);
 		if (!room || (only.length > 0 && !only.includes(room))) return text(404, "not found");
 		if (request.method === "GET") {
@@ -43,7 +44,9 @@ export default {
 };
 
 export class Room extends DurableObject {
-	waiting = new Map(); // exchange ID in hex -> function that takes the answer
+	// Exchange ID in hex -> function that takes the answer, or null if the
+	// server that was asked is gone.
+	waiting = new Map();
 
 	async fetch(request) {
 		return request.method === "GET" ? this.host() : this.guest(request);
@@ -53,10 +56,16 @@ export class Room extends DurableObject {
 	// one is the same server from before it lost its connection.
 	host() {
 		for (const ws of this.ctx.getWebSockets()) ws.close(1008, "replaced");
+		this.gone();
 		const [theirs, ours] = Object.values(new WebSocketPair());
 		this.ctx.acceptWebSocket(ours);
 		ours.serializeAttachment(Date.now());
 		return new Response(null, { status: 101, webSocket: theirs });
+	}
+
+	// gone tells the waiting devices that no answer will come.
+	gone() {
+		for (const resolve of this.waiting.values()) resolve(null);
 	}
 
 	// current is the server's connection, if there is one.
@@ -87,12 +96,12 @@ export class Room extends DurableObject {
 			try {
 				ws.send(message);
 			} catch {
-				resolve();
+				resolve(null);
 			}
 		});
 		clearTimeout(timer); // a running timer would keep the object awake
 		this.waiting.delete(id);
-		if (!answer) return text(this.current() ? 504 : 404, "no answer");
+		if (!answer) return text(answer === null ? 404 : 504, "no answer");
 		if (answer.byteLength === 0) return text(403, "the server says no");
 		return new Response(answer, {
 			headers: { "Content-Type": "application/octet-stream", "Cache-Control": "no-store" },
@@ -113,7 +122,7 @@ export class Room extends DurableObject {
 		} catch {
 			// Closed already.
 		}
-		if (!this.current()) for (const resolve of this.waiting.values()) resolve();
+		if (!this.current()) this.gone();
 	}
 
 	webSocketError(ws) {

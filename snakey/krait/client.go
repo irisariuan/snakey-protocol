@@ -38,6 +38,13 @@ type Target struct {
 	// addresses, some shared with others (a CDN's), and a route for each
 	// would let every program reach them outside the tunnel.
 	Control func(network, address string, c syscall.RawConn) error
+	// Skip, if set, names addresses the server may offer that must not be
+	// tried on its word alone: Dialer.Guard opens a way around the tunnel
+	// to each address before it is tried, and one that programs use
+	// through the tunnel (a DNS server) may be another machine's here.
+	// Such an address is still used once the server's own signed checks
+	// arrive from it.
+	Skip func(netip.Addr) bool
 }
 
 // Hosts are the names Dial looks up: the meeting point and the STUN
@@ -60,6 +67,11 @@ func (t Target) Hosts() []string {
 // opening in the NATs is gone then (a network change, a restart), and only
 // another meeting makes a new one.
 const giveUp = 10 * time.Second
+
+// checkFor is how long the two sides look for a path once they know each
+// other's addresses. Checks go out every second or less, so where none got
+// through by then, none will.
+const checkFor = 5 * time.Second
 
 // Dial finds a path to the server and returns the session on it.
 func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, error) {
@@ -160,9 +172,13 @@ func dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 		check <- c
 	}
 	for _, ap := range theirs.Candidates {
-		c.add(ap, false)
+		if t.Skip == nil || !t.Skip(ap.Addr()) {
+			c.add(ap, false)
+		}
 	}
-	to, ok := c.run(ctx)
+	cctx, cancel := context.WithTimeout(ctx, checkFor)
+	defer cancel()
+	to, ok := c.run(cctx)
 	if !ok {
 		return nil, errors.New("no direct path to the server: a network in between lets no such connection through")
 	}

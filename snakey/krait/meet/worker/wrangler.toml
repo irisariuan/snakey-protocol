@@ -3,7 +3,9 @@ main = "worker.js"
 compatibility_date = "2026-12-01"
 
 # The rooms that may be used (a server prints its room when it starts).
-# Leave empty only to try it out: anyone could then use this account's quota.
+# Leave empty only to try it out: anyone could then use this address for
+# rooms of their own. With a list, a stranger's request is refused, but it
+# still counts towards the account's requests, as with any public Worker.
 [vars]
 ROOMS = ""
 

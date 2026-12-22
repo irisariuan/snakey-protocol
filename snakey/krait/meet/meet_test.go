@@ -144,6 +144,32 @@ func TestNewestServerCounts(t *testing.T) {
 	}
 }
 
+// A device that asked the older connection learns at once that no answer
+// comes, and can ask again.
+func TestReplacedWhileWaiting(t *testing.T) {
+	u := base(t)
+	s := secret(10)
+	old, _ := attend(t, u, s, s.Room())
+	code := make(chan int, 1)
+	go func() {
+		c, _ := post(t, u+"/v1/"+s.Room(), []byte("a"))
+		code <- c
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, _, err := old.Read(ctx); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	attend(t, u, s, s.Room())
+	if c := <-code; c != 404 {
+		t.Errorf("status %d", c)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("took %v", d)
+	}
+}
+
 func TestOnlyListedRooms(t *testing.T) {
 	u := base(t, secret(6).Room())
 	if _, code := attend(t, u, secret(7), secret(7).Room()); code != 404 {

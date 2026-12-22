@@ -92,7 +92,10 @@ type host struct {
 	ready   chan struct{}
 	mu      sync.Mutex
 	waiting map[[IDSize]byte]chan []byte
-	gone    chan struct{}
+	gone    chan struct{} // closed when its connection ended
+	// replaced is closed when a newer connection took the room. The old
+	// one may take seconds to end.
+	replaced chan struct{}
 }
 
 func (s *server) serve(w http.ResponseWriter, r *http.Request) {
@@ -131,11 +134,14 @@ func (s *server) host(w http.ResponseWriter, r *http.Request, room string) {
 	// In the room before the WebSocket is up: the server may tell devices
 	// that it is there as soon as it sees the answer, and of two
 	// connections the one that came last must win.
-	h := &host{ready: make(chan struct{}), waiting: map[[IDSize]byte]chan []byte{}, gone: make(chan struct{})}
+	h := &host{ready: make(chan struct{}), waiting: map[[IDSize]byte]chan []byte{}, gone: make(chan struct{}), replaced: make(chan struct{})}
 	s.mu.Lock()
 	old := s.rooms[room]
 	s.rooms[room] = h
 	s.mu.Unlock()
+	if old != nil {
+		close(old.replaced) // once: it has just left the room
+	}
 	defer func() {
 		close(h.gone)
 		s.mu.Lock()
@@ -230,6 +236,9 @@ func (s *server) guest(w http.ResponseWriter, r *http.Request, room string) {
 	case <-h.gone:
 		http.Error(w, "nobody here", http.StatusNotFound)
 		return
+	case <-h.replaced:
+		http.Error(w, "nobody here", http.StatusNotFound)
+		return
 	case <-r.Context().Done():
 		return
 	}
@@ -272,6 +281,8 @@ func (s *server) guest(w http.ResponseWriter, r *http.Request, room string) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Write(b)
 	case <-h.gone:
+		http.Error(w, "nobody here", http.StatusNotFound)
+	case <-h.replaced:
 		http.Error(w, "nobody here", http.StatusNotFound)
 	case <-ctx.Done():
 		http.Error(w, "no answer", http.StatusGatewayTimeout)

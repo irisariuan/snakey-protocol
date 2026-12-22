@@ -461,15 +461,13 @@ func client(args []string) error {
 	log := slog.Default()
 	d := &tunnel.Dialer{Identity: id, ServerPin: c.ServerPin, Shape: c.Shape.policy(), Log: log}
 
-	targets, err := c.targets(mtu)
-	if err != nil {
-		return err
-	}
-
 	ctx, stop := signalContext()
 	defer stop()
-	r := &clientRunner{cfg: c, targets: targets, dialer: d, log: log, configPath: *path, mtu: mtu,
+	r := &clientRunner{cfg: c, dialer: d, log: log, configPath: *path, mtu: mtu,
 		statePath: strings.TrimSuffix(*path, filepath.Ext(*path)) + ".state.json"}
+	if r.targets, err = r.targetsOf(&c); err != nil {
+		return err
+	}
 	defer r.close()
 	d.Protect = r.protect
 	d.Early = r.early
@@ -809,6 +807,22 @@ func (r *clientRunner) dropPins(keep netip.Addr) {
 	if dev != nil {
 		dev.DropPinsExcept(keep)
 	}
+}
+
+// targetsOf builds the config's transports for this client.
+func (r *clientRunner) targetsOf(c *clientConfig) ([]transport.Target, error) {
+	targets, err := c.targets(r.mtu)
+	for _, t := range targets {
+		if t.Krait != nil {
+			t.Krait.Skip = r.usedForDNS
+		}
+	}
+	return targets, err
+}
+
+// usedForDNS reports whether a is a DNS server in use through the tunnel.
+func (r *clientRunner) usedForDNS(a netip.Addr) bool {
+	return slices.ContainsFunc(r.dns.nowOrNil(), func(d netip.Addr) bool { return d.Unmap() == a.Unmap() })
 }
 
 // protect keeps a server address reachable outside the tunnel while the
@@ -1311,7 +1325,7 @@ func (r *clientRunner) takeInvite(line string) {
 	if !next.applyInvite(inv) {
 		return
 	}
-	targets, err := next.targets(r.mtu)
+	targets, err := r.targetsOf(&next)
 	if err != nil {
 		r.log.Warn("the server's new invite leaves this device no way in; keeping the config", "err", err)
 		return

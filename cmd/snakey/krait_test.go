@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -104,7 +105,7 @@ func TestInviteCarriesKrait(t *testing.T) {
 // Krait added by hand to a server whose endpoints file has an order.
 func TestKraitAddedLater(t *testing.T) {
 	c := serverConfig{MambaKey: loadServer(t, kraitOnlyServer(t)).MambaKey, Krait: &kraitServerConfig{Meet: "https://m"}}
-	for _, x := range [][2][]string{{{"mamba", "quic"}, {"mamba", "krait", "quic"}}, {{"ws"}, {"krait", "ws"}}, {nil, nil}} {
+	for _, x := range [][2][]string{{{"mamba", "quic"}, {"mamba", "krait", "quic"}}, {{"quic", "ws"}, {"krait", "quic", "ws"}}, {{"ws"}, {"ws"}}, {nil, nil}} {
 		if got := newInvite(&c, "pin", endpoints{Order: x[0]}).Endpoints.Order; !slices.Equal(got, x[1]) {
 			t.Errorf("order %v became %v, want %v", x[0], got, x[1])
 		}
@@ -182,6 +183,16 @@ func TestPartialInvite(t *testing.T) {
 	inv.KnockKey = "knock2"
 	if !cc.applyInvite(inv) || cc.QUIC.KnockKey != "knock2" {
 		t.Error("the new knock key was not taken")
+	}
+	// Neither Krait nor a Mamba key in it: both stay as they are.
+	bare := invite{Version: 1, ServerPin: "new", Endpoints: endpoints{Partial: true}}
+	before := *cc.Krait
+	if cc.applyInvite(bare) || cc.Mamba == nil || cc.Cobra == nil || cc.Krait == nil || !reflect.DeepEqual(*cc.Krait, before) {
+		t.Errorf("%+v", cc)
+	}
+	noMamba := &clientConfig{ServerPin: "old", Krait: &kraitClientConfig{Meet: "https://m", Room: "r", ServerKey: "theirs", Key: "mine"}}
+	if !noMamba.applyInvite(bare) || noMamba.Krait == nil || noMamba.Krait.ServerKey != "theirs" || noMamba.Krait.Meet != "https://m" {
+		t.Errorf("%+v", noMamba.Krait)
 	}
 	inv.Endpoints.Partial = false
 	if !cc.applyInvite(inv) || cc.QUIC != nil || cc.Mamba != nil || cc.Krait == nil || cc.Krait.Key != "mine" {

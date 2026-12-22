@@ -111,6 +111,12 @@ func (c *clientConfig) applyInvite(inv invite) bool {
 		if ep.CobraAddr == "" && c.Cobra != nil {
 			ep.CobraAddr = c.Cobra.Addr
 		}
+		if ep.KraitMeet == "" && c.Krait != nil {
+			ep.KraitMeet, ep.KraitRoom, ep.KraitSTUN = c.Krait.Meet, c.Krait.Room, c.Krait.STUN
+		}
+		if inv.MambaKey == "" {
+			inv.MambaKey = c.serverMambaKey()
+		}
 	}
 	if ep.QUICAddr != "" {
 		q := clientCopy(c.QUIC)
@@ -196,6 +202,20 @@ func (c *clientConfig) applyInvite(inv invite) bool {
 	}
 	after, _ := json.Marshal(c)
 	return string(before) != string(after)
+}
+
+// serverMambaKey is the server's Mamba key as the config knows it: in the
+// mamba block, or in cobra's or krait's without one.
+func (c *clientConfig) serverMambaKey() string {
+	switch {
+	case c.Mamba != nil:
+		return c.Mamba.ServerKey
+	case c.Cobra != nil && c.Cobra.ServerKey != "":
+		return c.Cobra.ServerKey
+	case c.Krait != nil:
+		return c.Krait.ServerKey
+	}
+	return ""
 }
 
 // clientCopy returns a copy of *p, or the zero value for nil.

@@ -243,8 +243,10 @@ func newInvite(c *serverConfig, serverPin string, ep endpoints) invite {
 			if c.Krait != nil {
 				i.Endpoints.KraitMeet, i.Endpoints.KraitRoom, i.Endpoints.KraitSTUN = c.Krait.Meet, krait.Room(k), c.Krait.STUN
 				// The endpoints file, written by the wizard, does not
-				// name Krait if it was added to the config later.
-				if o := i.Endpoints.Order; len(o) > 0 && !slices.Contains(o, "krait") {
+				// name Krait if it was added to the config later. An
+				// order of Boa alone is a choice to stay behind a CDN:
+				// Krait would show devices the server's address.
+				if o := i.Endpoints.Order; len(o) > 0 && !slices.Contains(o, "krait") && !slices.Equal(o, []string{"ws"}) {
 					i.Endpoints.Order = slices.Insert(slices.Clone(o), slices.Index(o, "mamba")+1, "krait")
 				}
 			}

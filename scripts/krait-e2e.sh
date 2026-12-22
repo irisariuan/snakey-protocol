@@ -30,7 +30,7 @@ cleanup() {
 	for p in $PIDS; do kill "$p" 2>/dev/null || true; done
 	sleep 0.3
 	for n in $ALL; do ip netns del $n 2>/dev/null || true; done
-	rm -rf "$WORK"
+	rm -rf "$WORK" "/etc/netns/$C"
 }
 trap cleanup EXIT
 
@@ -39,6 +39,10 @@ if [ -z "$BIN" ]; then
 	(cd "$ROOT" && go build -o "$BIN" ./cmd/snakey)
 fi
 
+# `ip netns exec` puts this over /etc/resolv.conf, so the client's DNS switch
+# stays off the machine's own file.
+mkdir -p "/etc/netns/$C"
+echo "nameserver 172.31.0.53" > "/etc/netns/$C/resolv.conf"
 for n in $ALL; do ip netns del $n 2>/dev/null || true; ip netns add $n; ip -n $n link set lo up; done
 
 # A switch in the server's home, for the server and the second client.
@@ -96,7 +100,7 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 	-subj /CN=meet -addext subjectAltName=IP:192.0.2.10 -keyout meet.key -out meet.crt 2>/dev/null
 export SSL_CERT_FILE="$WORK/meet.crt"
 
-server_config() { # $1 = routes
+server_config() { # $1 = routes, $2 = DNS server for the devices
 	cat > server.json <<EOF
 {
   "identity": {"cert": "server.crt", "key": "server.key"},
@@ -104,6 +108,7 @@ server_config() { # $1 = routes
   "krait": {"meet": "https://192.0.2.10", "stun": ["192.0.2.10:3478"]},
   "addresses": ["10.99.0.1/24"],
   "routes": [$1],
+  "dns": [$2],
   "devices": [{"name": "phone", "pin": "$CPIN", "mamba_key": "$(key phone public)", "addresses": ["10.99.0.2"]}]
 }
 EOF
@@ -147,7 +152,7 @@ stop() {
 }
 ping_home() { ip netns exec "$1" ping -c 2 -i 0.3 -W 2 -q 192.168.77.1 >/dev/null; }
 
-server_config '"10.99.0.0/24", "192.168.77.0/24"'
+server_config '"10.99.0.0/24", "192.168.77.0/24"' ""
 # The server names its room when it starts; the meeting point is not there yet.
 start_server
 wait_log server.log "Krait on" 1 50 || fail "the server did not start"
@@ -201,12 +206,16 @@ echo "   direct on the home network"
 
 echo "== all traffic through the tunnel, and the server restarts"
 stop $SPID
-server_config '"0.0.0.0/0"'
+# The server's own home address as DNS: in the client's network, which has
+# the same numbers, that address is another machine's.
+server_config '"0.0.0.0/0"' '"192.168.1.10"'
 start_server
 wait_log server.log "waiting at the meeting point" 1 200 || fail "the server did not find the meeting point"
 start_client $C
 wait_log client.log "tunnel up" 1 200 || fail "no tunnel"
 ping_home $C || fail "ping"
+home_dns() { grep -q "^nameserver 192.168.1.10$" "/etc/netns/$C/resolv.conf"; }
+wait_log client.log "system DNS switched" 1 30 && home_dns || fail "the server's DNS is not used"
 blocked() { ip -n $C route get "$1" 2>&1 | grep -Eq "dev snakey0|blackhole"; }
 blocked 192.0.2.99 || fail "other traffic goes around the tunnel"
 stop $SPID
@@ -220,6 +229,9 @@ done
 start_server
 wait_log client.log "tunnel up" 2 600 || fail "the client did not come back after the server's restart"
 ping_home $C || fail "ping after the server's restart"
+if grep -q "not using a DNS server" client.log || ! home_dns; then
+	fail "the DNS changed although nothing answered on that address"
+fi
 blocked 192.0.2.99 || fail "kill switch: traffic can leave after the reconnect"
 stop $CPID
 echo "   kill switch held; the client met the server again"

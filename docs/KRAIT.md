@@ -56,10 +56,12 @@ snakey meet -listen :443 -cert meet.crt -key meet.key -stun :3478 -room ROOM
 ```
 
 or behind a web server that does the TLS, with `-listen 127.0.0.1:8080`.
-`-stun` also runs a STUN server there, so that nobody else's is needed.
+A renewed certificate is taken up without a restart. `-stun` also runs a STUN server there, so that nobody else's is needed.
 
 The server's room is printed by `snakey setup server` and each time the
 server starts. A meeting point without a room list serves anyone's rooms.
+With one, strangers are refused; on Cloudflare a refused request still counts
+towards the account's daily requests, as for any public Worker.
 
 **Server** (`server.json`). Choose "Krait only" in `snakey setup server`, or
 add this next to the other protocols; `mamba_key` is needed, `mamba_listen`

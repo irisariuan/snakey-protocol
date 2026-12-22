@@ -173,6 +173,23 @@ func TestCarriesPackets(t *testing.T) {
 	}
 }
 
+// An address to be skipped is not tried, and not guarded, on the server's
+// word alone, but it is once the server's own checks come from it.
+func TestSkip(t *testing.T) {
+	r := newRig(t)
+	var asked atomic.Int64
+	r.t.Skip = func(netip.Addr) bool { asked.Add(1); return true }
+	s, err := Dial(t.Context(), r.t, dialer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if asked.Load() == 0 {
+		t.Error("Skip was not asked")
+	}
+	roundTrip(t, s, 1)
+}
+
 // Sockets bound by the target's own Control need no route: Protect stays
 // out of it.
 func TestOwnControl(t *testing.T) {

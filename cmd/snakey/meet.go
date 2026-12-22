@@ -2,11 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
+	"sync"
 	"time"
 
 	"github.com/irisariuan/snakey-protocol/snakey/krait"
@@ -55,6 +58,13 @@ func meetCmd(args []string) error {
 		IdleTimeout:       2 * time.Minute,
 		ErrorLog:          slog.NewLogLogger(slog.DiscardHandler, slog.LevelError),
 	}
+	if *cert != "" {
+		f := &certFile{cert: *cert, key: *key}
+		if _, err := f.get(nil); err != nil {
+			return err
+		}
+		hs.TLSConfig = &tls.Config{GetCertificate: f.get}
+	}
 	ctx, stop := signalContext()
 	defer stop()
 	go func() {
@@ -66,7 +76,7 @@ func meetCmd(args []string) error {
 	slog.Info("meeting point listening", "tcp", *listen, "tls", *cert != "", "rooms", len(rooms))
 	var err error
 	if *cert != "" {
-		err = hs.ListenAndServeTLS(*cert, *key)
+		err = hs.ListenAndServeTLS("", "")
 	} else {
 		err = hs.ListenAndServe()
 	}
@@ -74,4 +84,32 @@ func meetCmd(args []string) error {
 		return nil
 	}
 	return err
+}
+
+// certFile is a certificate that is read again when its file changes: one
+// from Let's Encrypt is renewed every few weeks, and servers wait at the
+// meeting point for longer.
+type certFile struct {
+	cert, key string
+
+	mu   sync.Mutex
+	when time.Time // the certificate file's time when it was read
+	now  *tls.Certificate
+}
+
+func (f *certFile) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st, err := os.Stat(f.cert)
+	if err == nil && (f.now == nil || !st.ModTime().Equal(f.when)) {
+		var c tls.Certificate
+		if c, err = tls.LoadX509KeyPair(f.cert, f.key); err == nil {
+			f.now, f.when = &c, st.ModTime()
+		}
+	}
+	if f.now == nil {
+		return nil, err
+	}
+	// Half renewed, or gone for a moment: the old one until it can be read.
+	return f.now, nil
 }

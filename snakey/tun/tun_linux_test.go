@@ -2,6 +2,7 @@ package tun
 
 import (
 	"net/netip"
+	"os"
 	"strings"
 	"testing"
 )
@@ -231,5 +232,80 @@ func TestLinuxUnpinnedServerExactRoute(t *testing.T) {
 	}
 	if _, dev, err := currentRoute(keep); err != nil || dev == d.Name() {
 		t.Fatalf("server not taken out of the tunnel by Protect: %s, %v", dev, err)
+	}
+}
+
+// TestLinuxBlockWithoutIPv6 checks that on an interface that cannot take
+// IPv6 a blocked prefix gets a blackhole route, and that it goes when it
+// is no longer blocked, not only at Close. Documentation ranges only.
+func TestLinuxBlockWithoutIPv6(t *testing.T) {
+	rootTest(t)
+	if !hasIPv6() {
+		t.Skip("this system has no IPv6")
+	}
+	d, err := Open("", 1400)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	ipv6 := func(off string) {
+		t.Helper()
+		if err := os.WriteFile("/proc/sys/net/ipv6/conf/"+d.Name()+"/disable_ipv6", []byte(off), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ipv6("1")
+	set := Settings{MTU: 1400, Addresses: []netip.Prefix{netip.MustParsePrefix("10.99.0.2/32")}}
+	blocked := set
+	blocked.Block = []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")}
+	route := func() string {
+		t.Helper()
+		out, err := output("ip", "-6", "route", "show", "exact", "2001:db8::/32")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	hole := func() bool { return strings.Contains(route(), "blackhole") }
+	for i := range 2 { // the second time changes nothing
+		if err := d.Configure(blocked); err != nil {
+			t.Fatal(err)
+		}
+		if !hole() {
+			t.Fatalf("not blocked after Configure %d", i+1)
+		}
+	}
+	// The interface takes IPv6 after all: its own route comes in the
+	// blackhole's place, and stays.
+	ipv6("0")
+	for range 2 {
+		if err := d.Configure(blocked); err != nil {
+			t.Fatal(err)
+		}
+		if r := route(); !strings.Contains(r, "dev "+d.Name()) || strings.Contains(r, "blackhole") {
+			t.Fatalf("the route is %q, want the interface's", r)
+		}
+	}
+	ipv6("1") // takes the interface's IPv6 routes away
+	if err := d.Configure(blocked); err != nil {
+		t.Fatal(err)
+	}
+	if !hole() {
+		t.Fatal("not blocked once the interface takes no IPv6 again")
+	}
+	if err := d.Configure(set); err != nil {
+		t.Fatal(err)
+	}
+	if hole() {
+		t.Fatal("still blocked after a Configure that blocks nothing")
+	}
+	if err := d.Configure(blocked); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if hole() {
+		t.Fatal("still blocked after Close")
 	}
 }

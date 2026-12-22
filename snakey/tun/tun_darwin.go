@@ -1,6 +1,7 @@
 package tun
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -11,6 +12,10 @@ import (
 )
 
 const defaultName = "utun"
+
+// dummy4 is the IPv4 dummy address (RFC 7600, in IANA's registry of
+// special addresses): no host has it.
+var dummy4 = netip.MustParsePrefix("192.0.0.8/32")
 
 // Configure applies the settings with ifconfig and route. It can be called
 // again with new settings: what is new is added first, what is no longer
@@ -23,6 +28,18 @@ func (d *Device) Configure(s Settings) error {
 	// The on-link routes of the addresses are appended below: never into
 	// the caller's array (cmd/snakey passes the session's Params.Routes).
 	s.Routes = slices.Clip(s.Routes)
+	// macOS adds routes only to an interface that has an address of their
+	// family ("Network is unreachable" otherwise). Where the settings
+	// have none, as before the first connection, IPv4 gets a stand-in
+	// that goes when a real address comes.
+	lacks := func(v4 bool) bool {
+		is := func(p netip.Prefix) bool { return p.Addr().Is4() == v4 }
+		return (slices.ContainsFunc(s.Routes, is) || slices.ContainsFunc(s.Block, is)) && !slices.ContainsFunc(s.Addresses, is)
+	}
+	lacks6 := lacks(false)
+	if lacks(true) {
+		s.Addresses = append(slices.Clip(s.Addresses), dummy4)
+	}
 	var addedAddrs, addedRoutes []netip.Prefix
 	// On a failure, what was added stays recorded: a retry must not add
 	// it again ("route add" refuses a route that exists) and the next
@@ -90,11 +107,19 @@ func (d *Device) Configure(s Settings) error {
 			return fail(err)
 		}
 	}
+	if lacks6 && !d.linkLocal {
+		// For IPv6 a link-local address does. It stays, as those macOS
+		// makes next to a session's address do.
+		if err := run("ifconfig", d.name, "inet6", "fe80::1%"+d.name, "prefixlen", "64", "alias"); err != nil {
+			return fail(err)
+		}
+		d.linkLocal = true
+	}
 	for _, r := range routes {
 		if slices.Contains(d.routes, r) {
 			continue
 		}
-		if err := run("route", "-n", "add", family(r.Addr()), "-net", r.String(), "-interface", d.name); err != nil {
+		if err := addRoute(family(r.Addr()), "-net", r.String(), "-interface", d.name); err != nil {
 			return fail(err)
 		}
 		addedRoutes = append(addedRoutes, r)
@@ -167,6 +192,42 @@ func (d *Device) Configure(s Settings) error {
 		d.Protect(s.Keep)
 	}
 	return nil
+}
+
+// addRoute runs "route add" and says when the system refused the route:
+// route itself ends with 0 all the same. One that is there already
+// (another program's) is no error: the traffic goes where that one says.
+func addRoute(args ...string) error {
+	args = append([]string{"-n", "add"}, args...)
+	cmd, cancel := Command("route", args...)
+	defer cancel()
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		if why := routeRefused(string(out)); why != "" && why != "File exists" {
+			err = errors.New(why)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("route %s: %w", strings.Join(args, " "), err)
+	}
+	return nil
+}
+
+// routeRefused is the reason in the output of a route command that was
+// refused, else "". It prints "add net DEST: gateway GW" and, when
+// refused, ": REASON" after that (Apple's network_cmds, route.c newroute).
+func routeRefused(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.HasPrefix(line, "add ") {
+			continue
+		}
+		if _, rest, ok := strings.Cut(line, ": gateway "); ok {
+			if _, why, ok := strings.Cut(rest, ": "); ok {
+				return strings.TrimSpace(why)
+			}
+		}
+	}
+	return ""
 }
 
 // pin adds a host route for a through the route the system uses for it
@@ -330,7 +391,7 @@ func (d *Device) DropPinsExcept(keep netip.Addr) {
 		if _, pinned := d.pins[r.Addr()]; pinned || r.Addr() == keep {
 			return false
 		}
-		if run("route", "-n", "add", family(r.Addr()), "-net", r.String(), "-interface", d.name) != nil {
+		if addRoute(family(r.Addr()), "-net", r.String(), "-interface", d.name) != nil {
 			return false
 		}
 		d.routes = append(d.routes, r)

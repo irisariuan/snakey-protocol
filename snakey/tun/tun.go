@@ -45,6 +45,9 @@ type Device struct {
 	pins    map[netip.Addr]pinRoute // the routes it added for servers
 	closed  bool                    // set by Close, under pmu
 	cleanup map[string]func()
+	// linkLocal: the interface was given an IPv6 link-local address of
+	// its own to hold IPv6 routes (macOS). Only Configure uses it.
+	linkLocal bool
 
 	// What Configure applied last, so the next call can change it in
 	// place: new routes are added before old ones are removed, and the
@@ -80,6 +83,19 @@ func (d *Device) addCleanup(key string, undo func()) {
 		d.cleanup = make(map[string]func())
 	}
 	d.cleanup[key] = undo
+}
+
+// undoExcept undoes and forgets what was recorded under the keys that
+// start with prefix, except keep's.
+func (d *Device) undoExcept(prefix string, keep []string) {
+	d.cmu.Lock()
+	defer d.cmu.Unlock()
+	for key, undo := range d.cleanup {
+		if strings.HasPrefix(key, prefix) && !slices.Contains(keep, key) {
+			undo()
+			delete(d.cleanup, key)
+		}
+	}
 }
 
 // keepTried records, when Configure fails part way, what it had already

@@ -11,6 +11,10 @@ import (
 
 const defaultName = "snakey0"
 
+// blackhole starts the cleanup keys of the routes that drop what the
+// interface cannot take.
+const blackhole = "blackhole "
+
 // hasIPv6 reports whether the kernel has IPv6 at all.
 func hasIPv6() bool {
 	_, err := os.Stat("/proc/sys/net/ipv6")
@@ -70,6 +74,7 @@ func (d *Device) Configure(s Settings) error {
 		}
 	}
 	blockOnly := splitDefault(s.Block)
+	var holes []string // blocked by a blackhole route now
 	// Held while the routes are written: a Protect running meanwhile
 	// for a dial must not have its new pin replaced by a tunnel route.
 	d.pmu.Lock()
@@ -88,13 +93,18 @@ func (d *Device) Configure(s Settings) error {
 			// traffic does the same job without the interface.
 			if err = run("ip", "route", "replace", "blackhole", r.String()); err == nil {
 				key := r.String()
-				d.addCleanup(key, func() { run("ip", "route", "del", "blackhole", key) })
+				d.addCleanup(blackhole+key, func() { run("ip", "route", "del", "blackhole", key) })
+				holes = append(holes, blackhole+key)
 				continue
 			}
 		}
 		if err != nil {
 			return fail(err)
 		}
+		// If a blackhole was there, this route has taken its place. Its
+		// undo would delete this one: for IPv6 the kernel does not look
+		// at a route's type (net/ipv6/route.c, ip6_route_del).
+		d.dropCleanup(blackhole + r.String())
 		applied = append(applied, r)
 	}
 	for _, old := range d.routes {
@@ -102,6 +112,7 @@ func (d *Device) Configure(s Settings) error {
 			run("ip", "route", "del", old.String(), "dev", d.name)
 		}
 	}
+	d.undoExcept(blackhole, holes)
 	for _, old := range d.addrs {
 		if !slices.Contains(s.Addresses, old) {
 			run("ip", "addr", "del", old.String(), "dev", d.name)

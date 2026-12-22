@@ -396,3 +396,97 @@ func TestDarwinUnpinnedServerExactRoute(t *testing.T) {
 		t.Fatalf("server sent into the tunnel: %+v", r)
 	}
 }
+
+func TestRouteRefused(t *testing.T) {
+	for out, want := range map[string]string{
+		"add net 2001:db8::/32: gateway utun4\n": "",
+		"add net 0.0.0.0: gateway utun4\n":       "",
+		"route: writing to routing socket: Network is unreachable\nadd net 2001:db8::/32: gateway utun4: Network is unreachable\n": "Network is unreachable",
+		"route: writing to routing socket: File exists\nadd net 10.0.0.0: gateway utun4: File exists\n":                            "File exists",
+		"add host 2001:db8::1: gateway fe80::1%en0\n":                                                                              "",
+	} {
+		if got := routeRefused(out); got != want {
+			t.Errorf("%q: %q, want %q", out, got, want)
+		}
+	}
+}
+
+// TestDarwinBlocksIPv6 checks that an interface with no IPv6 address, also
+// one too small for IPv6 (MTU below 1280), takes a blocked IPv6 prefix.
+// Documentation ranges only.
+func TestDarwinBlocksIPv6(t *testing.T) {
+	rootTest(t)
+	for _, mtu := range []int{1400, 1200} {
+		d, err := Open("", mtu)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		if err := d.Configure(Settings{
+			MTU:       mtu,
+			Addresses: []netip.Prefix{netip.MustParsePrefix("10.99.0.2/32")},
+			Block:     []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")},
+		}); err != nil {
+			t.Fatalf("MTU %d: %v", mtu, err)
+		}
+		out, err := output("route", "-n", "get", "-inet6", "2001:db8::1")
+		if err != nil || !strings.Contains(out, "interface: "+d.Name()) {
+			t.Fatalf("MTU %d: the blocked prefix goes elsewhere: %v\n%s", mtu, err, out)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestDarwinBlocksBeforeAddresses checks the first run's block, which has
+// no addresses yet, and that the session's address then takes the place of
+// the stand-in. Documentation ranges only.
+func TestDarwinBlocksBeforeAddresses(t *testing.T) {
+	rootTest(t)
+	d, err := Open("", 1280)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	blocks := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("2001:db8::/32")}
+	goesIn := func(fam, a string) {
+		t.Helper()
+		out, err := output("route", "-n", "get", fam, a)
+		if err != nil || !strings.Contains(out, "interface: "+d.Name()) {
+			t.Fatalf("%s goes elsewhere: %v\n%s", a, err, out)
+		}
+	}
+	check := func(want string) {
+		t.Helper()
+		goesIn("-inet", "198.51.100.9")
+		goesIn("-inet6", "2001:db8::9")
+		ifc, err := net.InterfaceByName(d.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, a := range addrs {
+			if p, err := netip.ParsePrefix(a.String()); err == nil && p.Addr().Is4() {
+				got = append(got, p.Addr().String())
+			}
+		}
+		if len(got) != 1 || got[0] != want {
+			t.Fatalf("IPv4 addresses %v, want %s", got, want)
+		}
+	}
+	for range 2 {
+		if err := d.Configure(Settings{MTU: 1280, Block: blocks}); err != nil {
+			t.Fatal(err)
+		}
+		check("192.0.0.8")
+	}
+	if err := d.Configure(Settings{MTU: 1280, Addresses: []netip.Prefix{netip.MustParsePrefix("10.99.0.2/32")}, Block: blocks}); err != nil {
+		t.Fatal(err)
+	}
+	check("10.99.0.2")
+}

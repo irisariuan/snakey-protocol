@@ -387,3 +387,31 @@ func TestApplyNewUnderlaySameRoutes(t *testing.T) {
 		t.Fatal("the same settings were applied again")
 	}
 }
+
+// IPv6 may not go around a tunnel that carries all IPv4, with the kill
+// switch or without it: what the server does not route is blocked.
+func TestFullTunnelTakesIPv6(t *testing.T) {
+	v6 := []netip.Prefix{all6}
+	for _, c := range []struct{ routes, block []netip.Prefix }{
+		{[]netip.Prefix{pfx("0.0.0.0/0")}, v6},
+		{[]netip.Prefix{pfx("0.0.0.0/1"), pfx("128.0.0.0/1")}, v6},
+		{[]netip.Prefix{pfx("0.0.0.0/0"), pfx("fd00::/64"), pfx("fd00:1::53/128")}, v6},
+		{[]netip.Prefix{pfx("0.0.0.0/0"), pfx("::/0")}, nil},
+		{[]netip.Prefix{pfx("0.0.0.0/0"), pfx("::/1"), pfx("8000::/1")}, nil},
+		{[]netip.Prefix{pfx("0.0.0.0/0"), pfx("::/1")}, []netip.Prefix{pfx("8000::/1")}},
+		{[]netip.Prefix{pfx("0.0.0.0/0"), pfx("8000::/1")}, []netip.Prefix{pfx("::/1")}},
+		{[]netip.Prefix{pfx("10.0.0.0/8")}, nil},
+		{[]netip.Prefix{pfx("0.0.0.0/1")}, nil},
+	} {
+		for _, off := range []bool{false, true} {
+			r := &clientRunner{cfg: clientConfig{NoKillSwitch: off}}
+			if set := r.settings(tunnel.Params{Routes: c.routes}, netip.Addr{}); !slices.Equal(set.Block, c.block) {
+				t.Errorf("routes %v, no_kill_switch %v: blocks %v, want %v", c.routes, off, set.Block, c.block)
+			}
+			r.cfg.NoRoutes = true
+			if set := r.settings(tunnel.Params{Routes: c.routes}, netip.Addr{}); len(set.Block) > 0 {
+				t.Errorf("no_routes blocks %v", set.Block)
+			}
+		}
+	}
+}

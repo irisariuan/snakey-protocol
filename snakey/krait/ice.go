@@ -34,6 +34,14 @@ const (
 	// after a check: doubling from the first to the second.
 	checkFirst = 100 * time.Millisecond
 	checkMost  = 800 * time.Millisecond
+	// checkAgain is the least time between two checks of one address. A
+	// check that arrives brings the next one forward, and each side's
+	// checks do that to the other: without a limit they speed each other
+	// up.
+	checkAgain = 50 * time.Millisecond
+	// maxSent is how many checks of an address may be answered: more than
+	// an attempt sends, so an answer counts however long the way is.
+	maxSent = 256
 	// settle is how long a client waits, after the first address
 	// answered, for a better one.
 	settle = 80 * time.Millisecond
@@ -77,11 +85,11 @@ type checker struct {
 type pair struct {
 	to    netip.AddrPort
 	rank  int
+	last  time.Time // of the latest check
 	next  time.Time
 	wait  time.Duration
-	sent  [4]txID // the latest checks
-	n     int
-	valid bool // it answered a check
+	sent  []txID // the latest checks
+	valid bool   // it answered a check
 }
 
 func newChecker(me, peer creds, client bool, send func([]byte, netip.AddrPort), may func(netip.AddrPort) bool) *checker {
@@ -106,7 +114,9 @@ func (c *checker) add(to netip.AddrPort, now bool) {
 			if now && !p.valid {
 				// The other side got through: ask again now, not
 				// when the timer says (a triggered check).
-				p.next, p.wait = time.Time{}, checkFirst
+				if t := p.last.Add(checkAgain); t.Before(p.next) {
+					p.next = t
+				}
 				c.nudge()
 			}
 			return
@@ -140,7 +150,7 @@ func (c *checker) owns(m stunMsg, from netip.AddrPort) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return slices.ContainsFunc(c.pairs, func(p *pair) bool {
-		return p.to == from && slices.Contains(p.sent[:min(p.n, len(p.sent))], m.id)
+		return p.to == from && slices.Contains(p.sent, m.id)
 	})
 }
 
@@ -163,7 +173,7 @@ func (c *checker) handle(m stunMsg, from netip.AddrPort, reply func([]byte)) boo
 		for _, p := range c.pairs {
 			// The answer must come from the address that was asked
 			// (RFC 8445 §7.2.5.2.1).
-			if p.to != from || !slices.Contains(p.sent[:min(p.n, len(p.sent))], m.id) {
+			if p.to != from || !slices.Contains(p.sent, m.id) {
 				continue
 			}
 			if m.signedWith(c.peer.Pwd) && !p.valid {
@@ -179,8 +189,10 @@ func (c *checker) handle(m stunMsg, from netip.AddrPort, reply func([]byte)) boo
 // check builds the next request for p. Call with mu held.
 func (c *checker) check(p *pair) []byte {
 	id := newTxID()
-	p.sent[p.n%len(p.sent)] = id
-	p.n++
+	if len(p.sent) >= maxSent {
+		p.sent = slices.Delete(p.sent, 0, maxSent/2)
+	}
+	p.sent = append(p.sent, id)
 	m := newSTUN(bindingRequest, id)
 	m.add(attrUsername, []byte(c.peer.Ufrag+":"+c.me.Ufrag))
 	// The priority a peer-reflexive candidate found by this check would
@@ -237,7 +249,7 @@ func (c *checker) run(ctx context.Context) (netip.AddrPort, bool) {
 				wait = min(wait, d)
 			} else {
 				pkt, to = c.check(due), due.to
-				due.next = now.Add(due.wait)
+				due.last, due.next = now, now.Add(due.wait)
 				due.wait = min(2*due.wait, checkMost)
 				wait = checkPace
 			}

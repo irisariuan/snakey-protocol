@@ -190,7 +190,7 @@ func tokenFor(c *clientConfig, is pass.Issued, mamba bool) pass.Token {
 		t.WSURL, t.PinOuter = c.WS.URL, c.WS.PinOuter
 	}
 	for _, n := range c.Transports {
-		if n := transportName(n); (n != "mamba" || t.MambaAddr != "") && (n != "cobra" || t.CobraAddr != "") {
+		if n := transportName(n); (n != "mamba" || t.MambaAddr != "") && (n != "cobra" || t.CobraAddr != "") && n != "krait" {
 			t.Order = append(t.Order, n)
 		}
 	}

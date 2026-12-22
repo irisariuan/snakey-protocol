@@ -2,6 +2,7 @@ package mamba
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -46,6 +47,16 @@ type Config struct {
 	// it to keep the sockets outside its own VPN routes (a socket mark
 	// or a bound interface), so answers reach the clients directly.
 	Control func(network, address string, c syscall.RawConn) error
+	// Transport is the name the sessions give as their Transport; empty
+	// means "mamba".
+	Transport string
+	// Stray, if set, is offered each datagram that is not data of a
+	// session at its address, before it is looked at as a handshake. It
+	// reports whether the datagram was for it. reply answers from the
+	// address and socket pkt came in on. pkt is only valid during the
+	// call, which is made on the goroutine that reads the socket. Krait
+	// finds the way to its clients with it (STUN on the same socket).
+	Stray func(pkt []byte, from netip.AddrPort, reply func([]byte)) bool
 }
 
 // Server is a listening Mamba server.
@@ -173,6 +184,30 @@ func listenUDP(addr string, control func(string, string, syscall.RawConn) error)
 		return nil, err
 	}
 	return conns, nil
+}
+
+// WriteTo sends a datagram that belongs to no session (see Config.Stray)
+// from the server's socket of that IP version.
+func (s *Server) WriteTo(pkt []byte, to netip.AddrPort) error {
+	for _, sock := range s.socks {
+		la, ok := sock.conn.LocalAddr().(*net.UDPAddr)
+		if ok && (la.IP.To4() != nil) == to.Addr().Unmap().Is4() {
+			return sock.write([][]byte{pkt}, to, local{})
+		}
+	}
+	return fmt.Errorf("mamba: no socket for %s", to.Addr())
+}
+
+// Addrs are the addresses of the server's sockets, one per IP version.
+func (s *Server) Addrs() []netip.AddrPort {
+	var out []netip.AddrPort
+	for _, sock := range s.socks {
+		if la, ok := sock.conn.LocalAddr().(*net.UDPAddr); ok {
+			ap := la.AddrPort()
+			out = append(out, netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
+		}
+	}
+	return out
 }
 
 // Addr is the address the server listens on.
@@ -303,6 +338,9 @@ func (s *Server) readLoop(sock *udpSock) {
 func (s *Server) slow(sock *udpSock, pkt []byte, from netip.AddrPort, dst local, known *serverSession, tried *keys) {
 	if known != nil && known.receive(pkt, tried) {
 		known.setLocal(dst)
+		return
+	}
+	if s.cfg.Stray != nil && s.cfg.Stray(pkt, from, func(b []byte) { sock.write([][]byte{b}, from, dst) }) {
 		return
 	}
 	if len(pkt) >= msg1Min {
@@ -681,11 +719,11 @@ func (s *Server) handshake(sock *udpSock, msg []byte, from netip.AddrPort, dst l
 		ss.deliver(early)
 	}
 	if fresh {
-		s.ep.Logger().Info("mamba session", "device", dev.Name, "from", from.String())
+		s.ep.Logger().Info(cmp.Or(s.cfg.Transport, "mamba")+" session", "device", dev.Name, "from", from.String())
 		go func() {
 			err := s.ep.Run(dev, ss)
 			ss.Close()
-			s.ep.Logger().Info("mamba session ended", "device", dev.Name, "err", err)
+			s.ep.Logger().Info(cmp.Or(s.cfg.Transport, "mamba")+" session ended", "device", dev.Name, "err", err)
 		}()
 	}
 }
@@ -1162,7 +1200,7 @@ func (ss *serverSession) WritePacket(b []byte) ([]byte, error) {
 }
 
 func (ss *serverSession) Params() tunnel.Params { return ss.params.Load() }
-func (ss *serverSession) Transport() string     { return "mamba" }
+func (ss *serverSession) Transport() string     { return cmp.Or(ss.srv.cfg.Transport, "mamba") }
 func (ss *serverSession) Peer() string          { return ss.dev.Name }
 func (ss *serverSession) Underlay() netip.Addr  { return ss.addr().Addr() }
 func (ss *serverSession) Close() error {

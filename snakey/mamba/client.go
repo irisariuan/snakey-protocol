@@ -83,6 +83,82 @@ type Target struct {
 	Passthrough bool
 }
 
+// Path is a way to a server that is already open: a UDP socket and the
+// address on it that the server answers at. A protocol that finds the way
+// to the server by itself (Krait) hands it to DialPath.
+type Path struct {
+	// Conn is an unconnected socket. The session owns it from the call
+	// to DialPath on, also when that fails.
+	Conn *net.UDPConn
+	// To is the server's address as seen from Conn.
+	To netip.AddrPort
+	// Transport is the session's Transport name.
+	Transport string
+	// Peer is the session's Peer name.
+	Peer string
+	// GiveUp, if not 0, ends the session once packets went unanswered
+	// for this long, instead of after DeadAfter. It is for a path that a
+	// new handshake cannot bring back once it is gone (a hole in a NAT),
+	// so the caller finds a new one sooner.
+	GiveUp time.Duration
+}
+
+// DialPath is Dial over a path that is already open. t.Addr is not used.
+func DialPath(ctx context.Context, p Path, t Target, d *tunnel.Dialer) (tunnel.Session, error) {
+	me, err := dhKey(t.Key)
+	if err != nil {
+		p.Conn.Close()
+		return nil, err
+	}
+	s := newClientSession(p.Conn, p.To, t, me, d)
+	s.transport, s.peer, s.giveUp = p.Transport, p.Peer, p.GiveUp
+	if err := s.connect(ctx, d); err != nil {
+		return nil, fmt.Errorf("%s: %w", p.Transport, err)
+	}
+	return s, nil
+}
+
+// newClientSession makes a session on conn, which is connected to the
+// server unless to is set. It has not spoken to the server yet.
+func newClientSession(conn *net.UDPConn, to netip.AddrPort, t Target, me noise.DHKey, d *tunnel.Dialer) *clientSession {
+	s := &clientSession{
+		conn:       conn,
+		sock:       newSock(conn, !to.IsValid(), !t.NoOffload),
+		to:         to,
+		server:     t.ServerKey,
+		me:         me,
+		myMac:      newMacKey(Key(me.Public)),
+		srvMac:     newMacKey(t.ServerKey),
+		shape:      d.Shape,
+		transport:  "mamba",
+		peer:       t.Addr,
+		rekey:      rekeyAfter,
+		unanswered: unansweredAfter,
+		under:      to.Addr(),
+		in:         make(chan *[]byte, queueLen),
+		done:       make(chan struct{}),
+	}
+	if t.Passthrough {
+		s.cls = passthru.New()
+	}
+	return s
+}
+
+// connect runs the handshake and starts the session. If it fails, the
+// socket is closed.
+func (s *clientSession) connect(ctx context.Context, d *tunnel.Dialer) error {
+	var early []byte
+	if d.Early != nil {
+		early = d.Early()
+	}
+	if err := s.handshake(ctx, early); err != nil {
+		s.conn.Close()
+		return err
+	}
+	s.start()
+	return nil
+}
+
 // Dial runs the handshake and returns the session. If d.Early is set, the
 // packet it returns rides in the handshake's first message, so it reaches
 // the server one round trip sooner.
@@ -115,37 +191,15 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 			lastErr = err
 			continue
 		}
-		s := &clientSession{
-			conn:       conn,
-			sock:       newSock(conn, true, !t.NoOffload),
-			server:     t.ServerKey,
-			me:         me,
-			myMac:      newMacKey(Key(me.Public)),
-			srvMac:     newMacKey(t.ServerKey),
-			shape:      d.Shape,
-			peer:       t.Addr,
-			rekey:      rekeyAfter,
-			unanswered: unansweredAfter,
-			under:      a,
-			in:         make(chan *[]byte, queueLen),
-			done:       make(chan struct{}),
-		}
-		if t.Passthrough {
-			s.cls = passthru.New()
-		}
-		var early []byte
-		if d.Early != nil {
-			early = d.Early()
-		}
-		if err := s.handshake(ctx, early); err != nil {
-			conn.Close()
+		s := newClientSession(conn, netip.AddrPort{}, t, me, d)
+		s.under = a
+		if err := s.connect(ctx, d); err != nil {
 			lastErr = err
 			if ctx.Err() != nil {
 				break
 			}
 			continue
 		}
-		s.start()
 		return s, nil
 	}
 	if lastErr == nil {
@@ -157,12 +211,14 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 type clientSession struct {
 	conn          *net.UDPConn
 	sock          *udpSock
-	slots         []rxSlot // owned by readLoop
+	to            netip.AddrPort // the server's address; zero: conn is connected to it
+	slots         []rxSlot       // owned by readLoop
 	server        Key
 	me            noise.DHKey
 	myMac, srvMac macKey
 	shape         shape.Policy
 	cls           *passthru.Classifier // nil unless passthrough is on
+	transport     string               // Transport()
 	peer          string
 	under         netip.Addr
 	params        tunnel.Live
@@ -181,6 +237,7 @@ type clientSession struct {
 	// the server, 0 while nothing is unanswered.
 	waitSince  atomic.Int64
 	unanswered time.Duration
+	giveUp     time.Duration // see Path.GiveUp; 0 for none
 
 	mu       sync.Mutex
 	pending  *noise.HandshakeState
@@ -238,6 +295,17 @@ func (s *clientSession) finish(hs *noise.HandshakeState, pkt []byte) (*keys, []b
 	return &keys{send: send.Cipher(), recv: recv.Cipher(), born: time.Now().UnixNano()}, payload, true
 }
 
+// raw sends one datagram that is not data (a message 1).
+func (s *clientSession) raw(msg []byte) error {
+	var err error
+	if s.to.IsValid() {
+		_, err = s.conn.WriteToUDPAddrPort(msg, s.to)
+	} else {
+		_, err = s.conn.Write(msg)
+	}
+	return err
+}
+
 // handshake brings the session up: message 1, retried with a fresh one
 // each second, until a message 2 answers it.
 func (s *clientSession) handshake(ctx context.Context, early []byte) error {
@@ -257,7 +325,7 @@ func (s *clientSession) handshake(ctx context.Context, early []byte) error {
 		if len(sent) > 2 {
 			sent = sent[1:]
 		}
-		if _, err := s.conn.Write(msg); err != nil {
+		if err := s.raw(msg); err != nil {
 			return err
 		}
 		deadline := time.Now().Add(retryAfter)
@@ -590,6 +658,10 @@ func (s *clientSession) timers() {
 			s.fail(errors.New("mamba: no answer from the server"))
 			return
 		}
+		if ws := s.waitSince.Load(); s.giveUp > 0 && ws != 0 && now.Sub(time.Unix(0, ws)) >= s.giveUp {
+			s.fail(errors.New(s.transport + ": the way to the server is gone"))
+			return
+		}
 		if now.Sub(time.Unix(0, s.lastSend.Load())) >= KeepaliveAfter {
 			s.send(nil)
 		}
@@ -608,7 +680,7 @@ func (s *clientSession) timers() {
 			s.mu.Lock()
 			s.pending, s.pendAt = hs, now
 			s.mu.Unlock()
-			s.conn.Write(msg)
+			s.raw(msg)
 		}
 	}
 }
@@ -627,7 +699,7 @@ func (s *clientSession) send(pt []byte) error {
 	}
 	bp := bufs.Get().(*[]byte)
 	*bp = k.sealSplit((*bp)[:0], n, pt, split)
-	err := s.sock.write([][]byte{*bp}, netip.AddrPort{}, local{})
+	err := s.sock.write([][]byte{*bp}, s.to, local{})
 	bufs.Put(bp)
 	s.sentAt(time.Now().UnixNano())
 	return err
@@ -659,7 +731,7 @@ func (s *clientSession) WritePackets(pkts [][]byte) error {
 	for i, bp := range outs {
 		wire[i] = *bp
 	}
-	err := s.sock.write(wire, netip.AddrPort{}, local{})
+	err := s.sock.write(wire, s.to, local{})
 	for _, bp := range outs {
 		bufs.Put(bp)
 	}
@@ -721,7 +793,7 @@ func (s *clientSession) writeErr(err error) error {
 }
 
 func (s *clientSession) Params() tunnel.Params { return s.params.Load() }
-func (s *clientSession) Transport() string     { return "mamba" }
+func (s *clientSession) Transport() string     { return s.transport }
 func (s *clientSession) Peer() string          { return s.peer }
 func (s *clientSession) Underlay() netip.Addr  { return s.under }
 func (s *clientSession) Close() error {
@@ -750,7 +822,7 @@ func (s *clientSession) control(msg []byte) {
 		n := atomic.AddUint64(&k.sendCtr, 1) - 1
 		bp := bufs.Get().(*[]byte)
 		*bp = k.seal((*bp)[:0], n, msg)
-		s.sock.write([][]byte{*bp}, netip.AddrPort{}, local{})
+		s.sock.write([][]byte{*bp}, s.to, local{})
 		bufs.Put(bp)
 	}
 }

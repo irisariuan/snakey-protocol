@@ -58,6 +58,13 @@ func (c *clientConfig) targets(mtu int) ([]transport.Target, error) {
 		}
 		byName["cobra"] = transport.Target{Cobra: &t}
 	}
+	if c.Krait != nil {
+		t, err := c.kraitTarget()
+		if err != nil {
+			return nil, err
+		}
+		byName["krait"] = transport.Target{Krait: &t}
+	}
 	order := c.Transports
 	if len(order) == 0 {
 		order = defaultOrder
@@ -71,7 +78,7 @@ func (c *clientConfig) targets(mtu int) ([]transport.Target, error) {
 		}
 	}
 	if len(targets) == 0 {
-		return nil, errors.New("no transport configured: set mamba, cobra, quic or ws")
+		return nil, errors.New("no transport configured: set mamba, krait, cobra, quic or ws")
 	}
 	return targets, nil
 }
@@ -79,13 +86,38 @@ func (c *clientConfig) targets(mtu int) ([]transport.Target, error) {
 // applyInvite brings the config's server details up to the invite: the
 // server's pin, and the address and keys of each protocol it offers.
 // Protocols it no longer offers are dropped, and new ones added where this
-// device can use them (Mamba and Cobra need this device's Mamba key, which
-// the server must already know). The device's own keys and choices stay.
+// device can use them (Mamba, Cobra and Krait need this device's Mamba key, which
+// the server must already know). A partial invite does not name every
+// protocol: those it leaves out stay, with the server's new keys. The
+// device's own keys and choices stay.
 // It reports whether anything changed.
 func (c *clientConfig) applyInvite(inv invite) bool {
 	before, _ := json.Marshal(c)
 	ep := inv.Endpoints
 	c.ServerPin = inv.ServerPin
+	if ep.Partial {
+		if ep.QUICAddr == "" && c.QUIC != nil {
+			ep.QUICAddr = c.QUIC.Addr
+			if inv.KnockKey == "" {
+				inv.KnockKey = c.QUIC.KnockKey
+			}
+		}
+		if ep.WSURL == "" && c.WS != nil {
+			ep.WSURL, ep.PinOuter = c.WS.URL, c.WS.PinOuter
+		}
+		if ep.MambaAddr == "" && c.Mamba != nil {
+			ep.MambaAddr = c.Mamba.Addr
+		}
+		if ep.CobraAddr == "" && c.Cobra != nil {
+			ep.CobraAddr = c.Cobra.Addr
+		}
+		if ep.KraitMeet == "" && c.Krait != nil {
+			ep.KraitMeet, ep.KraitRoom, ep.KraitSTUN = c.Krait.Meet, c.Krait.Room, c.Krait.STUN
+		}
+		if inv.MambaKey == "" {
+			inv.MambaKey = c.serverMambaKey()
+		}
+	}
 	if ep.QUICAddr != "" {
 		q := clientCopy(c.QUIC)
 		q.Addr, q.KnockKey = ep.QUICAddr, inv.KnockKey
@@ -106,6 +138,9 @@ func (c *clientConfig) applyInvite(inv invite) bool {
 	} else if c.Cobra != nil {
 		myKey = c.Cobra.Key
 	}
+	if myKey == "" && c.Krait != nil {
+		myKey = c.Krait.Key
+	}
 	if ep.MambaAddr != "" && myKey != "" && inv.MambaKey != "" {
 		m := clientCopy(c.Mamba)
 		m.Addr, m.ServerKey, m.Key = ep.MambaAddr, inv.MambaKey, myKey
@@ -123,6 +158,17 @@ func (c *clientConfig) applyInvite(inv invite) bool {
 		c.Cobra = &k
 	} else {
 		c.Cobra = nil
+	}
+	if ep.KraitMeet != "" && myKey != "" && inv.MambaKey != "" {
+		k := clientCopy(c.Krait)
+		k.Meet, k.Room, k.STUN = ep.KraitMeet, ep.KraitRoom, ep.KraitSTUN
+		k.ServerKey, k.Key = "", ""
+		if c.Mamba == nil {
+			k.ServerKey, k.Key = inv.MambaKey, myKey
+		}
+		c.Krait = &k
+	} else {
+		c.Krait = nil
 	}
 	// Keep the device's choice of protocols, less those that are gone.
 	if len(c.Transports) > 0 {
@@ -145,6 +191,10 @@ func (c *clientConfig) applyInvite(inv invite) bool {
 				if c.Cobra == nil {
 					continue
 				}
+			case "krait":
+				if c.Krait == nil {
+					continue
+				}
 			}
 			keep = append(keep, n)
 		}
@@ -152,6 +202,20 @@ func (c *clientConfig) applyInvite(inv invite) bool {
 	}
 	after, _ := json.Marshal(c)
 	return string(before) != string(after)
+}
+
+// serverMambaKey is the server's Mamba key as the config knows it: in the
+// mamba block, or in cobra's or krait's without one.
+func (c *clientConfig) serverMambaKey() string {
+	switch {
+	case c.Mamba != nil:
+		return c.Mamba.ServerKey
+	case c.Cobra != nil && c.Cobra.ServerKey != "":
+		return c.Cobra.ServerKey
+	case c.Krait != nil:
+		return c.Krait.ServerKey
+	}
+	return ""
 }
 
 // clientCopy returns a copy of *p, or the zero value for nil.

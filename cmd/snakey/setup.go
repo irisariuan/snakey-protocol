@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/krait"
 	"github.com/irisariuan/snakey-protocol/snakey/mamba"
 	"github.com/irisariuan/snakey-protocol/snakey/pair"
 	"github.com/irisariuan/snakey-protocol/snakey/transport"
@@ -160,6 +161,16 @@ type endpoints struct {
 	// PinOuter is set when the WebSocket's outer TLS uses the server's
 	// own key (no CDN).
 	PinOuter bool `json:"pin_outer,omitempty"`
+	// KraitMeet, KraitRoom and KraitSTUN are where devices find the
+	// server without an open port. They come from the server's config
+	// when an invite is made; the endpoints file does not hold them.
+	KraitMeet string   `json:"krait_meet,omitempty"`
+	KraitRoom string   `json:"krait_room,omitempty"`
+	KraitSTUN []string `json:"krait_stun,omitempty"`
+	// Partial: the invite does not name every protocol the server has. A
+	// server that knows no address of its own names only Krait; a device
+	// that has the others keeps them.
+	Partial bool `json:"partial,omitempty"`
 	// Order is the transport order written into device configs.
 	Order []string `json:"order"`
 }
@@ -217,7 +228,8 @@ type invite struct {
 	Version   int    `json:"v"`
 	ServerPin string `json:"server_pin"`
 	KnockKey  string `json:"knock_key,omitempty"`
-	// MambaKey is the server's Mamba public key, for Mamba and Cobra.
+	// MambaKey is the server's Mamba public key, for Mamba, Cobra and
+	// Krait.
 	MambaKey  string    `json:"mamba_key,omitempty"`
 	Endpoints endpoints `json:"endpoints"`
 }
@@ -225,8 +237,19 @@ type invite struct {
 // newInvite builds the invite of a server config.
 func newInvite(c *serverConfig, serverPin string, ep endpoints) invite {
 	i := invite{Version: 1, ServerPin: serverPin, KnockKey: c.KnockKey, Endpoints: ep}
-	if ep.MambaAddr != "" || ep.CobraAddr != "" {
+	i.Endpoints.KraitMeet, i.Endpoints.KraitRoom, i.Endpoints.KraitSTUN = "", "", nil
+	if ep.MambaAddr != "" || ep.CobraAddr != "" || c.Krait != nil {
 		if k, err := mamba.ParseKey(c.MambaKey); err == nil {
+			if c.Krait != nil {
+				i.Endpoints.KraitMeet, i.Endpoints.KraitRoom, i.Endpoints.KraitSTUN = c.Krait.Meet, krait.Room(k), c.Krait.STUN
+				// The endpoints file, written by the wizard, does not
+				// name Krait if it was added to the config later. An
+				// order of Boa alone is a choice to stay behind a CDN:
+				// Krait would show devices the server's address.
+				if o := i.Endpoints.Order; len(o) > 0 && !slices.Contains(o, "krait") && !slices.Equal(o, []string{"ws"}) {
+					i.Endpoints.Order = slices.Insert(slices.Clone(o), slices.Index(o, "mamba")+1, "krait")
+				}
+			}
 			if pub, err := mamba.PublicKey(k); err == nil {
 				i.MambaKey = pub.String()
 			}
@@ -256,10 +279,10 @@ func parseInvite(s string) (invite, error) {
 	if !auth.ValidPin(i.ServerPin) {
 		return i, errors.New("the invite has no valid server pin")
 	}
-	if i.Endpoints.QUICAddr == "" && i.Endpoints.WSURL == "" && i.Endpoints.MambaAddr == "" && i.Endpoints.CobraAddr == "" {
+	if i.Endpoints.QUICAddr == "" && i.Endpoints.WSURL == "" && i.Endpoints.MambaAddr == "" && i.Endpoints.CobraAddr == "" && i.Endpoints.KraitMeet == "" {
 		return i, errors.New("the invite names no way to reach the server")
 	}
-	if i.Endpoints.MambaAddr != "" || i.Endpoints.CobraAddr != "" {
+	if i.Endpoints.MambaAddr != "" || i.Endpoints.CobraAddr != "" || i.Endpoints.KraitMeet != "" {
 		if _, err := mamba.ParseKey(i.MambaKey); err != nil {
 			return i, errors.New("the invite has no valid Mamba key")
 		}
@@ -418,7 +441,7 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 func chooseTransports(w *wizard, cc clientConfig, order []string) ([]string, error) {
 	var all []string
 	for _, n := range defaultOrder {
-		if n == "mamba" && cc.Mamba != nil || n == "cobra" && cc.Cobra != nil || n == "quic" && cc.QUIC != nil || n == "ws" && cc.WS != nil {
+		if n == "mamba" && cc.Mamba != nil || n == "cobra" && cc.Cobra != nil || n == "krait" && cc.Krait != nil || n == "quic" && cc.QUIC != nil || n == "ws" && cc.WS != nil {
 			all = append(all, n)
 		}
 	}
@@ -427,6 +450,7 @@ func chooseTransports(w *wizard, cc clientConfig, order []string) ([]string, err
 	}
 	label := map[string]string{
 		"mamba": "Mamba only (plain UDP, smallest overhead)",
+		"krait": "Krait only (UDP straight to the server, found through a meeting point; no open port)",
 		"cobra": "Cobra only (plain TCP, for networks that block UDP)",
 		"quic":  "Viper only (HTTP/3 over UDP)",
 		"ws":    "Boa only (WebSocket; slower; behind a CDN this device never contacts the server's own address)",
@@ -439,7 +463,7 @@ func chooseTransports(w *wizard, cc clientConfig, order []string) ([]string, err
 	choices := [][]string{all}
 	// Boa first among the single choices: it is the one picked to stay
 	// hidden.
-	for _, n := range []string{"ws", "mamba", "cobra", "quic"} {
+	for _, n := range []string{"ws", "mamba", "krait", "cobra", "quic"} {
 		if slices.Contains(all, n) {
 			opts = append(opts, label[n])
 			choices = append(choices, []string{n})
@@ -542,11 +566,29 @@ func runSetup(in io.Reader, out io.Writer, dir string) error {
 		"Both: fast UDP, and WebSocket as the hidden or fallback way",
 		"Fast UDP only (fastest; devices dial this server's address)",
 		"WebSocket only (slower; can sit behind Cloudflare so the address stays hidden)",
+		"Krait only (nothing is opened or changed on the router; needs a meeting point)",
 	}, 0)
 	if err != nil {
 		return err
 	}
-	useQUIC, useWS := mode != 2, mode != 1
+	useKrait := mode == 3
+	useQUIC, useWS := mode == 0 || mode == 1, mode == 0 || mode == 2
+
+	if useKrait {
+		w.say("Krait's server and devices both call out to a meeting point, swap their addresses")
+		w.say("there, and connect directly. You run the meeting point: snakey meet on any machine")
+		w.say("with a public https address, or the one for Cloudflare Workers (docs/KRAIT.md).")
+		url, err := w.askValid("The meeting point's address (for example https://meet.example.com)", "", krait.CheckMeet)
+		if err != nil {
+			return err
+		}
+		c.Krait = &kraitServerConfig{Meet: url}
+		priv, _, err := mamba.GenerateKey()
+		if err != nil {
+			return err
+		}
+		c.MambaKey = priv.String()
+	}
 
 	if useQUIC {
 		port, err := w.askValid("UDP port for the fast path", "443", checkPort)
@@ -566,7 +608,7 @@ func runSetup(in io.Reader, out io.Writer, dir string) error {
 		c.KnockKey = knock.String()
 	}
 	useMamba := false
-	if mode != 2 {
+	if useQUIC {
 		w.say("Mamba is a second UDP protocol: the smallest overhead per packet (20 bytes),")
 		w.say("and a device's first packet already carries data. It has its own keys and port.")
 		if useMamba, err = w.yesNo("Offer Mamba too?", true); err != nil {
@@ -673,6 +715,8 @@ func runSetup(in io.Reader, out io.Writer, dir string) error {
 		}
 	case useQUIC:
 		ep.Order = []string{"quic"}
+	case useKrait:
+		ep.Order = []string{"krait"}
 	default:
 		ep.Order = []string{"ws"}
 	}
@@ -820,6 +864,12 @@ func runSetup(in io.Reader, out io.Writer, dir string) error {
 	}
 	if useMamba {
 		w.say("  %d. Let UDP port %s (Mamba) in through the firewall, and forward it if the server is behind a router.", n, c.MambaListen[1:])
+		n++
+	}
+	if useKrait {
+		k, _ := mamba.ParseKey(c.MambaKey)
+		w.say("  %d. Let the meeting point serve this server's room (keep the name private):", n)
+		w.say("       %s", krait.Room(k))
 		n++
 	}
 	if useWS && !c.WSTLS {
@@ -992,6 +1042,7 @@ func enroll(w *wizard, dir string, c *serverConfig, ep endpoints, serverPin, nam
 	if err := writeNew(filepath.Join(devDir, name+".crt"), certPEM, 0o644); err != nil {
 		return err
 	}
+	ep = newInvite(c, serverPin, ep).Endpoints // with Krait's
 	cc := clientConfig{
 		Identity:   identityConfig{Cert: name + ".crt", Key: name + ".key"},
 		ServerPin:  serverPin,
@@ -1017,11 +1068,11 @@ func enroll(w *wizard, dir string, c *serverConfig, ep endpoints, serverPin, nam
 	return nil
 }
 
-// addMambaBlocks gives a device config its Mamba and Cobra blocks, with a
-// new Mamba key pair shared by both, and returns the public key ("" when
-// the server offers neither).
+// addMambaBlocks gives a device config its Mamba, Cobra and Krait blocks, with a
+// new Mamba key pair shared by all, and returns the public key ("" when
+// the server offers none of them).
 func addMambaBlocks(cc *clientConfig, ep endpoints, serverKey string, have *mamba.Key) (string, error) {
-	if ep.MambaAddr == "" && ep.CobraAddr == "" {
+	if ep.MambaAddr == "" && ep.CobraAddr == "" && ep.KraitMeet == "" {
 		return "", nil
 	}
 	var priv, pub mamba.Key
@@ -1042,6 +1093,12 @@ func addMambaBlocks(cc *clientConfig, ep endpoints, serverKey string, have *mamb
 		cc.Cobra = &cobraClientConfig{Addr: ep.CobraAddr}
 		if cc.Mamba == nil {
 			cc.Cobra.ServerKey, cc.Cobra.Key = serverKey, priv.String()
+		}
+	}
+	if ep.KraitMeet != "" {
+		cc.Krait = &kraitClientConfig{Meet: ep.KraitMeet, Room: ep.KraitRoom, STUN: ep.KraitSTUN}
+		if cc.Mamba == nil {
+			cc.Krait.ServerKey, cc.Krait.Key = serverKey, priv.String()
 		}
 	}
 	return pub.String(), nil

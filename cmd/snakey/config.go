@@ -14,6 +14,7 @@ import (
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
 	"github.com/irisariuan/snakey-protocol/snakey/cobra"
+	"github.com/irisariuan/snakey-protocol/snakey/krait"
 	"github.com/irisariuan/snakey-protocol/snakey/mamba"
 	"github.com/irisariuan/snakey-protocol/snakey/shape"
 	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
@@ -78,6 +79,33 @@ type deviceConfig struct {
 	MayIssue bool `json:"may_issue,omitempty"`
 }
 
+// kraitServerConfig turns Krait on: devices find this server through a
+// meeting point, so no port has to be open or forwarded.
+type kraitServerConfig struct {
+	// Meet is the meeting point's URL, https://… (snakey meet, or the
+	// Cloudflare one in snakey/krait/meet/worker).
+	Meet string `json:"meet"`
+	// STUN are the servers that tell a machine its public address,
+	// host:port. Empty means stun.cloudflare.com:3478. Devices get this
+	// list in their invite.
+	STUN []string `json:"stun,omitempty"`
+	// Listen is the UDP address Krait uses, e.g. ":7444". Empty means
+	// any free port, which is fine: nothing has to know it.
+	Listen string `json:"listen,omitempty"`
+}
+
+func (k *kraitServerConfig) check() error {
+	if err := krait.CheckMeet(k.Meet); err != nil {
+		return fmt.Errorf("krait: %w", err)
+	}
+	for _, s := range k.STUN {
+		if err := krait.CheckSTUN(s); err != nil {
+			return fmt.Errorf("krait: %w", err)
+		}
+	}
+	return nil
+}
+
 type serverConfig struct {
 	Identity identityConfig `json:"identity"`
 	// KnockKey is the secret of the fast path's knock (snakey knockkey).
@@ -108,7 +136,10 @@ type serverConfig struct {
 	// server sends on Cobra, such as "bbr" (Linux only; a kernel
 	// without it keeps its default).
 	CobraCongestion string `json:"cobra_congestion,omitempty"`
-	// Passthrough, on Mamba and Cobra, encrypts only the headers of
+	// Krait lets devices connect with no port open or forwarded. It uses
+	// the Mamba keys, so it needs mamba_key (mamba_listen may be empty).
+	Krait *kraitServerConfig `json:"krait,omitempty"`
+	// Passthrough, on Mamba, Cobra and Krait, encrypts only the headers of
 	// packets whose payload is already encrypted end to end (TLS after
 	// its handshake, QUIC short headers) and sends their payload as it
 	// is. Off by default. It saves CPU, but those payload bytes look the
@@ -182,6 +213,21 @@ type cobraClientConfig struct {
 	Congestion string `json:"congestion,omitempty"`
 }
 
+type kraitClientConfig struct {
+	// Meet is the meeting point's URL and Room the server's room there.
+	Meet string `json:"meet"`
+	Room string `json:"room"`
+	// STUN are the servers that tell this device its public address,
+	// host:port. Empty means stun.cloudflare.com:3478.
+	STUN []string `json:"stun,omitempty"`
+	// ServerKey and Key are the Mamba keys. Empty takes them from the
+	// mamba block.
+	ServerKey string `json:"server_key,omitempty"`
+	Key       string `json:"key,omitempty"`
+	// NoOffload is as in the mamba block.
+	NoOffload bool `json:"no_offload,omitempty"`
+}
+
 type wsClientConfig struct {
 	URL string `json:"url"`
 	// PinOuter checks the outer TLS against server_pin instead of the
@@ -195,14 +241,15 @@ type clientConfig struct {
 	// ServerPin is the pin of the server's key.
 	ServerPin string `json:"server_pin"`
 	// Transports is the order to try. Each protocol has a config name
-	// and a snake name, and either works: "mamba", "cobra", "quic" or
-	// "viper", "ws" or "boa". Empty means every configured one, in the
-	// order Mamba, Cobra, Viper, Boa.
+	// and a snake name, and either works: "mamba", "krait", "cobra",
+	// "quic" or "viper", "ws" or "boa". Empty means every configured one,
+	// in the order Mamba, Krait, Cobra, Viper, Boa.
 	Transports []string           `json:"transports,omitempty"`
 	QUIC       *quicClientConfig  `json:"quic,omitempty"`
 	WS         *wsClientConfig    `json:"ws,omitempty"`
 	Mamba      *mambaClientConfig `json:"mamba,omitempty"`
 	Cobra      *cobraClientConfig `json:"cobra,omitempty"`
+	Krait      *kraitClientConfig `json:"krait,omitempty"`
 	TUN        string             `json:"tun,omitempty"`
 	MTU        int                `json:"mtu,omitempty"`
 	Shape      shapeConfig        `json:"shape,omitzero"`
@@ -219,7 +266,7 @@ type clientConfig struct {
 	// announces, reached through the tunnel, so lookups do not go to the
 	// local network's resolver. Ignored with no_routes.
 	NoServerDNS bool `json:"no_server_dns,omitempty"`
-	// Passthrough, on Mamba and Cobra, encrypts only the headers of
+	// Passthrough, on Mamba, Cobra and Krait, encrypts only the headers of
 	// packets whose payload is already encrypted end to end (TLS after
 	// its handshake, QUIC short headers) and sends their payload as it
 	// is. Off by default. It saves CPU, but those payload bytes look the
@@ -312,6 +359,11 @@ func (c *serverConfig) build() (allow *auth.AllowList, lookup func(auth.Device) 
 	if _, err := c.mambaDevices(); err != nil {
 		return nil, nil, nil, nil, err
 	}
+	if c.Krait != nil {
+		if err := c.Krait.check(); err != nil {
+			return nil, nil, nil, nil, err
+		}
+	}
 	lookup = func(d auth.Device) (tunnel.Params, bool) {
 		p, ok := byPin[d.Pin]
 		return p, ok
@@ -368,10 +420,33 @@ func withHosts(routes []netip.Prefix, addrs []netip.Addr) []netip.Prefix {
 }
 
 // defaultOrder is the transport order when a client config names none:
-// Mamba first (fastest), then Cobra (TCP, for networks that block UDP,
+// Mamba first (fastest), then Krait (as fast once connected, and it needs
+// no open port, only UDP), then Cobra (TCP, for networks that block UDP,
 // so a device behind such a network waits only for Mamba to time out),
 // then Viper and Boa.
-var defaultOrder = []string{"mamba", "cobra", "quic", "ws"}
+var defaultOrder = []string{"mamba", "krait", "cobra", "quic", "ws"}
+
+// kraitTarget builds the Krait target, taking the keys from the mamba
+// block where the krait block has none.
+func (c *clientConfig) kraitTarget() (krait.Target, error) {
+	t := krait.Target{Meet: c.Krait.Meet, Room: c.Krait.Room, STUN: c.Krait.STUN, NoOffload: c.Krait.NoOffload, Passthrough: c.Passthrough}
+	srv, key := c.Krait.ServerKey, c.Krait.Key
+	if c.Mamba != nil {
+		srv = cmp.Or(srv, c.Mamba.ServerKey)
+		key = cmp.Or(key, c.Mamba.Key)
+	}
+	if err := krait.CheckMeet(t.Meet); err != nil {
+		return t, fmt.Errorf("krait: %w", err)
+	}
+	var err error
+	if t.ServerKey, err = mamba.ParseKey(srv); err != nil {
+		return t, fmt.Errorf("krait: server_key: %w", err)
+	}
+	if t.Key, err = mamba.ParseKey(key); err != nil {
+		return t, fmt.Errorf("krait: key: %w", err)
+	}
+	return t, nil
+}
 
 // cobraTarget builds the Cobra target, taking the keys from the mamba
 // block where the cobra block has none.

@@ -320,6 +320,9 @@ func protocols(c *serverConfig, dv deviceConfig) string {
 	if dv.MambaKey != "" && c.CobraListen != "" {
 		p = append(p, "Cobra")
 	}
+	if dv.MambaKey != "" && c.Krait != nil {
+		p = append(p, "Krait")
+	}
 	if c.QUICListen != "" {
 		p = append(p, "Viper")
 	}

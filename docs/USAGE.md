@@ -1,7 +1,9 @@
 # Using snakey
 
-snakey has three protocols, named after snakes: **Mamba** (plain UDP, the
-smallest overhead, data in the first packet), **Viper** (HTTP/3 over UDP,
+snakey has five protocols, named after snakes: **Mamba** (plain UDP, the
+smallest overhead, data in the first packet), **Krait** (Mamba for a server
+behind a router you cannot change, see [KRAIT.md](KRAIT.md)), **Cobra** (plain
+TCP), **Viper** (HTTP/3 over UDP,
 config name `quic`) and **Boa** (WebSocket over TLS, can go through a CDN,
 config name `ws`). A server can offer any of them; a device tries them in the
 order it is given.
@@ -164,7 +166,7 @@ On the server:
 snakey setup server
 ```
 
-It asks which protocols to offer (Viper, Mamba, Boa behind Cloudflare or a
+It asks which protocols to offer (Viper, Mamba, Krait, Boa behind Cloudflare or a
 CDN, Boa straight to the server), the name devices dial, the tunnel's
 network, and what devices may reach. It writes a `snakey-server` folder, lists
 what is left to do by hand (firewall, forwarding, pointing the tunnel at the
@@ -296,6 +298,9 @@ snakey server -config server.json
   supports it and turns itself off if the network card cannot. Add
   `"mamba_no_offload": true` to turn it off (slightly lower delay under load,
   about 20% less speed).
+- `"krait": {"meet": "https://…"}` with `mamba_key` turns Krait on: devices
+  connect with no port open or forwarded. It needs a meeting point;
+  [KRAIT.md](KRAIT.md) says how to run one.
 - `ws_listen` and `ws_path` turn the WebSocket path on (TCP). Leave them out if
   you do not use it.
 - `addresses` is the server's own address in the tunnel network.
@@ -363,8 +368,9 @@ snakey client -config client.json
 
 - `transports` is the order to try; each protocol may be written by its
   config name or its snake name (`"viper"` = `"quic"`, `"boa"` = `"ws"`).
-  `["mamba", "quic", "ws"]` (the default when left out) prefers the lightest
-  and falls back after 5 seconds each. `["ws"]` never contacts the server's
+  Left out, it is every configured one in the order `["mamba", "krait",
+  "cobra", "quic", "ws"]`, which prefers the lightest and falls back after 5
+  seconds each (10 for Krait). `["ws"]` never contacts the server's
   own address. Leave out a protocol to never use it.
 - `"no_offload": true` in the `mamba` block turns off UDP offload on this
   device, like `mamba_no_offload` on the server.
@@ -425,6 +431,9 @@ snakey client -config client.json
 - **Clocks.** The fast path's knock depends on the time. If a device's clock is
   more than about a minute off, the server stays silent and the device falls
   back or fails.
+- **Clocks and Krait.** The server refuses a device whose clock is more than an
+  hour off. A device whose clock was set back is refused until the clock
+  passes the time of its last connection, or the server restarts.
 - **Packet size.** The tunnel carries packets up to 1280 bytes by default
   (`"mtu"`, the same value on both sides, at most 1372). The fast path needs a
   network path that carries UDP payloads of MTU + 80 bytes.

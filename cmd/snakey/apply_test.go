@@ -387,3 +387,28 @@ func TestApplyNewUnderlaySameRoutes(t *testing.T) {
 		t.Fatal("the same settings were applied again")
 	}
 }
+
+// IPv6 may not go around a tunnel that carries all IPv4 and no IPv6,
+// with the kill switch or without it.
+func TestFullTunnelTakesIPv6(t *testing.T) {
+	for _, c := range []struct {
+		routes []netip.Prefix
+		block  bool
+	}{
+		{[]netip.Prefix{pfx("0.0.0.0/0")}, true},
+		{[]netip.Prefix{pfx("0.0.0.0/0"), pfx("::/0")}, false},
+		{[]netip.Prefix{pfx("10.0.0.0/8")}, false},
+	} {
+		for _, off := range []bool{false, true} {
+			r := &clientRunner{cfg: clientConfig{NoKillSwitch: off}}
+			set := r.settings(tunnel.Params{Routes: c.routes}, netip.Addr{})
+			if got := slices.Equal(set.Block, []netip.Prefix{all6}); got != c.block {
+				t.Errorf("routes %v, no_kill_switch %v: blocks %v", c.routes, off, set.Block)
+			}
+			r.cfg.NoRoutes = true
+			if set := r.settings(tunnel.Params{Routes: c.routes}, netip.Addr{}); len(set.Block) > 0 {
+				t.Errorf("no_routes blocks %v", set.Block)
+			}
+		}
+	}
+}

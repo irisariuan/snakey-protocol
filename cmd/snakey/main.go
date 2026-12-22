@@ -551,8 +551,9 @@ var (
 
 // settings turns session parameters into interface settings. When all
 // IPv4 traffic goes through the tunnel and the server routes no IPv6, the
-// kill switch also takes all IPv6: otherwise IPv6 would quietly bypass a
-// tunnel that is meant to carry everything.
+// interface also takes all IPv6 and drops it: otherwise IPv6 would quietly
+// bypass a tunnel that is meant to carry everything. That is so without the
+// kill switch too, for as long as the tunnel, and its interface, is up.
 func (r *clientRunner) settings(p tunnel.Params, keep netip.Addr) tun.Settings {
 	set := tun.Settings{MTU: p.MTU, Addresses: p.Addresses}
 	if r.cfg.NoRoutes {
@@ -560,15 +561,13 @@ func (r *clientRunner) settings(p tunnel.Params, keep netip.Addr) tun.Settings {
 	}
 	set.Routes = withoutKeep(p.Routes, keep)
 	set.Keep = keep
-	if !r.cfg.NoKillSwitch {
-		var default4, any6 bool
-		for _, rt := range p.Routes {
-			default4 = default4 || rt.Masked() == all4
-			any6 = any6 || rt.Addr().Is6()
-		}
-		if default4 && !any6 {
-			set.Block = []netip.Prefix{all6}
-		}
+	var default4, any6 bool
+	for _, rt := range p.Routes {
+		default4 = default4 || rt.Masked() == all4
+		any6 = any6 || rt.Addr().Is6()
+	}
+	if default4 && !any6 {
+		set.Block = []netip.Prefix{all6}
 	}
 	return set
 }

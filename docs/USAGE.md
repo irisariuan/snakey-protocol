@@ -397,7 +397,8 @@ snakey client -config client.json
     crashes, the interface goes away and traffic uses the normal network. It
     is not a firewall rule that survives the program.
 - `"no_kill_switch": true` turns it off: the interface exists only while the
-  tunnel is up. The client wizard asks.
+  tunnel is up. The client wizard asks. While the tunnel is up and carries all
+  IPv4 but no IPv6, IPv6 is still blocked.
 - Tested by pausing the client process for about a minute and by stopping the
   server, not yet by putting a real laptop or phone to sleep.
 

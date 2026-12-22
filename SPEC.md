@@ -739,7 +739,8 @@ These are **not** relied on anywhere above as settled fact:
 17. **Kill switch scope** — it is made of routes into the client's own
     interface, so it lasts only while the `snakey` client process runs; a
     crash or a kill removes it. It blocks what the server's routes cover (and
-    all IPv6 when all IPv4 is tunnelled). A first run blocks everything until
+    all IPv6 when all IPv4 is tunnelled; that part holds with
+    `no_kill_switch` too, while the tunnel is up). A first run blocks everything until
     the server has told the device its routes. Traffic to the local network
     and to the server's own address is never blocked. If the system's DNS
     resolver is not on the local network, a blocked device that has never

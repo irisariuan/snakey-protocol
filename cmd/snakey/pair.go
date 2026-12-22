@@ -18,10 +18,11 @@ import (
 	"github.com/irisariuan/snakey-protocol/snakey/pair"
 )
 
-// Pairing by matching icons: the server waits ("snakey device pair"), the
-// device finds it (nearby list, address or the snakey-pair: line of the QR
-// code) during "snakey setup client", both show 7 icons, and once the
-// person confirms on both the invite and the device's keys cross over.
+// Pairing by icons: the server waits and shows 7 icons ("snakey device
+// pair"), the device finds it (nearby list, address or the snakey-pair:
+// line of the QR code) during "snakey setup client", the person types the
+// icons there, and the invite and the device's keys cross over. With an
+// older version on one side both show 7 icons, and the person compares.
 
 // pairPrefix starts the text of the server's QR code: where it waits, as
 // host:port, comma-separated.
@@ -29,11 +30,12 @@ const pairPrefix = "snakey-pair:"
 
 const (
 	pairWait     = 10 * time.Minute // how long a server waits for a device
-	pairConfirm  = 5 * time.Minute  // how long one pairing may take once connected
+	pairConfirm  = 5 * time.Minute  // how long comparing icons may take
 	pairDialWait = 10 * time.Second
+	pairFinish   = 30 * time.Second // the exchange once the icons are proven
 )
 
-func iconLine(icons [pair.IconCount]int) string {
+func iconLine(icons pair.Icons) string {
 	names := make([]string, len(icons))
 	for i, n := range icons {
 		names[i] = pair.IconName(n)
@@ -41,7 +43,7 @@ func iconLine(icons [pair.IconCount]int) string {
 	return strings.Join(names, " · ")
 }
 
-func sayIcons(w *wizard, icons [pair.IconCount]int) {
+func sayIcons(w *wizard, icons pair.Icons) {
 	w.say("")
 	w.say("    %s", iconLine(icons))
 	w.say("")
@@ -65,8 +67,8 @@ var pairAnnounce = func(name string, port int) (io.Closer, error) {
 	return a, nil
 }
 
-// pair runs "snakey device pair": wait for one device, show the icons, and
-// on a match on both sides add it and hand it the invite.
+// pair runs "snakey device pair": show icons, wait for one device on which
+// they are entered, add it and hand it the invite.
 func (d *deviceCmd) pair(name string) error {
 	if name != "" {
 		c, err := d.load()
@@ -111,55 +113,41 @@ func (d *deviceCmd) pair(name string) error {
 	}
 	d.w.say("From away, TCP port %d must reach this machine.", port)
 
-	ln.(*net.TCPListener).SetDeadline(time.Now().Add(pairWait))
-	conn, err := ln.Accept()
-	if err != nil {
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			return errors.New("no device came; run snakey device pair again when the device is ready")
-		}
-		return err
-	}
-	ln.Close() // one device per run
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(pairConfirm))
-	s, err := pair.Accept(conn)
-	if err != nil {
-		return err
-	}
+	code := pair.NewCode()
 	d.w.say("")
-	d.w.say("A device connected from %s. It shows these icons:", conn.RemoteAddr())
-	sayIcons(d.w, s.Icons)
-	ok, err := d.w.yesNo("Does the device show the same 7 icons, in the same order?", false)
+	d.w.say("Enter these icons on the device, in this order:")
+	sayIcons(d.w, code.Icons())
+
+	ctx, cancel := context.WithTimeout(context.Background(), pairWait)
+	defer cancel()
+	changed := make(chan struct{}, 1)
+	wait := pair.Tunnel.Wait(ctx, ln, pair.WaitOptions{Code: code, Changed: func() {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}})
+	r, err := d.pairResult(wait, changed)
 	if err != nil {
 		return err
 	}
-	if !ok {
-		s.Send(pair.Message{Type: pair.NoMatch, Error: "the server's owner said the icons differ"})
-		return errors.New("not added: the icons differ, so someone may be in between; try again, and if it happens again, pair on a network you trust")
-	}
-	d.w.say("Now waiting for the device to confirm too…")
-	m, err := s.Recv()
-	if err != nil {
-		return fmt.Errorf("the device went away before confirming: %w", err)
-	}
-	if m.Type != pair.Match || m.Device == nil {
-		return errors.New("not added: the device said the icons differ")
-	}
-	code := deviceCode{Version: 1, Name: m.Device.Name, Pin: m.Device.Pin, MambaKey: m.Device.MambaKey}
+	s, dev := r.Session, r.Device
+	defer s.Close()
+	s.SetDeadline(time.Now().Add(pairFinish))
+	dc := deviceCode{Version: 1, Name: dev.Name, Pin: dev.Pin, MambaKey: dev.MambaKey}
 	if c, err := d.load(); err == nil && c.MambaKey == "" {
-		code.MambaKey = "" // devices always send one; this server has no Mamba
+		dc.MambaKey = "" // devices always send one; this server has no Mamba
 	}
-	if _, err := parseDeviceCode(code.String()); err != nil {
+	if _, err := parseDeviceCode(dc.String()); err != nil {
 		s.Send(pair.Message{Type: pair.NoMatch, Error: err.Error()})
 		return err
 	}
 	return d.change(func(c *serverConfig) error {
 		n := name
 		if n == "" {
-			n = freeDeviceName(c, m.Device.Name)
+			n = freeDeviceName(c, dev.Name)
 		}
-		d.o.pin, d.o.mambaKey = code.String(), ""
+		d.o.pin, d.o.mambaKey = dc.String(), ""
 		defer func() { d.o.pin = "" }()
 		if err := d.add(c, n); err != nil {
 			s.Send(pair.Message{Type: pair.NoMatch, Error: err.Error()})
@@ -171,6 +159,7 @@ func (d *deviceCmd) pair(name string) error {
 		}
 		ep, serverPin, err := d.endpoints(c)
 		if err != nil {
+			s.Send(pair.Message{Type: pair.NoMatch, Error: "the server could not add the device"})
 			return err
 		}
 		if err := s.Send(pair.Message{Type: pair.Match, Name: n, Invite: newInvite(c, serverPin, ep).String()}); err != nil {
@@ -179,6 +168,89 @@ func (d *deviceCmd) pair(name string) error {
 		d.w.say("Paired: %s has the invite.", n)
 		return nil
 	})
+}
+
+// pairResult waits for the end of wait. When a device of an older version
+// comes it asks whether to compare icons with it instead: never without
+// the person saying so, since that device has not proven anything. A
+// question does not hold up a device on which the icons are entered.
+func (d *deviceCmd) pairResult(wait *pair.Waiter, changed <-chan struct{}) (pair.Result, error) {
+	type reply struct {
+		yes bool
+		err error
+	}
+	var (
+		answer           chan reply // of the open question, nil if none
+		asked, comparing *pair.Older
+		turned           bool
+	)
+	ask := func(question string) {
+		c, left := make(chan reply, 1), make(chan struct{})
+		answer, d.asking = c, left
+		go func() {
+			yes, err := d.w.yesNo(question, false)
+			c <- reply{yes, err}
+			close(left)
+		}()
+	}
+	for {
+		select {
+		case r := <-wait.Done():
+			if answer != nil {
+				d.w.say("")
+			}
+			switch {
+			case errors.Is(r.Err, context.DeadlineExceeded):
+				return r, errors.New("no device came; run snakey device pair again when the device is ready")
+			case errors.Is(r.Err, pair.ErrWrongIcons):
+				return r, errors.New("not added: a device sent wrong icons, by mistake or as a guess; run snakey device pair again for new ones, and if you entered them right, pair on a network you trust")
+			case errors.Is(r.Err, pair.ErrDiffer):
+				return r, errors.New("not added: the icons differ, so someone may be in between; try again, and if it happens again, pair on a network you trust")
+			case r.Err != nil:
+				return r, fmt.Errorf("not added: %w", r.Err)
+			}
+			return r, nil
+		case a := <-answer:
+			answer, d.asking = nil, nil
+			was, now := asked, wait.Older()
+			asked = nil
+			switch {
+			case a.err != nil:
+				return pair.Result{}, a.err
+			case was == nil || was != now:
+				// It left, which was said.
+			case comparing == nil && !a.yes:
+				d.w.say("Still waiting for the icons above to be entered…")
+			case comparing == nil:
+				comparing = was
+				d.w.say("The older device shows these icons:")
+				sayIcons(d.w, was.Icons)
+				asked = was
+				ask("Does it show the same 7 icons, in the same order?")
+			case wait.Compare(a.yes) == nil && a.yes:
+				d.w.say("Now waiting for the device to confirm too…")
+			}
+		case <-changed:
+			o := wait.Older()
+			switch {
+			case asked != nil && o == nil:
+				asked = nil
+				d.w.say("")
+				d.w.say("That device has gone. Press Enter; the icons above can still be entered.")
+			case o != nil && asked == nil && comparing == nil && answer == nil:
+				d.w.say("")
+				d.w.say("A device with an older version connected from %s. It cannot take the icons above.", o.From)
+				d.w.say("If it is not yours, or you are entering the icons on another device, answer n.")
+				asked = o
+				ask("Compare other icons with it instead?")
+			}
+			if wait.TurnedAway() && !turned {
+				turned = true
+				d.w.say("")
+				d.w.say("(A device with an older version was turned away: to compare icons with it, stop and run snakey device pair again.)")
+			}
+		}
+	}
 }
 
 // freeDeviceName is the device's own name, or the first of name-2,
@@ -296,7 +368,7 @@ type pairedServer struct {
 }
 
 // pairWithServer is the device side, inside snakey setup client: find the
-// server, show the icons, and on a match on both sides return its invite.
+// server, have the person enter its icons, and return its invite.
 func pairWithServer(w *wizard, me pair.Device, browse func() []pair.Found) (pairedServer, error) {
 	var res pairedServer
 	w.say("")
@@ -340,26 +412,49 @@ func pairWithServer(w *wizard, me pair.Device, browse func() []pair.Found) (pair
 		return res, fmt.Errorf("cannot reach the server (is snakey device pair running there?): %w", lastErr)
 	}
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(pairConfirm))
-	s, err := pair.Dial(conn)
+	conn.SetDeadline(time.Now().Add(pairDialWait))
+	s, err := pair.Tunnel.DialEnter(conn)
 	if err != nil {
 		return res, err
 	}
 	w.say("")
-	w.say("Connected. The server shows icons too; check they are the same:")
-	sayIcons(w, s.Icons)
-	ok, err := w.yesNo("Does the server show the same 7 icons, in the same order?", false)
-	if err != nil {
-		return res, err
+	if s.Entering {
+		conn.SetDeadline(time.Now().Add(pairWait))
+		var icons pair.Icons
+		w.say("Connected. Type the names of the 7 icons the server shows, in order.")
+		if _, err := w.askValid("The server's icons", "", func(a string) error {
+			icons, err = pair.ParseIcons(a)
+			return err
+		}); err != nil {
+			return res, err
+		}
+		if err := s.Enter(icons); errors.Is(err, pair.ErrWrongIcons) {
+			return res, errors.New("the icons differ from the server's: start again there and enter its new ones; if the server still shows the same icons, something else answered in its place, so pair on a network you trust")
+		} else if err != nil {
+			return res, fmt.Errorf("the server stopped: %w", err)
+		}
+		conn.SetDeadline(time.Now().Add(pairFinish))
+		if err := s.Send(pair.Message{Type: pair.Match, Device: &me}); err != nil {
+			return res, err
+		}
+	} else {
+		conn.SetDeadline(time.Now().Add(pairConfirm))
+		w.say("Connected. The server has an older version, so there is nothing to enter:")
+		w.say("it shows icons too; check they are the same:")
+		sayIcons(w, s.Icons)
+		ok, err := w.yesNo("Does the server show the same 7 icons, in the same order?", false)
+		if err != nil {
+			return res, err
+		}
+		if !ok {
+			s.Send(pair.Message{Type: pair.NoMatch, Error: "the device's owner said the icons differ"})
+			return res, errors.New("stopped: the icons differ, so someone may be in between; try again, and if it happens again, pair on a network you trust")
+		}
+		if err := s.Send(pair.Message{Type: pair.Match, Device: &me}); err != nil {
+			return res, err
+		}
+		w.say("Now confirm on the server…")
 	}
-	if !ok {
-		s.Send(pair.Message{Type: pair.NoMatch, Error: "the device's owner said the icons differ"})
-		return res, errors.New("stopped: the icons differ, so someone may be in between; try again, and if it happens again, pair on a network you trust")
-	}
-	if err := s.Send(pair.Message{Type: pair.Match, Device: &me}); err != nil {
-		return res, err
-	}
-	w.say("Now confirm on the server…")
 	m, err := s.Recv()
 	if err != nil {
 		return res, fmt.Errorf("the server went away before confirming: %w", err)

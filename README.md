@@ -62,9 +62,9 @@ Get the program from [releases](https://github.com/irisariuan/snakey-protocol/re
 
 ```
 snakey setup server      # on the server: asks a few questions
-snakey device pair       # on the server: waits for a device
-snakey setup client      # on the device: press Enter, pick the server, check
-                         # both show the same 7 icons, say y on both: paired
+snakey device pair       # on the server: shows 7 icons, waits for a device
+snakey setup client      # on the device: press Enter, pick the server, type
+                         # the icons it shows: paired
 snakey device add phone          # other way: paste invite and device code by hand
 snakey device                    # on the server: menu to list, add, remove, rename devices
 sudo snakey service install server   # start at boot (systemd, launchd)

@@ -31,8 +31,8 @@ const deviceUsage = `usage: snakey device [command] [-dir DIR]
   address NAME IP         change a device's tunnel address
   passes NAME on|off      let a device hand out passes (short-lived access
                           for other devices; off by default)
-  pair [NAME]             wait for a device and add it by matching 7 icons
-                          (on the device: snakey setup client, "Match icons")
+  pair [NAME]             show 7 icons, wait for the device they are entered
+                          on and add it (on the device: snakey setup client)
   invite                  print the invite devices paste into snakey setup client
 
 -dir is the server's folder. Without it: ./snakey-server, or the folder of the
@@ -158,6 +158,19 @@ type deviceCmd struct {
 	o deviceOptions
 	// restart offers to restart the server; tests leave it nil.
 	restart func(w *wizard, path string, o deviceOptions) (bool, error)
+	// asking is closed once a question that pairing no longer needs an
+	// answer to has read its line (nil: none is open).
+	asking <-chan struct{}
+}
+
+// settle waits for the line of a question that pairing left open, so that
+// the next question gets its own.
+func (d *deviceCmd) settle() {
+	if d.asking != nil {
+		d.w.say("The question above is settled. Press Enter to go on.")
+		<-d.asking
+		d.asking = nil
+	}
 }
 
 // runDevice is the entry point the tests use: one command, no service.
@@ -267,6 +280,9 @@ func (d *deviceCmd) change(f func(*serverConfig) error) error {
 		return err
 	}
 	if d.restart != nil {
+		if !d.o.restart && !d.o.noRestart {
+			d.settle() // it asks
+		}
 		found, err := d.restart(d.w, d.configPath(), d.o)
 		if found || err != nil {
 			return err
@@ -679,11 +695,12 @@ func (d *deviceCmd) menu() error {
 		case 1:
 			var how int
 			if how, cmdErr = d.w.choose("How?", []string{
-				"Match icons with the device (on the device: snakey setup client)",
+				"Show icons to enter on the device (there: snakey setup client)",
 				"Other ways: paste the device's code, or its pin",
 			}, 0); cmdErr == nil {
 				if how == 0 {
 					cmdErr = d.pair("")
+					d.settle()
 				} else {
 					cmdErr = d.change(func(c *serverConfig) error { return d.add(c, "") })
 				}

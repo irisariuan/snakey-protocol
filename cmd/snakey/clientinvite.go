@@ -87,12 +87,31 @@ func (c *clientConfig) targets(mtu int) ([]transport.Target, error) {
 // server's pin, and the address and keys of each protocol it offers.
 // Protocols it no longer offers are dropped, and new ones added where this
 // device can use them (Mamba, Cobra and Krait need this device's Mamba key, which
-// the server must already know). The device's own keys and choices stay.
+// the server must already know). A partial invite does not name every
+// protocol: those it leaves out stay, with the server's new keys. The
+// device's own keys and choices stay.
 // It reports whether anything changed.
 func (c *clientConfig) applyInvite(inv invite) bool {
 	before, _ := json.Marshal(c)
 	ep := inv.Endpoints
 	c.ServerPin = inv.ServerPin
+	if ep.Partial {
+		if ep.QUICAddr == "" && c.QUIC != nil {
+			ep.QUICAddr = c.QUIC.Addr
+			if inv.KnockKey == "" {
+				inv.KnockKey = c.QUIC.KnockKey
+			}
+		}
+		if ep.WSURL == "" && c.WS != nil {
+			ep.WSURL, ep.PinOuter = c.WS.URL, c.WS.PinOuter
+		}
+		if ep.MambaAddr == "" && c.Mamba != nil {
+			ep.MambaAddr = c.Mamba.Addr
+		}
+		if ep.CobraAddr == "" && c.Cobra != nil {
+			ep.CobraAddr = c.Cobra.Addr
+		}
+	}
 	if ep.QUICAddr != "" {
 		q := clientCopy(c.QUIC)
 		q.Addr, q.KnockKey = ep.QUICAddr, inv.KnockKey

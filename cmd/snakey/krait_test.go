@@ -160,3 +160,31 @@ func TestKraitConfigErrors(t *testing.T) {
 		t.Errorf("bad room: %v", err)
 	}
 }
+
+// An invite that names only Krait, and says so, leaves the device's other
+// protocols alone but for the server's new keys.
+func TestPartialInvite(t *testing.T) {
+	cc := &clientConfig{
+		ServerPin: "old", QUIC: &quicClientConfig{Addr: "192.168.1.2:4443", KnockKey: "knock"},
+		WS:    &wsClientConfig{URL: "wss://192.168.1.2:4443/p", PinOuter: true},
+		Mamba: &mambaClientConfig{Addr: "192.168.1.2:7443", ServerKey: "old", Key: "mine"},
+		Cobra: &cobraClientConfig{Addr: "192.168.1.2:7443"},
+	}
+	inv := invite{Version: 1, ServerPin: "new", MambaKey: "new",
+		Endpoints: endpoints{KraitMeet: "https://meet.example.com", KraitRoom: "room", Partial: true, Order: []string{"krait"}}}
+	if !cc.applyInvite(inv) || cc.QUIC == nil || cc.WS == nil || cc.Mamba == nil || cc.Cobra == nil || cc.Krait == nil {
+		t.Fatalf("a protocol is missing: %+v", cc)
+	}
+	if cc.ServerPin != "new" || cc.Mamba.ServerKey != "new" || cc.Mamba.Key != "mine" || cc.Mamba.Addr != "192.168.1.2:7443" ||
+		cc.QUIC.KnockKey != "knock" || !cc.WS.PinOuter || cc.Krait.Meet != "https://meet.example.com" {
+		t.Errorf("%+v %+v %+v", cc.Mamba, cc.QUIC, cc.Krait)
+	}
+	inv.KnockKey = "knock2"
+	if !cc.applyInvite(inv) || cc.QUIC.KnockKey != "knock2" {
+		t.Error("the new knock key was not taken")
+	}
+	inv.Endpoints.Partial = false
+	if !cc.applyInvite(inv) || cc.QUIC != nil || cc.Mamba != nil || cc.Krait == nil || cc.Krait.Key != "mine" {
+		t.Errorf("%+v", cc)
+	}
+}

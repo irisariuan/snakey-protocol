@@ -167,6 +167,10 @@ type endpoints struct {
 	KraitMeet string   `json:"krait_meet,omitempty"`
 	KraitRoom string   `json:"krait_room,omitempty"`
 	KraitSTUN []string `json:"krait_stun,omitempty"`
+	// Partial: the invite does not name every protocol the server has. A
+	// server that knows no address of its own names only Krait; a device
+	// that has the others keeps them.
+	Partial bool `json:"partial,omitempty"`
 	// Order is the transport order written into device configs.
 	Order []string `json:"order"`
 }

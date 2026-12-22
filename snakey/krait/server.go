@@ -73,7 +73,7 @@ const (
 	recheckWait = 3 * time.Second
 	// retryMost is the longest wait before the meeting point is tried
 	// again.
-	retryMost = time.Minute
+	retryMost = 20 * time.Second
 )
 
 // Server is a Krait server.

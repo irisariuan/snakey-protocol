@@ -111,7 +111,8 @@ to addresses the device names, also inside the server's network; it sees none
 of what comes back unless it is there itself. And while a device connects, the
 addresses of the meeting point, the STUN servers and the server are reached
 outside the tunnel for a few seconds, by every program on the device, as the
-server's address is with the other protocols.
+server's address is with the other protocols. (Not in an application that binds the
+sockets itself, `Target.Control`: there only they go outside.)
 
 ## Wire format
 

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -531,4 +532,76 @@ func TestOfferPadding(t *testing.T) {
 	if o, err := parseOffer(b); err != nil || len(o.Candidates) != 2 {
 		t.Errorf("%+v, %v", o, err)
 	}
+}
+
+// Recheck finds a dead connection to the meeting point well before the
+// next ping would, and does not disturb one that works.
+func TestRecheck(t *testing.T) {
+	r := newRig(t)
+	target, _ := url.Parse(r.url)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	// Between the server and the meeting point: a network that can go
+	// silent. Nothing is closed, as after a sleep.
+	var silent atomic.Pointer[atomic.Bool]
+	var dials atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			up, err := net.Dial("tcp", target.Host)
+			if err != nil {
+				c.Close()
+				return
+			}
+			dials.Add(1)
+			dead := new(atomic.Bool)
+			silent.Store(dead)
+			pass := func(dst, src net.Conn) {
+				defer dst.Close()
+				b := make([]byte, 4096)
+				for {
+					n, err := src.Read(b)
+					if err != nil {
+						return
+					}
+					if !dead.Load() {
+						dst.Write(b[:n])
+					}
+				}
+			}
+			go pass(up, c)
+			go pass(c, up)
+		}
+	}()
+	sk, _, _ := mamba.GenerateKey()
+	srv, err := Listen(Config{Meet: "http://" + ln.Addr().String() + target.Path, STUN: []string{r.stun}, Key: sk,
+		Device: func(mamba.Key) (auth.Device, bool) { return auth.Device{}, false }},
+		&tunnel.Endpoint{Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	until := func(ok func() bool, what string) {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal(what)
+			}
+		}
+	}
+	until(srv.Online, "not online")
+	srv.Recheck()
+	time.Sleep(200 * time.Millisecond)
+	if !srv.Online() || dials.Load() != 1 {
+		t.Fatalf("a working connection was given up (%d dials)", dials.Load())
+	}
+	silent.Load().Store(true)
+	srv.Recheck()
+	until(func() bool { return dials.Load() == 2 && srv.Online() }, "not back after a recheck")
 }

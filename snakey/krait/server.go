@@ -68,6 +68,9 @@ const (
 	// notices when it is gone.
 	pingEvery = 30 * time.Second
 	pingWait  = 10 * time.Second
+	// recheckWait is how long the meeting point has to answer after
+	// Recheck.
+	recheckWait = 3 * time.Second
 	// retryMost is the longest wait before the meeting point is tried
 	// again.
 	retryMost = time.Minute
@@ -83,11 +86,12 @@ type Server struct {
 	out  outside
 	ask  asker
 
-	online atomic.Bool
-	ctx    context.Context // until Close
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	slots  chan struct{}
+	online  atomic.Bool
+	recheck chan struct{}   // holds one: Recheck was called
+	ctx     context.Context // until Close
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	slots   chan struct{}
 
 	stunMu   sync.Mutex
 	stun     []netip.AddrPort
@@ -144,6 +148,7 @@ func listenServer(cfg Config, ep *tunnel.Endpoint) (*Server, error) {
 		cfg: cfg, ep: ep, me: me, room: room,
 		out:      outside{d.Resolve, func(netip.Addr) error { return nil }, cfg.Control},
 		slots:    make(chan struct{}, maxOffers),
+		recheck:  make(chan struct{}, 1),
 		checks:   map[mamba.Key]*attempt{},
 		lastTime: map[mamba.Key]int64{},
 	}
@@ -166,6 +171,17 @@ func (s *Server) Room() string { return Room(s.cfg.Key) }
 // Online reports whether the server is at the meeting point now, so that
 // devices can find it.
 func (s *Server) Online() bool { return s.online.Load() }
+
+// Recheck looks at once whether the connection to the meeting point still
+// works, and connects again if not. For after a sleep, or when a network
+// is back: the server notices by itself, but only after a while. Sessions
+// go on.
+func (s *Server) Recheck() {
+	select {
+	case s.recheck <- struct{}{}:
+	default:
+	}
+}
 
 // Addrs are the addresses of the server's UDP sockets.
 func (s *Server) Addrs() []netip.AddrPort { return s.ms.Addrs() }
@@ -226,6 +242,9 @@ func (s *Server) wait(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.recheck:
+			wait = time.Second
+			continue
 		case <-time.After(wait/2 + rand.N(wait)):
 		}
 		wait = min(2*wait, retryMost)
@@ -261,12 +280,15 @@ func (s *Server) attend(ctx context.Context, hc *http.Client) error {
 		t := time.NewTicker(pingEvery)
 		defer t.Stop()
 		for {
+			limit := pingWait
 			select {
 			case <-ctx.Done():
 				return
 			case <-t.C:
+			case <-s.recheck:
+				limit = recheckWait
 			}
-			pctx, pcancel := context.WithTimeout(ctx, pingWait)
+			pctx, pcancel := context.WithTimeout(ctx, limit)
 			err := ws.Ping(pctx)
 			pcancel()
 			if err != nil {

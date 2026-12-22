@@ -13,6 +13,10 @@ import (
 
 const defaultName = "utun"
 
+// dummy4 is the IPv4 dummy address (RFC 7600, in IANA's registry of
+// special addresses): no host has it.
+var dummy4 = netip.MustParsePrefix("192.0.0.8/32")
+
 // Configure applies the settings with ifconfig and route. It can be called
 // again with new settings: what is new is added first, what is no longer
 // wanted is removed after. The server pin and address changes are tested
@@ -24,6 +28,18 @@ func (d *Device) Configure(s Settings) error {
 	// The on-link routes of the addresses are appended below: never into
 	// the caller's array (cmd/snakey passes the session's Params.Routes).
 	s.Routes = slices.Clip(s.Routes)
+	// macOS adds routes only to an interface that has an address of their
+	// family ("Network is unreachable" otherwise). Where the settings
+	// have none, as before the first connection, IPv4 gets a stand-in
+	// that goes when a real address comes.
+	lacks := func(v4 bool) bool {
+		is := func(p netip.Prefix) bool { return p.Addr().Is4() == v4 }
+		return (slices.ContainsFunc(s.Routes, is) || slices.ContainsFunc(s.Block, is)) && !slices.ContainsFunc(s.Addresses, is)
+	}
+	lacks6 := lacks(false)
+	if lacks(true) {
+		s.Addresses = append(slices.Clip(s.Addresses), dummy4)
+	}
 	var addedAddrs, addedRoutes []netip.Prefix
 	// On a failure, what was added stays recorded: a retry must not add
 	// it again ("route add" refuses a route that exists) and the next
@@ -91,12 +107,9 @@ func (d *Device) Configure(s Settings) error {
 			return fail(err)
 		}
 	}
-	// macOS adds IPv6 routes only to an interface that has an IPv6
-	// address ("Network is unreachable" otherwise); a link-local one will
-	// do, and nobody is reached or reachable by it. It stays: the ones
-	// macOS makes next to a session's address do too.
-	is6 := func(p netip.Prefix) bool { return p.Addr().Is6() }
-	if !d.linkLocal && slices.ContainsFunc(routes, is6) && !slices.ContainsFunc(s.Addresses, is6) {
+	if lacks6 && !d.linkLocal {
+		// For IPv6 a link-local address does. It stays, as those macOS
+		// makes next to a session's address do.
 		if err := run("ifconfig", d.name, "inet6", "fe80::1%"+d.name, "prefixlen", "64", "alias"); err != nil {
 			return fail(err)
 		}
@@ -182,8 +195,8 @@ func (d *Device) Configure(s Settings) error {
 }
 
 // addRoute runs "route add" and says when the system refused the route:
-// route itself ends with 0 all the same. One that is there already, of
-// another program's, is left as it is.
+// route itself ends with 0 all the same. One that is there already
+// (another program's) is no error: the traffic goes where that one says.
 func addRoute(args ...string) error {
 	args = append([]string{"-n", "add"}, args...)
 	cmd, cancel := Command("route", args...)
@@ -378,7 +391,7 @@ func (d *Device) DropPinsExcept(keep netip.Addr) {
 		if _, pinned := d.pins[r.Addr()]; pinned || r.Addr() == keep {
 			return false
 		}
-		if run("route", "-n", "add", family(r.Addr()), "-net", r.String(), "-interface", d.name) != nil {
+		if addRoute(family(r.Addr()), "-net", r.String(), "-interface", d.name) != nil {
 			return false
 		}
 		d.routes = append(d.routes, r)

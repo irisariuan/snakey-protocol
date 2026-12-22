@@ -421,13 +421,16 @@ func usable(nets []netip.Prefix, skip []netip.Addr) func(netip.AddrPort) bool {
 		if ap.Port() == 0 || !a.IsValid() || a.Zone() != "" || slices.Contains(skip, a) {
 			return false
 		}
+		if slices.ContainsFunc(nets, func(n netip.Prefix) bool { return a == broadcast(n) }) {
+			return false
+		}
 		if public(a) {
 			return true
 		}
 		if !a.IsGlobalUnicast() && !(allowLoopback && a.IsLoopback()) {
 			return false
 		}
-		return slices.ContainsFunc(nets, func(n netip.Prefix) bool { return n.Contains(a) && a != broadcast(n) })
+		return slices.ContainsFunc(nets, func(n netip.Prefix) bool { return n.Contains(a) })
 	}
 }
 

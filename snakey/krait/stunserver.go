@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/ipv4"
@@ -25,7 +26,11 @@ func ListenSTUN(addr string) (*STUNServer, error) {
 	for _, n := range []string{"udp4", "udp6"} {
 		pc, err := net.ListenPacket(n, addr)
 		if err != nil {
-			errs = append(errs, err) // one IP version is enough
+			if errors.Is(err, syscall.EADDRINUSE) {
+				s.Close() // half a server would look like a working one
+				return nil, err
+			}
+			errs = append(errs, err) // no such IP version here, or not for this address
 			continue
 		}
 		c := pc.(*net.UDPConn)

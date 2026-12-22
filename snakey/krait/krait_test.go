@@ -3,6 +3,7 @@ package krait
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -253,7 +254,7 @@ func TestManyOffers(t *testing.T) {
 	}
 	defer silent.Close()
 	r.srv.stunMu.Lock() // answers wait for this one for 1.5 s
-	r.srv.stun, r.srv.stunTime = []netip.AddrPort{silent.LocalAddr().(*net.UDPAddr).AddrPort()}, time.Now()
+	r.srv.stun, r.srv.stunNext = []netip.AddrPort{silent.LocalAddr().(*net.UDPAddr).AddrPort()}, time.Now().Add(time.Hour)
 	r.srv.stunMu.Unlock()
 	me, _ := dhKey(r.t.Key)
 	room, _ := roomURL(r.t.Meet, r.t.Room)
@@ -284,6 +285,38 @@ func TestManyOffers(t *testing.T) {
 	roundTrip(t, s, 1)
 }
 
+// A server whose resolver hangs answers devices all the same, however many
+// come at once.
+func TestServerResolverHangs(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	r := newRig(t)
+	r.srv.stunMu.Lock()
+	r.srv.stun, r.srv.stunNext = nil, time.Time{}
+	r.srv.out.resolve = func(ctx context.Context, _ string) ([]netip.Addr, error) {
+		select {
+		case <-ctx.Done():
+		case <-release:
+		}
+		return nil, errors.New("no answer")
+	}
+	r.srv.stunMu.Unlock()
+	start := time.Now()
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Go(func() { r.srv.stunServers(t.Context()) })
+	}
+	s, err := Dial(t.Context(), r.t, dialer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	wg.Wait()
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("took %v", d)
+	}
+}
+
 // With the resolver away, the names are waited for once, not one by one.
 func TestSlowLookups(t *testing.T) {
 	o := outside{resolve: func(context.Context, string) ([]netip.Addr, error) {
@@ -298,10 +331,10 @@ func TestSlowLookups(t *testing.T) {
 }
 
 func TestUsableEdges(t *testing.T) {
-	may := usable([]netip.Prefix{netip.MustParsePrefix("192.168.1.10/24")}, []netip.Addr{netip.MustParseAddr("192.168.1.77")})
+	may := usable([]netip.Prefix{netip.MustParsePrefix("192.168.1.10/24"), netip.MustParsePrefix("9.9.9.10/24")}, []netip.Addr{netip.MustParseAddr("192.168.1.77")})
 	for a, want := range map[string]bool{
 		"192.168.1.20:5": true, "8.8.8.8:5": true, "192.168.1.255:5": false, "192.168.1.77:5": false,
-		"192.168.2.1:5": false, "255.255.255.255:5": false, "224.0.0.1:5": false, "0.0.0.0:5": false, "8.8.8.8:0": false,
+		"192.168.2.1:5": false, "255.255.255.255:5": false, "224.0.0.1:5": false, "0.0.0.0:5": false, "8.8.8.8:0": false, "9.9.9.255:5": false, "9.9.9.9:5": true,
 	} {
 		if may(netip.MustParseAddrPort(a)) != want {
 			t.Errorf("%s: %v", a, !want)

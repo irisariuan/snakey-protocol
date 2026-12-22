@@ -60,6 +60,10 @@ const (
 	clockOff = time.Hour
 	// stunKeep is how long the STUN servers' addresses are kept.
 	stunKeep = 5 * time.Minute
+	// stunRetry is how long until the next try if one was not found, and
+	// stunWait how long an attempt waits for the lookup.
+	stunRetry = 30 * time.Second
+	stunWait  = time.Second
 	// pingEvery keeps the connection to the meeting point open, and
 	// notices when it is gone.
 	pingEvery = 30 * time.Second
@@ -80,13 +84,15 @@ type Server struct {
 	ask  asker
 
 	online atomic.Bool
+	ctx    context.Context // until Close
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	slots  chan struct{}
 
 	stunMu   sync.Mutex
 	stun     []netip.AddrPort
-	stunTime time.Time
+	stunNext time.Time     // when to look them up again
+	stunBusy chan struct{} // a lookup is running; closed when done
 
 	mu sync.Mutex
 	// checks holds each device's running attempt, lastTime the time of
@@ -141,16 +147,16 @@ func listenServer(cfg Config, ep *tunnel.Endpoint) (*Server, error) {
 		checks:   map[mamba.Key]*attempt{},
 		lastTime: map[mamba.Key]int64{},
 	}
+	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.ms, err = mamba.Listen(cfg.Listen, mamba.Config{
 		Key: cfg.Key, Device: cfg.Device, NoOffload: cfg.NoOffload, Passthrough: cfg.Passthrough,
 		Control: cfg.Control, Transport: "krait", Stray: s.stray,
 	}, ep)
 	if err != nil {
+		s.cancel()
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	s.cancel = cancel
-	s.wg.Go(func() { s.wait(ctx) })
+	s.wg.Go(func() { s.wait(s.ctx) })
 	return s, nil
 }
 
@@ -250,7 +256,7 @@ func (s *Server) attend(ctx context.Context, hc *http.Client) error {
 	ws.SetReadLimit(meet.IDSize + meet.MaxMessage)
 	s.online.Store(true)
 	s.ep.Logger().Info("krait: waiting at the meeting point")
-	go s.stunServers(ctx) // so that the first device need not wait for it
+	s.wg.Go(func() { s.stunServers(ctx) }) // so that the first device need not wait for it
 	go func() {
 		t := time.NewTicker(pingEvery)
 		defer t.Stop()
@@ -303,17 +309,42 @@ func (s *Server) attend(ctx context.Context, hc *http.Client) error {
 	}
 }
 
-// stunServers returns the STUN servers' addresses. They are looked up only
-// now and then, so that a slow resolver does not hold up every device.
+// stunServers returns the STUN servers' addresses. One lookup serves all
+// attempts, now and then, and none waits long for it: without an answer the
+// last known addresses are used, or none.
 func (s *Server) stunServers(ctx context.Context) []netip.AddrPort {
 	s.stunMu.Lock()
-	defer s.stunMu.Unlock()
-	if len(s.stun) == 0 || time.Since(s.stunTime) > stunKeep {
-		port4, port6 := s.ports()
-		if got := s.out.stunAddrs(ctx, s.cfg.STUN, port4 != 0, port6 != 0); len(got) > 0 {
-			s.stun, s.stunTime = got, time.Now()
+	if s.stunBusy == nil && time.Now().After(s.stunNext) {
+		done := make(chan struct{})
+		s.stunBusy = done
+		s.wg.Go(func() {
+			port4, port6 := s.ports()
+			got := s.out.stunAddrs(s.ctx, s.cfg.STUN, port4 != 0, port6 != 0)
+			s.stunMu.Lock()
+			defer s.stunMu.Unlock()
+			keep := stunKeep
+			if len(got) < len(s.cfg.STUN) {
+				keep = stunRetry
+			}
+			if len(got) >= len(s.stun) || len(got) == len(s.cfg.STUN) {
+				s.stun = got
+			}
+			s.stunNext = time.Now().Add(keep)
+			s.stunBusy = nil
+			close(done)
+		})
+	}
+	busy := s.stunBusy
+	s.stunMu.Unlock()
+	if busy != nil {
+		select {
+		case <-busy:
+		case <-ctx.Done():
+		case <-time.After(stunWait):
 		}
 	}
+	s.stunMu.Lock()
+	defer s.stunMu.Unlock()
 	return s.stun
 }
 

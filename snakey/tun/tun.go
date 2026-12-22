@@ -82,6 +82,19 @@ func (d *Device) addCleanup(key string, undo func()) {
 	d.cleanup[key] = undo
 }
 
+// undoExcept undoes and forgets what was recorded under the keys that
+// start with prefix, except keep's.
+func (d *Device) undoExcept(prefix string, keep []string) {
+	d.cmu.Lock()
+	defer d.cmu.Unlock()
+	for key, undo := range d.cleanup {
+		if strings.HasPrefix(key, prefix) && !slices.Contains(keep, key) {
+			undo()
+			delete(d.cleanup, key)
+		}
+	}
+}
+
 // keepTried records, when Configure fails part way, what it had already
 // put in place on top of what the device had, so that a later Configure
 // neither adds it twice nor leaves it behind.

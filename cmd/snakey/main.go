@@ -550,10 +550,12 @@ var (
 )
 
 // settings turns session parameters into interface settings. When all
-// IPv4 traffic goes through the tunnel and the server routes no IPv6, the
-// interface also takes all IPv6 and drops it: otherwise IPv6 would quietly
-// bypass a tunnel that is meant to carry everything. That is so without the
-// kill switch too, for as long as the tunnel, and its interface, is up.
+// IPv4 traffic goes through the tunnel, the interface also takes the IPv6
+// the server does not route, where it is dropped (by this client, or by the
+// server if it gave the device an IPv6 address): otherwise IPv6 would
+// quietly bypass a tunnel that is meant to carry everything. That is so
+// without the kill switch too, for as long as the tunnel, and its
+// interface, is up.
 func (r *clientRunner) settings(p tunnel.Params, keep netip.Addr) tun.Settings {
 	set := tun.Settings{MTU: p.MTU, Addresses: p.Addresses}
 	if r.cfg.NoRoutes {
@@ -561,15 +563,35 @@ func (r *clientRunner) settings(p tunnel.Params, keep netip.Addr) tun.Settings {
 	}
 	set.Routes = withoutKeep(p.Routes, keep)
 	set.Keep = keep
-	var default4, any6 bool
-	for _, rt := range p.Routes {
-		default4 = default4 || rt.Masked() == all4
-		any6 = any6 || rt.Addr().Is6()
-	}
-	if default4 && !any6 {
-		set.Block = []netip.Prefix{all6}
+	if len(unrouted(p.Routes, all4)) == 0 {
+		set.Block = unrouted(p.Routes, all6)
 	}
 	return set
+}
+
+// unrouted returns what of all (a default route) routes leaves to the
+// normal network, as far as default routes go: all, one half of it, or
+// nothing. Narrower routes do not count; they win over the result anyway.
+func unrouted(routes []netip.Prefix, all netip.Prefix) []netip.Prefix {
+	half := func(first byte) netip.Prefix {
+		b := all.Addr().AsSlice()
+		b[0] = first
+		a, _ := netip.AddrFromSlice(b)
+		return netip.PrefixFrom(a, 1)
+	}
+	has := func(p netip.Prefix) bool {
+		return slices.ContainsFunc(routes, func(r netip.Prefix) bool { return r.Masked() == p })
+	}
+	low, high := half(0), half(0x80)
+	switch {
+	case has(all) || has(low) && has(high):
+		return nil
+	case has(low):
+		return []netip.Prefix{high}
+	case has(high):
+		return []netip.Prefix{low}
+	}
+	return []netip.Prefix{all}
 }
 
 // withoutKeep leaves out a host route for keep, the address the tunnel

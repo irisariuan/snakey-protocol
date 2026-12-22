@@ -387,8 +387,8 @@ snakey client -config client.json
   that belongs in the tunnel is dropped, not sent over the normal network.
   - It blocks what the server's routes cover. With `"routes": ["0.0.0.0/0"]`
     that is all IPv4 traffic except the local network.
-  - If all IPv4 goes through the tunnel and the server routes no IPv6, all
-    IPv6 is blocked as well, so it cannot go around the tunnel.
+  - If all IPv4 goes through the tunnel, the IPv6 the server does not route is
+    blocked as well, so it cannot go around the tunnel.
   - On its very first run a device does not know the server's routes yet, so
     it blocks **everything** until the first connection. After that it
     remembers the routes (in `client.state.json`, next to the config) and
@@ -397,8 +397,10 @@ snakey client -config client.json
     crashes, the interface goes away and traffic uses the normal network. It
     is not a firewall rule that survives the program.
 - `"no_kill_switch": true` turns it off: the interface exists only while the
-  tunnel is up. The client wizard asks. While the tunnel is up and carries all
-  IPv4 but no IPv6, IPv6 is still blocked.
+  tunnel is up. The client wizard asks. IPv6 is still blocked
+  as above while the tunnel is up. If this computer's own IPv4 runs over IPv6
+  (464XLAT in a program, another VPN underneath), that cannot work with
+  `0.0.0.0/0`: use narrower `routes`, or `"no_routes": true` and your own.
 - Tested by pausing the client process for about a minute and by stopping the
   server, not yet by putting a real laptop or phone to sleep.
 

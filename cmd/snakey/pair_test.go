@@ -184,7 +184,7 @@ func TestPairWrongIcons(t *testing.T) {
 	cdir := filepath.Join(t.TempDir(), "cli")
 	err := runClientSetup(answers("tv", "", pairPrefix+ln.Addr().String(), strings.Join(icons, ",")), &cout, cdir)
 	srvErr := waitServer(t, srvDone, ln, err)
-	if err == nil || srvErr == nil || !strings.Contains(err.Error(), "not the server's icons") || !strings.Contains(srvErr.Error(), "wrong icons") {
+	if err == nil || srvErr == nil || !strings.Contains(err.Error(), "the icons differ from the server's") || !strings.Contains(srvErr.Error(), "wrong icons") {
 		t.Fatalf("device %v\n%s\nserver %v\n%s", err, cout.String(), srvErr, sout.String())
 	}
 	if len(loadServer(t, sdir).Devices) != 0 {
@@ -226,6 +226,42 @@ func TestPairOlderDevice(t *testing.T) {
 			t.Fatalf("%v: %d devices", c.answers, n)
 		}
 		conn.Close()
+	}
+}
+
+// A question about an older device that nobody answers does not hold up
+// the device on which the icons are entered.
+func TestPairWhileAskedAboutOlderDevice(t *testing.T) {
+	sdir := setupTestServer(t)
+	ln := heldListener(t)
+	nearby(t)
+	in, typed := io.Pipe()
+	defer typed.Close()
+	var sout, cout syncBuffer
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- runDevice(in, &sout, "pair", sdir, "") }()
+	icons := shownIcons(t, &sout)
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := pair.Dial(conn); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; !strings.Contains(sout.String(), "Compare other icons"); i++ {
+		if i > 1000 {
+			t.Fatal("not asked")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	err = runClientSetup(answers("tv", "", ln.Addr().String(), icons, "", "", ""), &cout, filepath.Join(t.TempDir(), "cli"))
+	srvErr := waitServer(t, srvDone, ln, err)
+	if err != nil || srvErr != nil {
+		t.Fatalf("device: %v\n%s\nserver: %v\n%s", err, cout.String(), srvErr, sout.String())
+	}
+	if len(loadServer(t, sdir).Devices) != 1 {
+		t.Fatal("not added")
 	}
 }
 

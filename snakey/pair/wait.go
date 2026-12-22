@@ -65,7 +65,8 @@ type WaitOptions struct {
 	Code *Code
 	// Allow says which addresses devices may connect from (nil: any).
 	Allow func(netip.Addr) bool
-	// Changed is called when Older may have changed (nil: not needed).
+	// Changed is called when Older or TurnedAway may have changed (nil:
+	// not needed).
 	Changed func()
 }
 
@@ -84,6 +85,8 @@ type Waiter struct {
 	older    *Older
 	olderS   *Session
 	hadOlder bool // one older device per wait: each is a guess
+	hidden   int  // devices that saw this server's key and did not show theirs
+	turned   bool // an older device was turned away
 	agreed   bool // the person at the server said its icons match
 	olderMsg *Message
 }
@@ -106,6 +109,15 @@ func (w *Waiter) Older() *Older {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.older
+}
+
+// TurnedAway says that an older device came that this wait could not take
+// (it takes one, and none after a connection that broke off halfway): the
+// person has to start a new wait to compare icons.
+func (w *Waiter) TurnedAway() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.turned
 }
 
 // Compare passes what the person at the server says about the icons of
@@ -173,7 +185,8 @@ func (w *Waiter) accept() {
 		}
 		retries = 0
 		ra, _ := netip.ParseAddrPort(conn.RemoteAddr().String())
-		if ip := ra.Addr().Unmap(); w.add(conn, ip) {
+		ip := ra.Addr().Unmap()
+		if w.add(conn, ip) {
 			go w.serve(conn)
 		} else {
 			conn.Close()
@@ -184,6 +197,11 @@ func (w *Waiter) accept() {
 func (w *Waiter) add(conn net.Conn, ip netip.Addr) bool {
 	if w.o.Allow != nil && !w.o.Allow(ip) {
 		return false
+	}
+	if ip.Is6() { // a network, not an address, is what one machine has
+		if p, err := ip.WithZone("").Prefix(64); err == nil {
+			ip = p.Addr()
+		}
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -207,12 +225,24 @@ func (w *Waiter) drop(conn net.Conn) {
 	conn.Close()
 }
 
-// serve runs one connection: a failure before a guess was made says
-// nothing to either side, and the server goes on waiting.
+// serve runs one connection. A device that has the server's key knows the
+// icons to compare, so one that then leaves without showing its own key
+// may be trying again and again until they are those of someone else's
+// screen. hidden counts these, and after one no older device is taken.
+// Entering icons goes on: it does not depend on those keys.
 func (w *Waiter) serve(conn net.Conn) {
 	conn.SetDeadline(time.Now().Add(handshakeTime))
-	s, err := w.kind.accept(conn, w.o.Code != nil)
+	shown := false
+	s, err := w.kind.accept(conn, w.o.Code != nil, func() {
+		shown = true
+		w.mu.Lock()
+		w.hidden++
+		w.mu.Unlock()
+	})
 	if err != nil {
+		if shown && w.o.Code == nil {
+			w.end(Result{Err: ErrGone}, nil) // no device can be taken now
+		}
 		w.drop(conn)
 		return
 	}
@@ -220,6 +250,9 @@ func (w *Waiter) serve(conn net.Conn) {
 		w.serveOlder(s, conn)
 		return
 	}
+	w.mu.Lock()
+	w.hidden--
+	w.mu.Unlock()
 	conn.SetDeadline(time.Time{}) // the person has as long as the wait
 	err = w.o.Code.Check(s)
 	switch {
@@ -251,7 +284,11 @@ func (w *Waiter) serveOlder(s *Session, conn net.Conn) {
 	defer until.Stop()
 	conn.SetDeadline(time.Now().Add(compareTime))
 	w.mu.Lock()
-	if w.ended || w.hadOlder {
+	w.hidden--
+	// Another device that has not shown its key yet may be the same
+	// stranger's, who shows only the one that fits.
+	if w.ended || w.hadOlder || w.hidden > 0 {
+		w.hadOlder, w.turned = true, true
 		w.mu.Unlock()
 		w.drop(conn)
 		return

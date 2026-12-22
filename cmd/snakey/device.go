@@ -158,6 +158,19 @@ type deviceCmd struct {
 	o deviceOptions
 	// restart offers to restart the server; tests leave it nil.
 	restart func(w *wizard, path string, o deviceOptions) (bool, error)
+	// asking is closed once a question that pairing no longer needs an
+	// answer to has read its line (nil: none is open).
+	asking <-chan struct{}
+}
+
+// settle waits for the line of a question that pairing left open, so that
+// the next question gets its own.
+func (d *deviceCmd) settle() {
+	if d.asking != nil {
+		d.w.say("The question above is settled. Press Enter to go on.")
+		<-d.asking
+		d.asking = nil
+	}
 }
 
 // runDevice is the entry point the tests use: one command, no service.
@@ -267,6 +280,7 @@ func (d *deviceCmd) change(f func(*serverConfig) error) error {
 		return err
 	}
 	if d.restart != nil {
+		d.settle()
 		found, err := d.restart(d.w, d.configPath(), d.o)
 		if found || err != nil {
 			return err
@@ -684,6 +698,7 @@ func (d *deviceCmd) menu() error {
 			}, 0); cmdErr == nil {
 				if how == 0 {
 					cmdErr = d.pair("")
+					d.settle()
 				} else {
 					cmdErr = d.change(func(c *serverConfig) error { return d.add(c, "") })
 				}

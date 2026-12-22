@@ -123,8 +123,8 @@ RFC 9382, tied to that key). Someone who does not see the server's screen, on
 the network or in between, can only guess: 7 icons out of 64 are right 1 time
 in 2^42 (about 4.4 trillion). A wrong entry ends the server's wait, typing
 mistakes included; run `snakey device pair` again and it shows new icons. The
-device finds out in the same way whether the server is the one whose icons you
-typed.
+device checks the server in the same way. So if you typed the icons right and
+they are still refused, someone may be in between: pair on a network you trust.
 
 **With an older version on one side** the two compare icons, as they did
 before. The device then shows 7 icons of its own and says that the server has
@@ -134,7 +134,9 @@ it. Answer n if you did not expect it. After a y on both sides that the icons
 are the same, the device is added. These icons come from the one-time key, to
 which the device commits before it sees the server's half (as in ZRTP, RFC
 6189 section 4.4.1.1, and Matrix's emoji verification), so someone in between
-gets one blind guess here too. A wait takes one older device.
+gets one blind guess here too. For that a wait takes one older device, and none
+after a connection that broke off halfway; the server says so when it turns one
+away.
 
 The nearby list uses multicast DNS (service `_snakey-pair._tcp`, as Bonjour
 does); the server waits on TCP port 7445. From away, that port must reach the

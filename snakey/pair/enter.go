@@ -22,17 +22,21 @@ import (
 // Nobody confirms on the server: only a device whose person sees the
 // server's screen can send proof A. Someone in the middle has a different
 // th with each side, so the proofs cannot be passed on. A connection that
-// stops before proof A has learnt nothing. Proof A is the one thing that
+// stops before proof A has learnt nothing: up to there the server answers
+// every share alike. Proof A is the one thing that
 // tests a guess at the server, and a Code takes a single one, right or
 // wrong: a stranger's chance per wait is 1 in 2^42, as when the person
 // compares icons. A false server likewise tests one guess for each time
 // the person enters the icons.
 
-// ErrWrongIcons is returned when the entered icons are not the server's.
+// ErrWrongIcons is returned when the icons entered on the device and those
+// of the server differ: a mistake, or a side that does not know them.
 var ErrWrongIcons = errors.New("pair: these are not the server's icons")
 
 // ErrCodeUsed is returned when a Code has already been tried.
 var ErrCodeUsed = errors.New("pair: the icons were already tried; the server needs new ones")
+
+var errStopped = errors.New("pair: the other side stopped the pairing")
 
 // Code is the icons a server shows for one wait.
 type Code struct {
@@ -71,11 +75,9 @@ func (s *Session) recvEntry() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if m.Type == NoMatch && m.Error != "" {
-		return nil, errors.New(m.Error)
-	}
+	// The other side has proven nothing yet: its words are not passed on.
 	if m.Type != Entry {
-		return nil, errShare
+		return nil, errStopped
 	}
 	return m.Proof, nil
 }
@@ -99,6 +101,9 @@ func (s *Session) Enter(icons Icons) error {
 		return err
 	}
 	k, err := p.finish(share)
+	if errors.Is(err, errZero) {
+		return ErrWrongIcons // an honest server's share does not do that
+	}
 	if err != nil {
 		return err
 	}
@@ -134,10 +139,12 @@ func (c *Code) Check(s *Session) error {
 	if err != nil {
 		return err
 	}
-	k, err := p.finish(share)
-	if err != nil {
-		return err
+	k, bad := p.finish(share)
+	if bad != nil && !errors.Is(bad, errZero) {
+		return bad // no point on the curve, whatever the icons are
 	}
+	// errZero says that the device knows the icons, or guessed them: it
+	// must look like any other share until the guess is counted.
 	if err := s.Send(Message{Type: Entry, Proof: p.share}); err != nil {
 		return err
 	}
@@ -153,7 +160,7 @@ func (c *Code) Check(s *Session) error {
 		s.Send(Message{Type: NoMatch, Error: ErrCodeUsed.Error()})
 		return ErrCodeUsed
 	}
-	if !hmac.Equal(proof, k.proofA) {
+	if bad != nil || !hmac.Equal(proof, k.proofA) {
 		s.Send(Message{Type: NoMatch, Error: ErrWrongIcons.Error()})
 		return ErrWrongIcons
 	}

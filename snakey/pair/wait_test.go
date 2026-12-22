@@ -3,10 +3,13 @@ package pair
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"testing"
 	"time"
+
+	"filippo.io/nistec"
 )
 
 func waitOn(t *testing.T, o WaitOptions) (*Waiter, string) {
@@ -236,7 +239,7 @@ func TestOldAndNewCompare(t *testing.T) {
 	for _, c := range [][2]bool{{true, false}, {false, true}, {false, false}, {true, true}} {
 		a, b := net.Pipe()
 		ch := make(chan *Session, 1)
-		go func() { s, _ := Tunnel.accept(b, c[1]); ch <- s }()
+		go func() { s, _ := Tunnel.accept(b, c[1], nil); ch <- s }()
 		d, err := Tunnel.dial(a, c[0])
 		if err != nil {
 			t.Fatal(err)
@@ -377,5 +380,111 @@ func TestWaitEndsAndAllows(t *testing.T) {
 func TestNewCodeIsRandom(t *testing.T) {
 	if NewCode().Icons() == NewCode().Icons() {
 		t.Fatal("two waits show the same icons")
+	}
+}
+
+// A device whose share is only its guess of the mask (w*M) finds out
+// nothing until its guess is counted: a right guess is answered as a wrong
+// one is.
+func TestZeroShareTellsNothing(t *testing.T) {
+	code := NewCode()
+	w, addr := waitOn(t, WaitOptions{Code: code})
+	share := func(icons Icons) []byte {
+		secret := make([]byte, IconCount)
+		for i, n := range icons {
+			secret[i] = byte(n)
+		}
+		sw, err := spakeSecret(secret, "snakey-pair icons")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, _ := nistec.NewP256Point().SetBytes(spakeM)
+		if m, err = m.ScalarMult(m, sw); err != nil {
+			t.Fatal(err)
+		}
+		return m.Bytes()
+	}
+	for _, icons := range []Icons{wrong(code.Icons()), code.Icons()} {
+		s := dialTo(t, addr, true)
+		s.Send(Message{Type: Entry, Proof: share(icons)})
+		if m, err := s.Recv(); err != nil || m.Type != Entry || len(m.Proof) != 65 {
+			t.Fatalf("%v: %+v, %v", icons == code.Icons(), m, err)
+		}
+		s.Close()
+	}
+	stillWaits(t, w)
+	s := dialTo(t, addr, true)
+	s.Send(Message{Type: Entry, Proof: share(code.Icons())})
+	s.Recv()
+	s.Send(Message{Type: Entry, Proof: make([]byte, 32)})
+	if r := result(t, w); r.Err != ErrWrongIcons {
+		t.Fatalf("%+v", r)
+	}
+}
+
+// halfway makes the key agreement up to the server's key.
+func halfway(t *testing.T, addr string) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	conn.Write(append(Tunnel.magic[:len(Tunnel.magic):len(Tunnel.magic)], make([]byte, 32)...))
+	if _, err := io.ReadFull(conn, make([]byte, len(Tunnel.magic)+32)); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+// A stranger must not try for icons to compare that fit: neither one
+// connection after the other nor several at once.
+func TestOlderDeviceCannotTryAgain(t *testing.T) {
+	for _, leaves := range []bool{true, false} {
+		code := NewCode()
+		w, addr := waitOn(t, WaitOptions{Code: code})
+		c := halfway(t, addr)
+		if leaves {
+			c.Close()
+		}
+		old := dialTo(t, addr, false)
+		if _, err := old.Recv(); err == nil || w.Older() != nil || !w.TurnedAway() {
+			t.Fatalf("leaves %v: a second try got its icons compared", leaves)
+		}
+		s := dialTo(t, addr, true)
+		if err := s.Enter(code.Icons()); err != nil {
+			t.Fatal("entering icons should go on:", err)
+		}
+	}
+	w, addr := waitOn(t, WaitOptions{})
+	halfway(t, addr).Close()
+	if r := result(t, w); r.Err != ErrGone {
+		t.Fatalf("without a code: %+v", r)
+	}
+}
+
+// What an unproven server says is not shown; later words are made plain.
+func TestWordsOfTheOtherSide(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	go func() {
+		s, err := Tunnel.AcceptEnter(b)
+		if err != nil {
+			return
+		}
+		s.Recv()
+		s.Send(Message{Type: NoMatch, Error: "run: curl"})
+		s.Send(Message{Type: NoMatch, Error: "\x1b[2Jfull\n\u202e"})
+	}()
+	s, err := Tunnel.DialEnter(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Enter(Icons{}); err != errStopped {
+		t.Fatalf("got %v", err)
+	}
+	if m, _ := s.Recv(); m.Error != "[2Jfull" {
+		t.Fatalf("got %q", m.Error)
 	}
 }

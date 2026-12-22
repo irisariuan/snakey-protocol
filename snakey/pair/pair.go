@@ -51,8 +51,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -184,13 +186,16 @@ func (k *Kind) dial(conn net.Conn, enter bool) (*Session, error) {
 }
 
 // Accept is the server side of a pairing of kind k (see Accept).
-func (k *Kind) Accept(conn net.Conn) (*Session, error) { return k.accept(conn, false) }
+func (k *Kind) Accept(conn net.Conn) (*Session, error) { return k.accept(conn, false, nil) }
 
 // AcceptEnter is Accept for a server that shows icons to enter; the
 // session's Entering says whether the device can take them.
-func (k *Kind) AcceptEnter(conn net.Conn) (*Session, error) { return k.accept(conn, true) }
+func (k *Kind) AcceptEnter(conn net.Conn) (*Session, error) { return k.accept(conn, true, nil) }
 
-func (k *Kind) accept(conn net.Conn, enter bool) (*Session, error) {
+// accept calls showing just before it sends the server's key. From then
+// on the device can work out the icons to compare, before it has shown its
+// own key: one that leaves there has had a guess at them.
+func (k *Kind) accept(conn net.Conn, enter bool, showing func()) (*Session, error) {
 	buf := make([]byte, len(k.magic)+32)
 	if _, err := io.ReadFull(conn, buf); err != nil {
 		return nil, fmt.Errorf("pair: no hello from the device: %w", err)
@@ -208,6 +213,9 @@ func (k *Kind) accept(conn net.Conn, enter bool) (*Session, error) {
 		return nil, err
 	}
 	serverPub := publicKey(priv, enter)
+	if showing != nil {
+		showing()
+	}
 	if _, err := conn.Write(append(k.magic[:len(k.magic):len(k.magic)], serverPub...)); err != nil {
 		return nil, err
 	}
@@ -328,7 +336,20 @@ func (s *Session) Recv() (Message, error) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return m, fmt.Errorf("pair: bad message: %w", err)
 	}
+	m.Error, m.Name = plain(m.Error), plain(m.Name)
 	return m, nil
+}
+
+// plain makes the other side's words safe to show: one short line without
+// control or formatting characters (terminal escapes, bidi overrides).
+func plain(s string) string {
+	n := 0
+	return strings.Map(func(r rune) rune {
+		if n++; n > 200 || !unicode.IsPrint(r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // Close closes the link.

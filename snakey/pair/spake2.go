@@ -38,7 +38,13 @@ func mustHex(s string) []byte {
 	return b
 }
 
-var errShare = errors.New("pair: bad proof from the other side")
+var (
+	errShare = errors.New("pair: bad proof from the other side")
+	// errZero: the shared point is infinity. A side that sends w'*M (or
+	// w'*N) for a guess w' gets this only when the guess is right, so it
+	// must not show before the guess is counted.
+	errZero = errors.New("pair: the shared point is infinity")
+)
 
 // spake is one side of a run.
 type spake struct {
@@ -124,7 +130,7 @@ func (s *spake) finish(peer []byte) (spakeKeys, error) {
 		return out, err
 	}
 	if out.k = k.Bytes(); len(out.k) != 65 {
-		return spakeKeys{}, errShare
+		return spakeKeys{}, errZero
 	}
 	pA, pB := s.share, peer
 	if !s.a {

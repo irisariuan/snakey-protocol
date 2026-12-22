@@ -352,6 +352,9 @@ func plain(s string) string {
 	}, s)
 }
 
+// LocalAddr is this side's address on the link.
+func (s *Session) LocalAddr() net.Addr { return s.conn.LocalAddr() }
+
 // Close closes the link.
 func (s *Session) Close() error { return s.conn.Close() }
 

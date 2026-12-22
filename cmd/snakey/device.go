@@ -280,7 +280,7 @@ func (d *deviceCmd) change(f func(*serverConfig) error) error {
 		return err
 	}
 	if d.restart != nil {
-		if !d.o.restart {
+		if !d.o.restart && !d.o.noRestart {
 			d.settle() // it asks
 		}
 		found, err := d.restart(d.w, d.configPath(), d.o)

@@ -119,6 +119,9 @@ decrypted and filtered by SNI at the border ([Zohaib et al., USENIX Security
 - **Cobra** — plain TCP with Mamba's handshake and keys, several TCP
   connections per session against head-of-line blocking, 18 bytes per packet
   (§4.7, [docs/COBRA.md](docs/COBRA.md)). Config name `cobra`.
+- **Krait** — Mamba on a direct path found with ICE through a meeting point,
+  for a server that cannot be reached (§4.8, [docs/KRAIT.md](docs/KRAIT.md)).
+  Config name `krait`.
 - **Fast path** — Viper (older name, still used in this document).
 - **Reach path** — HTTP/2 or HTTP/1.1 over TLS / TCP transport.
 - **IP mode** — whole IP packets are tunnelled (default).
@@ -254,6 +257,23 @@ head-of-line blocking, plain encrypted bytes on the wire, and the Mamba keys.
   get only their headers encrypted (`snakey/passthru`).
 - Details and the comparison with Boa: [docs/COBRA.md](docs/COBRA.md).
 
+### 4.8 Krait — through routers nobody can change
+
+Added on request (2026-12-22): a protocol based on WebRTC, for a server that
+has no open port and a router that cannot be configured.
+
+- From WebRTC: ICE checks (RFC 8445) with STUN (RFC 8489), and an offer and
+  an answer swapped through a third party. Not DTLS and SCTP: Mamba (§4.6)
+  runs on the UDP path the checks open.
+- The meeting point (`snakey/krait/meet`, Go and Cloudflare Workers) passes
+  on one message each way, sealed with Noise IK and the Mamba keys. It is not
+  trusted, and no traffic goes through it.
+- No relay (TURN): with a port-changing NAT on one side and an ordinary one on
+  the other there is usually no path, and the client goes on to its next
+  protocol.
+- Wire format, what each party sees, and measurements:
+  [docs/KRAIT.md](docs/KRAIT.md).
+
 ### 4.5 Path selection
 
 On connect, the client attempts the fast path and the reach path and uses the
@@ -263,7 +283,7 @@ fast path simply fails and the reach path is used. Re-probe for the fast path
 periodically so a device that moved to a better network upgrades itself.
 
 As built today: the client tries its configured transports **in order**, one
-after the other, with a 5 second limit each, and takes the first that works. A
+after the other, with a 5 second limit each (10 for Krait), and takes the first that works. A
 silent server never says no, so a blocked fast path costs the full 5 seconds
 before the fallback starts. Racing and periodic re-probing are not built. When
 a device connects again on another transport the server moves it over and
@@ -430,6 +450,7 @@ to a device that says it takes them:
 | Protocol | Device says it takes updates | Server sends a change | Invite |
 |---|---|---|---|
 | Mamba | control `0 'w'` after each handshake | control `0 'u'` rev, len, JSON; device confirms with `0 'a'` rev; resent each second, session cut after 5 tries | in the parameters |
+| Krait | as Mamba | as Mamba | as Mamba |
 | Cobra | control `0 'w'` on its lanes | control `0 'u'` rev, len, JSON (TCP, no confirmation) | in the parameters |
 | Boa | frame type 5 | frame type 4 (JSON, like frame type 2) | in the parameters |
 | Viper | request header `Snakey-Updates: 1` | ROUTE_ADVERTISEMENT and DNS capsules (RFC 9484) | response header `Snakey-Invite`; a change ends the session |
@@ -755,6 +776,11 @@ These are **not** relied on anywhere above as settled fact:
     first connection, so no early packet. IPv6 underneath, macOS and routers
     not tested.
 
+19. **Krait** — not run between real homes, on mobile networks, over IPv6, or
+    with its meeting point deployed on Cloudflare; no relay; no security
+    review. How often a direct path exists depends on the networks and has not
+    been measured here.
+
 ---
 
 ## 14. Implementation status
@@ -777,6 +803,7 @@ Built in this repository (Go 1.26, `quic-go` v0.66.0, `connect-ip-go` v0.8.0,
 | Setup wizards (`setup server`, `setup client`), invite, `device add/remove/list/invite` | `cmd/snakey` | scripted-answer tests; `scripts/e2e.sh` runs a tunnel on each transport from wizard-written files only |
 | Mamba (Noise IK over UDP, data in the first packet), `snakey mambakey`; batched send/receive (sendmmsg/recvmmsg), encryption on several cores, UDP GSO/GRO (`mamba_no_offload` / `no_offload` to turn off), new handshake after 3 s unanswered | `snakey/mamba`, `snakey/tunnel/batch.go`, `cmd/snakey` | unit tests: both directions, first packet in the handshake, silence to garbage / unknown keys / wrong server key, replayed message 1, stale timestamp, rekey, roaming, spoofed source, counter rebuilding, replay window (also with one session's packets on two server sockets at once), batches keep order with offload on and off, recovery from a server restart, padded batches do not shrink the router's buffers; `scripts/e2e.sh` (ping, full MTU, iperf3, wizard files, random probes get no answer); `bench/run.sh` (`mamba`) |
 | Cobra (Noise IK over TCP, parallel lanes, data in message 1), `cobra_listen` / `cobra` block, invite `cobra_addr`, wizards | `snakey/cobra`, `cmd/snakey` | unit tests: both directions on all lanes, flow hash symmetric and spread, first packet in the handshake, frames reject any flipped bit and other lanes' keys, silence to strangers and junk, broken lanes rejoin with a new generation, join tokens single use, server restart noticed, goodbye, a second handshake replaces the session, lane limit; `scripts/e2e.sh`; `bench/run.sh` (`cobra`, `cobra_bbr`, `STREAMS`) |
+| Krait (ICE checks, sealed offer and answer, Mamba on the path), `krait` block on both sides, invite `krait_meet`/`krait_room`/`krait_stun`, wizards, `snakey meet` (with `-stun`) | `snakey/krait`, `snakey/krait/meet`, `cmd/snakey` | unit tests: STUN against the RFC 5769 samples and by fuzzing, replayed and foreign offers ignored, server and meeting point restarts, only the owner of a room can wait in it; the meeting point's tests also run against the Workers version in Cloudflare's runtime (`worker/test.sh`); `scripts/krait-e2e.sh`: two NAT routers |
 | Passthrough, opt-in (`passthrough`): header-only encryption of TLS-after-handshake and QUIC short-header packets, Mamba and Cobra | `snakey/passthru`, `snakey/mamba`, `snakey/cobra` | unit tests: TLS state per connection (ClientHello never passes, earlier sequence numbers never pass, SYN resets, wrap), QUIC long headers / other ports / fragments / IPv6 extension headers stay whole; header and split authenticated; both protocols end to end with packets counted on the wire |
 | Passes: short-lived access issued by an allowed device (`may_issue`, `pass_port`, `snakey pass issue|client`) | `snakey/pass`, `cmd/snakey` | unit tests (address pool, use window, lease, renew, cancel, keys of fixed devices, HTTP service); `scripts/pass-e2e.sh`: three namespaces, refused without `may_issue`, guest connects on each transport with a token, the guest reconnects with the same token inside the grace time, the token is dead once the guest is gone for longer, cancel cuts it off, another key with the same token is refused |
 | Pairing by matching icons: hash-committed X25519 (ZRTP/Matrix style), 7 of 64 icons (42 bits), then the device's keys and the invite cross over ChaCha20-Poly1305; nearby list by mDNS (`_snakey-pair._tcp`, legacy unicast answers), QR line `snakey-pair:`; a second kind (`pair.Control`, `_snake-control._tcp`) that pairs a device to manage a computer and never meets the first; `snakey device pair`, `setup client` (Enter) | `snakey/pair`, `cmd/snakey/pair.go` | unit tests: same icons both sides, fresh icons each time, a relay in the middle gets different icons, a key that breaks its commitment is refused, a replayed or changed message is refused, the bit layout; mDNS answers (legacy id/question/TTL, QU, other services ignored) and a live announce/browse; CLI test pairs a wizard device end to end and refuses after a no |

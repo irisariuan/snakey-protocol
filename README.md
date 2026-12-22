@@ -3,7 +3,7 @@
 UDP-based fast and secured connection protocol.
 
 snakey is a generic tunnel: it carries whole IP packets between a device and a
-server, like a VPN. It is a family of four protocols, each named after a
+server, like a VPN. It is a family of five protocols, each named after a
 snake, and you choose per situation (a client can try them in order).
 
 | | Mamba | Cobra | Viper | Boa |
@@ -17,6 +17,12 @@ snake, and you choose per situation (a client can try them in order).
 | Server's address | visible | visible | visible | hidden behind the CDN |
 | To strangers | silent | silent | silent: no reply without the knock | looks like an empty web server |
 | Keys | its own X25519 key pair per device and server | the Mamba keys | the device's TLS key | the device's TLS key |
+
+**Krait** (`krait`) is the fifth: Mamba for a server that nothing can connect
+to. Neither a port nor the router has to be opened. Both sides swap their
+addresses, sealed, at a small meeting point (yours, or a free Cloudflare
+Worker) and then connect directly, the way a WebRTC call does. See
+[docs/KRAIT.md](docs/KRAIT.md).
 
 Every device has its own keys, the server lists the keys it accepts, and the
 device accepts exactly one server key. Viper and Boa are TLS 1.3 from the Go
@@ -33,8 +39,8 @@ bytes.
 
 ## Status
 
-Experimental. All three protocols exist and pass their tests, including a run
-over real network interfaces on Linux, and were measured against WireGuard and
+Experimental. All five protocols exist and pass their tests, including a run
+over real network interfaces on Linux, and all but Krait were measured against WireGuard and
 OpenVPN ([docs/BENCHMARK.md](docs/BENCHMARK.md)). They have not been run on a
 router, on a Mac, or through Cloudflare, and have had no security review. See SPEC.md §13 and §14.
 
@@ -44,6 +50,8 @@ router, on a Mac, or through Cloudflare, and have had no security review. See SP
 snakey/auth        device keys, pins, mutual TLS, the knock
 snakey/mamba       Mamba (Noise IK over plain UDP)
 snakey/cobra       Cobra (Noise IK over plain TCP, parallel lanes)
+snakey/krait       Krait (ICE and STUN, then Mamba on the path found)
+snakey/krait/meet  its meeting point, in Go and for Cloudflare Workers
 snakey/passthru    which packets may skip the second encryption (opt-in)
 snakey/transport   Viper (HTTP/3, CONNECT-IP) and fallback between protocols
 snakey/cdn         Boa (WebSocket with inner TLS)
@@ -52,6 +60,7 @@ snakey/tunnel      what the protocols share: session, device, router
 snakey/tun         the operating system's TUN interface (Linux, macOS)
 cmd/snakey         the program: setup wizards, device management, server, client
 scripts/e2e.sh     end-to-end test over real interfaces (Linux, root)
+scripts/krait-e2e.sh  Krait through two simulated home routers (Linux, root)
 scripts/service-test.sh  installs a server as a systemd/launchd service (CI)
 ```
 
@@ -80,6 +89,7 @@ Needs Go 1.26.12 or newer (the latest 1.26 patch; Go 1.26.0 and 1.26.1 corrupt m
 go build ./cmd/snakey
 go test ./...
 sudo sh scripts/e2e.sh        # Linux; needs iproute2 and ping, iperf3 optional
+sudo sh scripts/krait-e2e.sh  # Linux; also needs iptables and openssl
 ```
 
 The library is importable on its own. An application with its own packet

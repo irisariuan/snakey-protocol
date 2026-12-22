@@ -58,6 +58,13 @@ func (c *clientConfig) targets(mtu int) ([]transport.Target, error) {
 		}
 		byName["cobra"] = transport.Target{Cobra: &t}
 	}
+	if c.Krait != nil {
+		t, err := c.kraitTarget()
+		if err != nil {
+			return nil, err
+		}
+		byName["krait"] = transport.Target{Krait: &t}
+	}
 	order := c.Transports
 	if len(order) == 0 {
 		order = defaultOrder
@@ -71,7 +78,7 @@ func (c *clientConfig) targets(mtu int) ([]transport.Target, error) {
 		}
 	}
 	if len(targets) == 0 {
-		return nil, errors.New("no transport configured: set mamba, cobra, quic or ws")
+		return nil, errors.New("no transport configured: set mamba, krait, cobra, quic or ws")
 	}
 	return targets, nil
 }
@@ -79,7 +86,7 @@ func (c *clientConfig) targets(mtu int) ([]transport.Target, error) {
 // applyInvite brings the config's server details up to the invite: the
 // server's pin, and the address and keys of each protocol it offers.
 // Protocols it no longer offers are dropped, and new ones added where this
-// device can use them (Mamba and Cobra need this device's Mamba key, which
+// device can use them (Mamba, Cobra and Krait need this device's Mamba key, which
 // the server must already know). The device's own keys and choices stay.
 // It reports whether anything changed.
 func (c *clientConfig) applyInvite(inv invite) bool {
@@ -106,6 +113,9 @@ func (c *clientConfig) applyInvite(inv invite) bool {
 	} else if c.Cobra != nil {
 		myKey = c.Cobra.Key
 	}
+	if myKey == "" && c.Krait != nil {
+		myKey = c.Krait.Key
+	}
 	if ep.MambaAddr != "" && myKey != "" && inv.MambaKey != "" {
 		m := clientCopy(c.Mamba)
 		m.Addr, m.ServerKey, m.Key = ep.MambaAddr, inv.MambaKey, myKey
@@ -123,6 +133,17 @@ func (c *clientConfig) applyInvite(inv invite) bool {
 		c.Cobra = &k
 	} else {
 		c.Cobra = nil
+	}
+	if ep.KraitMeet != "" && myKey != "" && inv.MambaKey != "" {
+		k := clientCopy(c.Krait)
+		k.Meet, k.Room, k.STUN = ep.KraitMeet, ep.KraitRoom, ep.KraitSTUN
+		k.ServerKey, k.Key = "", ""
+		if c.Mamba == nil {
+			k.ServerKey, k.Key = inv.MambaKey, myKey
+		}
+		c.Krait = &k
+	} else {
+		c.Krait = nil
 	}
 	// Keep the device's choice of protocols, less those that are gone.
 	if len(c.Transports) > 0 {
@@ -143,6 +164,10 @@ func (c *clientConfig) applyInvite(inv invite) bool {
 				}
 			case "cobra":
 				if c.Cobra == nil {
+					continue
+				}
+			case "krait":
+				if c.Krait == nil {
 					continue
 				}
 			}

@@ -5,6 +5,7 @@
 //	snakey device [list|show|add|remove|rename|address|invite]  manage a server's devices (menu without a command)
 //	snakey keygen -name NAME [-dir DIR]   create a key pair, print its pin
 //	snakey knockkey                       create a knock key for Viper (the HTTP/3 path)
+//	snakey meet [-listen ADDR] …          Krait's meeting point
 //	snakey mambakey                       create a Mamba key pair
 //	snakey server -config FILE            run a server
 //	snakey client -config FILE            run a client
@@ -43,6 +44,7 @@ import (
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
 	"github.com/irisariuan/snakey-protocol/snakey/cdn"
 	"github.com/irisariuan/snakey-protocol/snakey/cobra"
+	"github.com/irisariuan/snakey-protocol/snakey/krait"
 	"github.com/irisariuan/snakey-protocol/snakey/mamba"
 	"github.com/irisariuan/snakey-protocol/snakey/pass"
 	"github.com/irisariuan/snakey-protocol/snakey/transport"
@@ -68,6 +70,8 @@ func main() {
 		err = keygen(os.Args[2:])
 	case "knockkey":
 		err = knockkey()
+	case "meet":
+		err = meetCmd(os.Args[2:])
 	case "mambakey":
 		err = mambakey()
 	case "setup":
@@ -103,6 +107,7 @@ func usage() {
   snakey keygen -name NAME [-dir DIR]
   snakey knockkey
   snakey mambakey
+  snakey meet [-listen ADDR] [-cert FILE -key FILE] [-room ROOM]…   Krait's meeting point
   snakey server -config FILE
   snakey client -config FILE
   snakey pass issue|client ...   short-lived access for another device (snakey pass help)
@@ -250,8 +255,8 @@ func server(args []string) error {
 	}
 	live.cur.Store(st)
 	now := func() *serverConfig { return live.state().cfg }
-	if c.QUICListen == "" && c.WSListen == "" && c.MambaListen == "" && c.CobraListen == "" {
-		return errors.New("none of quic_listen, mamba_listen, cobra_listen and ws_listen is set")
+	if c.QUICListen == "" && c.WSListen == "" && c.MambaListen == "" && c.CobraListen == "" && c.Krait == nil {
+		return errors.New("none of quic_listen, mamba_listen, cobra_listen, krait and ws_listen is set")
 	}
 	log := slog.Default()
 
@@ -293,7 +298,7 @@ func server(args []string) error {
 	live.ep = ep
 	log.Info("snakey server", "pin", pin, "tun", dev.Name(), "mtu", mtu, "routes", routes, "devices", len(c.Devices))
 	if c.Passthrough {
-		log.Warn("passthrough is on: already encrypted payloads cross Mamba and Cobra without a second encryption")
+		log.Warn("passthrough is on: already encrypted payloads cross Mamba, Cobra and Krait without a second encryption")
 	}
 
 	errc := make(chan error, 3)
@@ -363,6 +368,25 @@ func server(args []string) error {
 		}
 		defer cs.Close()
 		log.Info("Cobra listening", "tcp", cs.Addr().String(), "devices", len(live.state().mamba), "congestion", c.CobraCongestion)
+	}
+	if c.Krait != nil {
+		key, err := mamba.ParseKey(c.MambaKey)
+		if err != nil {
+			return fmt.Errorf("krait needs mamba_key: %w", err)
+		}
+		ks, err := krait.Listen(krait.Config{Meet: c.Krait.Meet, STUN: c.Krait.STUN, Listen: c.Krait.Listen, Key: key,
+			NoOffload: c.MambaNoOffload, Passthrough: c.Passthrough,
+			Device: func(pub mamba.Key) (auth.Device, bool) {
+				if d, ok := live.mambaDevice(pub); ok {
+					return d, true
+				}
+				return book.MambaDevice(pub)
+			}}, ep)
+		if err != nil {
+			return err
+		}
+		defer ks.Close()
+		log.Info("Krait on: no port has to be open", "meet", c.Krait.Meet, "room", ks.Room(), "udp", fmt.Sprint(ks.Addrs()), "devices", len(live.state().mamba))
 	}
 	if c.WSListen != "" {
 		if len(c.WSPath) < 2 || c.WSPath[0] != '/' {
@@ -700,8 +724,10 @@ func (r *clientRunner) block(ctx context.Context) error {
 	// Look the server up while the system's resolver is still reachable:
 	// once everything is blocked it may not be.
 	for _, t := range r.targets {
-		if host := targetHost(t); host != "" {
-			r.dialer.Resolve(ctx, host)
+		for _, host := range targetHosts(t) {
+			if host != "" {
+				r.dialer.Resolve(ctx, host)
+			}
 		}
 	}
 	set := tun.Settings{MTU: tunnel.DefaultMTU, Block: []netip.Prefix{all4, all6}}
@@ -730,23 +756,32 @@ func (r *clientRunner) block(ctx context.Context) error {
 	return nil
 }
 
-func targetHost(t transport.Target) string {
-	switch {
-	case t.Fast != nil:
-		host, _, _ := net.SplitHostPort(t.Fast.Addr)
-		return host
-	case t.WS != nil:
-		if u, err := url.Parse(t.WS.URL); err == nil {
-			return u.Hostname()
-		}
-	case t.Mamba != nil:
-		host, _, _ := net.SplitHostPort(t.Mamba.Addr)
-		return host
-	case t.Cobra != nil:
-		host, _, _ := net.SplitHostPort(t.Cobra.Addr)
+// targetHosts are the hosts a transport looks up when it dials.
+func targetHosts(t transport.Target) []string {
+	hostOf := func(addr string) string {
+		host, _, _ := net.SplitHostPort(addr)
 		return host
 	}
-	return ""
+	urlHost := func(s string) string {
+		u, err := url.Parse(s)
+		if err != nil {
+			return ""
+		}
+		return u.Hostname()
+	}
+	switch {
+	case t.Fast != nil:
+		return []string{hostOf(t.Fast.Addr)}
+	case t.WS != nil:
+		return []string{urlHost(t.WS.URL)}
+	case t.Mamba != nil:
+		return []string{hostOf(t.Mamba.Addr)}
+	case t.Cobra != nil:
+		return []string{hostOf(t.Cobra.Addr)}
+	case t.Krait != nil:
+		return t.Krait.Hosts()
+	}
+	return nil
 }
 
 func (r *clientRunner) saveState(p tunnel.Params) {

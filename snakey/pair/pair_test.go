@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -200,5 +201,36 @@ func TestKindsAreListedApart(t *testing.T) {
 	}
 	if got := Tunnel.parseReply(r, from); len(got) != 0 {
 		t.Errorf("among the snakey servers: %+v", got)
+	}
+}
+
+func TestParseIcons(t *testing.T) {
+	want := Icons{6, 8, 43, 35, 14, 8, 0}
+	for _, in := range []string{
+		"Key · Private Route · Pin · Router · Through · Private Route · Fork",
+		"key, private, pin, rout, thr, priv, fork",
+		" KEY private route PIN router. through private-route fork",
+	} {
+		got, err := ParseIcons(in)
+		if in[0] == ' ' {
+			if err == nil {
+				t.Errorf("took %q", in)
+			}
+			continue
+		}
+		if err != nil || got != want {
+			t.Errorf("%q: %v, %v", in, got, err)
+		}
+	}
+	for _, in := range []string{"", "key", "p p p p p p p", "key key key key key key key key", "key key key key key key shark"} {
+		if _, err := ParseIcons(in); err == nil {
+			t.Errorf("took %q", in)
+		}
+	}
+	for i, n := range IconNames {
+		all := strings.Repeat(n+" ", IconCount)
+		if got, err := ParseIcons(all); err != nil || got != (Icons{i, i, i, i, i, i, i}) {
+			t.Errorf("%s: %v, %v", n, got, err)
+		}
 	}
 }

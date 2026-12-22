@@ -1,0 +1,381 @@
+package pair
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"testing"
+	"time"
+)
+
+func waitOn(t *testing.T, o WaitOptions) (*Waiter, string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return Tunnel.Wait(ctx, ln, o), ln.Addr().String()
+}
+
+func dialTo(t *testing.T, addr string, enter bool) *Session {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	s, err := Tunnel.dial(conn, enter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func result(t *testing.T, w *Waiter) Result {
+	t.Helper()
+	select {
+	case r := <-w.Done():
+		return r
+	case <-time.After(10 * time.Second):
+		t.Fatal("the wait did not end")
+		return Result{}
+	}
+}
+
+func stillWaits(t *testing.T, w *Waiter) {
+	t.Helper()
+	select {
+	case r := <-w.Done():
+		t.Fatalf("the wait ended: %+v", r)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func olderOf(t *testing.T, w *Waiter) *Older {
+	t.Helper()
+	for i := 0; i < 500; i++ {
+		if o := w.Older(); o != nil {
+			return o
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the older device was not seen")
+	return nil
+}
+
+func wrong(i Icons) Icons { i[3] = (i[3] + 1) % 64; return i }
+
+var tv = &Device{Name: "tv", Pin: "p"}
+
+func TestEnterIcons(t *testing.T) {
+	code := NewCode()
+	w, addr := waitOn(t, WaitOptions{Code: code})
+	s := dialTo(t, addr, true)
+	if !s.Entering {
+		t.Fatal("the device was not told that the server takes icons")
+	}
+	if err := s.Enter(code.Icons()); err != nil {
+		t.Fatal(err)
+	}
+	s.Send(Message{Type: Match, Device: tv})
+	r := result(t, w)
+	if r.Err != nil || r.Device != *tv {
+		t.Fatalf("%+v", r)
+	}
+	go r.Session.Send(Message{Type: Match, Invite: "x"})
+	if m, err := s.Recv(); err != nil || m.Invite != "x" {
+		t.Fatal(m, err)
+	}
+}
+
+// One wrong entry ends the wait: no one gets a second guess, not even on
+// a connection that was open before.
+func TestWrongIconsEndTheWait(t *testing.T) {
+	code := NewCode()
+	w, addr := waitOn(t, WaitOptions{Code: code})
+	other := dialTo(t, addr, true)
+	s := dialTo(t, addr, true)
+	if err := s.Enter(wrong(code.Icons())); err != ErrWrongIcons {
+		t.Fatalf("got %v", err)
+	}
+	if r := result(t, w); r.Err != ErrWrongIcons {
+		t.Fatalf("%+v", r)
+	}
+	if err := other.Enter(code.Icons()); err == nil {
+		t.Fatal("the right icons went through after a wrong guess")
+	}
+	if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+		c.Close()
+		t.Fatal("still listening")
+	}
+}
+
+func TestCodeTakesOneGuess(t *testing.T) {
+	code := NewCode()
+	try := func(icons Icons) (device, server error) {
+		a, b := net.Pipe()
+		defer a.Close()
+		ch := make(chan error, 1)
+		go func() {
+			s, err := Tunnel.AcceptEnter(b)
+			if err == nil {
+				err = code.Check(s)
+			}
+			ch <- err
+		}()
+		s, err := Tunnel.DialEnter(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.Enter(icons), <-ch
+	}
+	if d, s := try(wrong(code.Icons())); d != ErrWrongIcons || s != ErrWrongIcons {
+		t.Fatal(d, s)
+	}
+	if d, s := try(code.Icons()); d != ErrCodeUsed || s != ErrCodeUsed {
+		t.Fatal(d, s)
+	}
+}
+
+// A device that leaves before it proves anything has not guessed, and
+// says nothing about anyone else's guess.
+func TestLeavingIsNoGuess(t *testing.T) {
+	code := NewCode()
+	w, addr := waitOn(t, WaitOptions{Code: code})
+	s := dialTo(t, addr, true)
+	p, err := entrySpake(s, wrong(code.Icons()), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Send(Message{Type: Entry, Proof: p.share})
+	if _, err := s.Recv(); err != nil { // the server's share: nothing to test it with
+		t.Fatal(err)
+	}
+	s.Close()
+	stillWaits(t, w)
+	s = dialTo(t, addr, true)
+	if err := s.Enter(code.Icons()); err != nil {
+		t.Fatal(err)
+	}
+	s.Send(Message{Type: Match, Device: tv})
+	if r := result(t, w); r.Err != nil {
+		t.Fatal(r.Err)
+	}
+}
+
+// Someone in the middle passes the proofs on between a device and a
+// server that both have the right icons: the link is not the same one, so
+// they do not fit.
+func TestProofsCannotBePassedOn(t *testing.T) {
+	code := NewCode()
+	w, addr := waitOn(t, WaitOptions{Code: code})
+	toServer := dialTo(t, addr, true)
+	a, b := net.Pipe()
+	defer a.Close()
+	go func() {
+		s, err := Tunnel.AcceptEnter(b)
+		if err != nil {
+			return
+		}
+		for {
+			m, err := s.Recv()
+			if err != nil {
+				return
+			}
+			toServer.Send(m)
+			if m, err = toServer.Recv(); err != nil {
+				return
+			}
+			s.Send(m)
+		}
+	}()
+	dev, err := Tunnel.DialEnter(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dev.Enter(code.Icons()); err != ErrWrongIcons {
+		t.Fatalf("device: %v", err)
+	}
+	if r := result(t, w); r.Err != ErrWrongIcons {
+		t.Fatalf("server: %+v", r)
+	}
+}
+
+// A server that does not know the icons is found out by the device.
+func TestFalseServer(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	go func() {
+		s, err := Tunnel.AcceptEnter(b)
+		if err != nil {
+			return
+		}
+		p, _ := entrySpake(s, Icons{}, false)
+		m, _ := s.Recv()
+		k, _ := p.finish(m.Proof)
+		s.Send(Message{Type: Entry, Proof: p.share})
+		s.Recv()
+		s.Send(Message{Type: Entry, Proof: k.proofB}) // claims a match
+	}()
+	s, err := Tunnel.DialEnter(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Enter(Icons{1, 2, 3, 4, 5, 6, 7}); err != ErrWrongIcons {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// Old and new programs meet: both see that icons are compared, and see
+// the same ones.
+func TestOldAndNewCompare(t *testing.T) {
+	for _, c := range [][2]bool{{true, false}, {false, true}, {false, false}, {true, true}} {
+		a, b := net.Pipe()
+		ch := make(chan *Session, 1)
+		go func() { s, _ := Tunnel.accept(b, c[1]); ch <- s }()
+		d, err := Tunnel.dial(a, c[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := <-ch
+		if s == nil || d.Icons != s.Icons || d.Entering != (c[0] && c[1]) || s.Entering != d.Entering {
+			t.Errorf("%v: device %+v server %+v", c, d, s)
+		}
+		a.Close()
+	}
+}
+
+func TestOlderDevice(t *testing.T) {
+	for _, deviceFirst := range []bool{true, false} {
+		w, addr := waitOn(t, WaitOptions{Code: NewCode()})
+		s := dialTo(t, addr, false)
+		if o := olderOf(t, w); o.Icons != s.Icons {
+			t.Fatal("not the same icons")
+		}
+		if deviceFirst {
+			s.Send(Message{Type: Match, Device: tv})
+			stillWaits(t, w) // the device's word alone adds nothing
+		}
+		if err := w.Compare(true); err != nil {
+			t.Fatal(err)
+		}
+		if !deviceFirst {
+			stillWaits(t, w)
+			s.Send(Message{Type: Match, Device: tv})
+		}
+		if r := result(t, w); r.Err != nil || r.Device != *tv {
+			t.Fatalf("%+v", r)
+		}
+		if err := w.Compare(true); err != ErrNoOlder {
+			t.Fatalf("a second answer: %v", err)
+		}
+	}
+}
+
+func TestOlderDeviceDiffers(t *testing.T) {
+	w, addr := waitOn(t, WaitOptions{Code: NewCode()})
+	s := dialTo(t, addr, false)
+	olderOf(t, w)
+	w.Compare(false)
+	if m, err := s.Recv(); err != nil || m.Type != NoMatch {
+		t.Fatal(m, err)
+	}
+	if r := result(t, w); r.Err != ErrDiffer {
+		t.Fatalf("%+v", r)
+	}
+}
+
+// An older device cannot get in the way of entering icons, and only one
+// per wait gets icons to compare.
+func TestOlderDeviceDoesNotDisturb(t *testing.T) {
+	code := NewCode()
+	w, addr := waitOn(t, WaitOptions{Code: code})
+	old := dialTo(t, addr, false)
+	olderOf(t, w)
+	old.Close()
+	for i := 0; w.Older() != nil; i++ {
+		if i > 500 {
+			t.Fatal("still there after it left")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	old = dialTo(t, addr, false)
+	if _, err := old.Recv(); err == nil || w.Older() != nil {
+		t.Fatal("a second older device got its turn")
+	}
+	if err := w.Compare(true); err != ErrNoOlder {
+		t.Fatal(err)
+	}
+	s := dialTo(t, addr, true)
+	if err := s.Enter(code.Icons()); err != nil {
+		t.Fatal(err)
+	}
+	s.Send(Message{Type: Match, Device: tv})
+	if r := result(t, w); r.Err != nil {
+		t.Fatal(r.Err)
+	}
+}
+
+// Without a code the server acts as an older one: a new device compares.
+func TestWaitWithoutCode(t *testing.T) {
+	w, addr := waitOn(t, WaitOptions{})
+	s := dialTo(t, addr, true)
+	if s.Entering {
+		t.Fatal("the device would ask for icons the server does not show")
+	}
+	olderOf(t, w)
+	s.Send(Message{Type: NoMatch})
+	if r := result(t, w); r.Err != ErrDeviceDiffer {
+		t.Fatalf("%+v", r)
+	}
+	w, addr = waitOn(t, WaitOptions{})
+	s = dialTo(t, addr, true)
+	olderOf(t, w)
+	s.Close()
+	if r := result(t, w); r.Err != ErrGone {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestNobodyAnswersOlderDevice(t *testing.T) {
+	old := compareTime
+	compareTime = 200 * time.Millisecond
+	defer func() { compareTime = old }()
+	w, addr := waitOn(t, WaitOptions{})
+	s := dialTo(t, addr, false)
+	s.Send(Message{Type: Match, Device: tv})
+	if r := result(t, w); r.Err != ErrLate {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestWaitEndsAndAllows(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	w := Tunnel.Wait(ctx, ln, WaitOptions{Code: NewCode(), Allow: func(netip.Addr) bool { return false }})
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := Tunnel.DialEnter(conn); err == nil {
+		t.Fatal("an address that may not connect got through")
+	}
+	if r := result(t, w); !errors.Is(r.Err, context.DeadlineExceeded) {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestNewCodeIsRandom(t *testing.T) {
+	if NewCode().Icons() == NewCode().Icons() {
+		t.Fatal("two waits show the same icons")
+	}
+}

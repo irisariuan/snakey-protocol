@@ -1,0 +1,307 @@
+package pair
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"sync"
+	"time"
+)
+
+// A server's wait for one device, shared by every program that has one.
+
+const (
+	// handshakeTime is how long the key agreement may take.
+	handshakeTime = 10 * time.Second
+	// maxConns and maxPerAddr are how many connections may be open at
+	// once, so that stray ones cannot hold up a device.
+	maxConns   = 16
+	maxPerAddr = 2
+)
+
+// compareTime is how long comparing icons may take (tests change it).
+var compareTime = 5 * time.Minute
+
+var (
+	// ErrDiffer ends a wait: the person at the server said that the
+	// icons of an older device differ.
+	ErrDiffer = errors.New("the icons differ, so someone may be in between: nothing was added")
+	// ErrDeviceDiffer ends a wait: the older device said so.
+	ErrDeviceDiffer = errors.New("the device said the icons differ: nothing was added")
+	// ErrGone ends a wait: the device left halfway.
+	ErrGone = errors.New("the device went away before it was paired")
+	// ErrLate ends a wait: nobody at the server answered an older device.
+	ErrLate = errors.New("nobody confirmed the icons in time")
+	// ErrNoOlder is returned by Compare when no older device waits.
+	ErrNoOlder = errors.New("no icons to confirm")
+)
+
+// Older is a connected device that cannot take the server's icons: an
+// older version, which shows icons of its own to compare. It never
+// replaces the way of entering icons by itself; the person at the server
+// has to choose it (Waiter.Compare).
+type Older struct {
+	Icons Icons
+	From  net.Addr
+}
+
+// Result is how a wait ended.
+type Result struct {
+	// Session is the proven link to the device, Device what it sent.
+	// The caller adds the device, sends it Match with its invite (or
+	// NoMatch) and closes the link.
+	Session *Session
+	Device  Device
+	// Err, if set, says why there is no device.
+	Err error
+}
+
+// WaitOptions are the options of Kind.Wait.
+type WaitOptions struct {
+	// Code is the icons the server shows for the person to enter on the
+	// device. nil: the person at the server cannot see such icons, so
+	// every device compares them, as with an older server.
+	Code *Code
+	// Allow says which addresses devices may connect from (nil: any).
+	Allow func(netip.Addr) bool
+	// Changed is called when Older may have changed (nil: not needed).
+	Changed func()
+}
+
+// Waiter is a server's wait for one device.
+type Waiter struct {
+	kind   *Kind
+	o      WaitOptions
+	ctx    context.Context
+	cancel context.CancelFunc
+	ln     net.Listener
+	done   chan Result
+
+	mu       sync.Mutex
+	ended    bool
+	conns    map[net.Conn]netip.Addr
+	older    *Older
+	olderS   *Session
+	hadOlder bool // one older device per wait: each is a guess
+	agreed   bool // the person at the server said its icons match
+	olderMsg *Message
+}
+
+// Wait waits on ln for one device until ctx ends, and closes ln.
+func (k *Kind) Wait(ctx context.Context, ln net.Listener, o WaitOptions) *Waiter {
+	w := &Waiter{kind: k, o: o, ln: ln, done: make(chan Result, 1), conns: map[net.Conn]netip.Addr{}}
+	w.ctx, w.cancel = context.WithCancel(ctx)
+	context.AfterFunc(w.ctx, func() { w.end(Result{Err: context.Cause(w.ctx)}, nil) })
+	go w.accept()
+	return w
+}
+
+// Done gives the result, once.
+func (w *Waiter) Done() <-chan Result { return w.done }
+
+// Older is the older device that waits for the icons to be compared, nil
+// if there is none.
+func (w *Waiter) Older() *Older {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.older
+}
+
+// Compare passes what the person at the server says about the icons of
+// the older device. A no ends the wait.
+func (w *Waiter) Compare(match bool) error {
+	w.mu.Lock()
+	if w.ended || w.older == nil || w.agreed {
+		w.mu.Unlock()
+		return ErrNoOlder
+	}
+	s, m := w.olderS, w.olderMsg
+	w.agreed = match
+	w.mu.Unlock()
+	if !match {
+		// The link ends with the wait, so the device hears it first.
+		s.SetDeadline(time.Now().Add(handshakeTime))
+		s.Send(Message{Type: NoMatch, Error: "the server's owner said the icons differ"})
+		w.end(Result{Err: ErrDiffer}, nil)
+		return nil
+	}
+	if m != nil {
+		w.end(Result{Session: s, Device: *m.Device}, s)
+	}
+	return nil
+}
+
+// end ends the wait with r, unless it has ended; keep is the link that
+// stays open. It reports whether r is the result.
+func (w *Waiter) end(r Result, keep *Session) bool {
+	w.mu.Lock()
+	if w.ended {
+		w.mu.Unlock()
+		return false
+	}
+	w.ended = true
+	w.older = nil
+	for c := range w.conns {
+		if keep == nil || c != keep.conn {
+			c.Close()
+		}
+	}
+	w.mu.Unlock()
+	w.ln.Close()
+	w.done <- r
+	w.cancel()
+	return true
+}
+
+func (w *Waiter) accept() {
+	for retries := 0; ; {
+		conn, err := w.ln.Accept()
+		if err != nil {
+			// A passing error (out of file descriptors, a connection
+			// aborted) is waited out; a lasting one ends the wait.
+			if w.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) && retries < 50 {
+				retries++
+				select {
+				case <-time.After(100 * time.Millisecond):
+					continue
+				case <-w.ctx.Done():
+				}
+			}
+			w.end(Result{Err: err}, nil)
+			return
+		}
+		retries = 0
+		ra, _ := netip.ParseAddrPort(conn.RemoteAddr().String())
+		if ip := ra.Addr().Unmap(); w.add(conn, ip) {
+			go w.serve(conn)
+		} else {
+			conn.Close()
+		}
+	}
+}
+
+func (w *Waiter) add(conn net.Conn, ip netip.Addr) bool {
+	if w.o.Allow != nil && !w.o.Allow(ip) {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	same := 0
+	for _, a := range w.conns {
+		if a == ip {
+			same++
+		}
+	}
+	if w.ended || len(w.conns) >= maxConns || same >= maxPerAddr {
+		return false
+	}
+	w.conns[conn] = ip
+	return true
+}
+
+func (w *Waiter) drop(conn net.Conn) {
+	w.mu.Lock()
+	delete(w.conns, conn)
+	w.mu.Unlock()
+	conn.Close()
+}
+
+// serve runs one connection: a failure before a guess was made says
+// nothing to either side, and the server goes on waiting.
+func (w *Waiter) serve(conn net.Conn) {
+	conn.SetDeadline(time.Now().Add(handshakeTime))
+	s, err := w.kind.accept(conn, w.o.Code != nil)
+	if err != nil {
+		w.drop(conn)
+		return
+	}
+	if !s.Entering {
+		w.serveOlder(s, conn)
+		return
+	}
+	conn.SetDeadline(time.Time{}) // the person has as long as the wait
+	err = w.o.Code.Check(s)
+	switch {
+	case errors.Is(err, ErrWrongIcons), errors.Is(err, ErrGone):
+		w.end(Result{Err: err}, nil)
+	case err == nil:
+		conn.SetDeadline(time.Now().Add(handshakeTime))
+		m, err := s.Recv()
+		if err != nil || m.Type != Match || m.Device == nil {
+			w.end(Result{Err: ErrGone}, nil)
+			break
+		}
+		if w.end(Result{Session: s, Device: *m.Device}, s) {
+			return // the caller's now
+		}
+	}
+	w.drop(conn)
+}
+
+func (w *Waiter) changed() {
+	if w.o.Changed != nil {
+		w.o.Changed()
+	}
+}
+
+func (w *Waiter) serveOlder(s *Session, conn net.Conn) {
+	defer w.changed()
+	until := time.NewTimer(compareTime)
+	defer until.Stop()
+	conn.SetDeadline(time.Now().Add(compareTime))
+	w.mu.Lock()
+	if w.ended || w.hadOlder {
+		w.mu.Unlock()
+		w.drop(conn)
+		return
+	}
+	w.hadOlder = true
+	w.older, w.olderS = &Older{Icons: s.Icons, From: conn.RemoteAddr()}, s
+	w.mu.Unlock()
+	w.changed()
+
+	m, err := s.Recv() // the device may answer first, a no included
+	yes := err == nil && m.Type == Match && m.Device != nil
+	w.mu.Lock()
+	agreed := w.agreed
+	if yes {
+		w.olderMsg = &m
+	} else {
+		w.older = nil
+	}
+	w.mu.Unlock()
+	switch {
+	case yes && agreed:
+		if !w.end(Result{Session: s, Device: *m.Device}, s) {
+			w.drop(conn)
+		}
+	case yes: // the person at the server is next (Compare)
+		select {
+		case <-until.C:
+		case <-w.ctx.Done():
+			return
+		}
+		w.mu.Lock()
+		late := !w.agreed
+		if late {
+			w.older = nil
+		}
+		w.mu.Unlock()
+		if late {
+			if w.o.Code == nil {
+				w.end(Result{Err: ErrLate}, nil)
+			}
+			w.drop(conn)
+		}
+	case agreed || w.o.Code == nil:
+		r := Result{Err: ErrGone}
+		if err == nil {
+			r.Err = ErrDeviceDiffer
+		}
+		w.end(r, nil)
+		w.drop(conn)
+	default: // icons can still be entered on another device
+		w.drop(conn)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -86,37 +87,70 @@ func waitServer(t *testing.T, done <-chan error, ln net.Listener, deviceErr erro
 	}
 }
 
+// syncBuffer is output that a test reads while it is written.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
+}
+
+// shownIcons waits for the icons in a side's output.
+func shownIcons(t *testing.T, out *syncBuffer) string {
+	t.Helper()
+	for i := 0; i < 1000; i++ {
+		if m := iconsRE.FindStringSubmatch(out.String()); m != nil {
+			return m[1]
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("no icons in:\n%s", out.String())
+	return ""
+}
+
+func nearby(t *testing.T, found ...pair.Found) {
+	old := nearbyBrowse
+	nearbyBrowse = func() []pair.Found { return found }
+	t.Cleanup(func() { nearbyBrowse = old })
+}
+
 func TestPairByIcons(t *testing.T) {
 	sdir := setupTestServer(t)
 	ln := heldListener(t)
-	addr := ln.Addr().String()
-	oldBrowse := nearbyBrowse
-	nearbyBrowse = func() []pair.Found {
-		return []pair.Found{{Name: "test server", Addr: netip.MustParseAddrPort(addr)}}
-	}
-	defer func() { nearbyBrowse = oldBrowse }()
+	nearby(t, pair.Found{Name: "test server", Addr: netip.MustParseAddrPort(ln.Addr().String())})
 
-	var sout, cout bytes.Buffer
+	var sout, cout syncBuffer
 	srvDone := make(chan error, 1)
-	go func() { srvDone <- runDevice(answers("y"), &sout, "pair", sdir, "") }()
+	go func() { srvDone <- runDevice(answers(), &sout, "pair", sdir, "") }()
+	icons := shownIcons(t, &sout)
+	if strings.Count(icons, "·") != pair.IconCount-1 {
+		t.Fatalf("icons: %q", icons)
+	}
 
 	cdir := filepath.Join(t.TempDir(), "cli")
 	err := runClientSetup(answers(
 		"tv",
-		"",  // match icons
-		"1", // the server found nearby
-		"y", // icons match
-		"",  // all protocols
-		"",  // routes
-		"",  // kill switch
+		"",         // pair by icons
+		"1",        // the server found nearby
+		"key gaze", // too few: asked again
+		icons,
+		"", // all protocols
+		"", // routes
+		"", // kill switch
 	), &cout, cdir)
 	srvErr := waitServer(t, srvDone, ln, err)
 	if err != nil || srvErr != nil {
 		t.Fatalf("device: %v\n%s\nserver: %v\n%s", err, cout.String(), srvErr, sout.String())
-	}
-	si, ci := iconsRE.FindStringSubmatch(sout.String()), iconsRE.FindStringSubmatch(cout.String())
-	if si == nil || ci == nil || si[1] != ci[1] || strings.Count(si[1], "·") != pair.IconCount-1 {
-		t.Fatalf("icons: server %q device %q", si, ci)
 	}
 	sc := loadServer(t, sdir)
 	if len(sc.Devices) != 1 || sc.Devices[0].Name != "tv" || sc.Devices[0].MambaKey == "" {
@@ -134,32 +168,92 @@ func TestPairByIcons(t *testing.T) {
 	}
 }
 
-func TestPairRefusedWhenServerSaysNo(t *testing.T) {
+func TestPairWrongIcons(t *testing.T) {
 	sdir := setupTestServer(t)
 	ln := heldListener(t)
-	addr := ln.Addr().String()
-	oldBrowse := nearbyBrowse
-	nearbyBrowse = func() []pair.Found { return nil }
-	defer func() { nearbyBrowse = oldBrowse }()
-
-	var sout, cout bytes.Buffer
+	nearby(t)
+	var sout, cout syncBuffer
 	srvDone := make(chan error, 1)
-	go func() { srvDone <- runDevice(answers("n"), &sout, "pair", sdir, "") }()
-	cdir := filepath.Join(t.TempDir(), "cli")
-	err := runClientSetup(answers("tv", "", pairPrefix+addr, "y"), &cout, cdir)
-	srvErr := waitServer(t, srvDone, ln, err)
-	if err == nil || srvErr == nil {
-		t.Fatalf("pairing went through after a no: device %v server %v", err, srvErr)
+	go func() { srvDone <- runDevice(answers(), &sout, "pair", sdir, "") }()
+	icons := strings.Split(shownIcons(t, &sout), " · ")
+	if icons[0] == "Key" {
+		icons[0] = "Bell"
+	} else {
+		icons[0] = "Key"
 	}
-	// Both sides must have stopped because of the no, not for some other
-	// reason (waitServer closes the port when the device fails early).
-	if !strings.Contains(err.Error(), "the server's owner said the icons differ") ||
-		!strings.Contains(srvErr.Error(), "not added: the icons differ") {
-		t.Fatalf("stopped for another reason: device %v\n%s\nserver %v\n%s", err, cout.String(), srvErr, sout.String())
+	cdir := filepath.Join(t.TempDir(), "cli")
+	err := runClientSetup(answers("tv", "", pairPrefix+ln.Addr().String(), strings.Join(icons, ",")), &cout, cdir)
+	srvErr := waitServer(t, srvDone, ln, err)
+	if err == nil || srvErr == nil || !strings.Contains(err.Error(), "not the server's icons") || !strings.Contains(srvErr.Error(), "wrong icons") {
+		t.Fatalf("device %v\n%s\nserver %v\n%s", err, cout.String(), srvErr, sout.String())
 	}
 	if len(loadServer(t, sdir).Devices) != 0 {
-		t.Fatal("the server added the device after a no")
+		t.Fatal("the server added the device after wrong icons")
 	}
+}
+
+// A device of an older version compares icons; the server asks before it
+// does so, and a no adds nothing.
+func TestPairOlderDevice(t *testing.T) {
+	for _, c := range []struct {
+		answers []string
+		added   int
+	}{{[]string{"y", "y"}, 1}, {[]string{"y", "n"}, 0}} {
+		sdir := setupTestServer(t)
+		ln := heldListener(t)
+		var sout syncBuffer
+		srvDone := make(chan error, 1)
+		go func() { srvDone <- runDevice(answers(c.answers...), &sout, "pair", sdir, "") }()
+		conn, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn.SetDeadline(time.Now().Add(10 * time.Second))
+		s, err := pair.Dial(conn) // as older versions do
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Send(pair.Message{Type: pair.Match, Device: &pair.Device{Name: "old", Pin: "sha256:" + strings.Repeat("A", 43)}})
+		m, err := s.Recv()
+		srvErr := waitServer(t, srvDone, ln, err)
+		if (m.Type == pair.Match) != (c.added == 1) || (srvErr == nil) != (c.added == 1) {
+			t.Fatalf("%v: device got %+v, %v; server %v\n%s", c.answers, m, err, srvErr, sout.String())
+		}
+		if !strings.Contains(sout.String(), iconLine(s.Icons)) || !strings.Contains(sout.String(), "older version") {
+			t.Fatalf("server output:\n%s", sout.String())
+		}
+		if n := len(loadServer(t, sdir).Devices); n != c.added {
+			t.Fatalf("%v: %d devices", c.answers, n)
+		}
+		conn.Close()
+	}
+}
+
+// A server of an older version: the device compares, and says why.
+func TestPairOlderServer(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	nearby(t)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if s, err := pair.Accept(conn); err == nil {
+			s.Recv()
+			s.Send(pair.Message{Type: pair.NoMatch, Error: "full"})
+		}
+	}()
+	var cout syncBuffer
+	err = runClientSetup(answers("tv", "", ln.Addr().String(), "y"), &cout, filepath.Join(t.TempDir(), "cli"))
+	if err == nil || !strings.Contains(err.Error(), "full") || !strings.Contains(cout.String(), "older version") {
+		t.Fatalf("%v\n%s", err, cout.String())
+	}
+	shownIcons(t, &cout)
 }
 
 func TestPairTargets(t *testing.T) {

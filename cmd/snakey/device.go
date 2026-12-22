@@ -31,8 +31,8 @@ const deviceUsage = `usage: snakey device [command] [-dir DIR]
   address NAME IP         change a device's tunnel address
   passes NAME on|off      let a device hand out passes (short-lived access
                           for other devices; off by default)
-  pair [NAME]             wait for a device and add it by matching 7 icons
-                          (on the device: snakey setup client, "Match icons")
+  pair [NAME]             show 7 icons, wait for the device they are entered
+                          on and add it (on the device: snakey setup client)
   invite                  print the invite devices paste into snakey setup client
 
 -dir is the server's folder. Without it: ./snakey-server, or the folder of the
@@ -679,7 +679,7 @@ func (d *deviceCmd) menu() error {
 		case 1:
 			var how int
 			if how, cmdErr = d.w.choose("How?", []string{
-				"Match icons with the device (on the device: snakey setup client)",
+				"Show icons to enter on the device (there: snakey setup client)",
 				"Other ways: paste the device's code, or its pin",
 			}, 0); cmdErr == nil {
 				if how == 0 {

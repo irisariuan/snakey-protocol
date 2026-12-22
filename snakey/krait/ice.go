@@ -357,7 +357,13 @@ func (a *asker) ask(ctx context.Context, servers []netip.AddrPort, send func([]b
 // allowLoopback lets tests use loopback addresses as candidates.
 var allowLoopback = false
 
-var shared = netip.MustParsePrefix("100.64.0.0/10") // RFC 6598, carrier NAT
+var (
+	shared = netip.MustParsePrefix("100.64.0.0/10") // RFC 6598, carrier NAT
+	// bench is set aside for measurements (RFC 2544) and in practice used
+	// by programs that make a network interface of their own. It leads to
+	// such a program on this machine, never to another one.
+	bench = netip.MustParsePrefix("198.18.0.0/15")
+)
 
 // public reports whether a is an address of the public internet.
 func public(a netip.Addr) bool {
@@ -372,7 +378,7 @@ func localNets(skip []netip.Addr, control func(string, string, syscall.RawConn) 
 	var out []netip.Prefix
 	add := func(p netip.Prefix) {
 		a := p.Addr()
-		if (a.IsGlobalUnicast() || allowLoopback && a.IsLoopback()) && !slices.Contains(skip, a) {
+		if (a.IsGlobalUnicast() || allowLoopback && a.IsLoopback()) && !bench.Contains(a) && !slices.Contains(skip, a) {
 			out = append(out, p)
 		}
 	}
@@ -418,7 +424,7 @@ func localNets(skip []netip.Addr, control func(string, string, syscall.RawConn) 
 func usable(nets []netip.Prefix, skip []netip.Addr) func(netip.AddrPort) bool {
 	return func(ap netip.AddrPort) bool {
 		a := ap.Addr()
-		if ap.Port() == 0 || !a.IsValid() || a.Zone() != "" || slices.Contains(skip, a) {
+		if ap.Port() == 0 || !a.IsValid() || a.Zone() != "" || bench.Contains(a) || slices.Contains(skip, a) {
 			return false
 		}
 		if slices.ContainsFunc(nets, func(n netip.Prefix) bool { return a == broadcast(n) }) {

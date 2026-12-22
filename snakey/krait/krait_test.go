@@ -334,7 +334,7 @@ func TestUsableEdges(t *testing.T) {
 	may := usable([]netip.Prefix{netip.MustParsePrefix("192.168.1.10/24"), netip.MustParsePrefix("9.9.9.10/24")}, []netip.Addr{netip.MustParseAddr("192.168.1.77")})
 	for a, want := range map[string]bool{
 		"192.168.1.20:5": true, "8.8.8.8:5": true, "192.168.1.255:5": false, "192.168.1.77:5": false,
-		"192.168.2.1:5": false, "255.255.255.255:5": false, "224.0.0.1:5": false, "0.0.0.0:5": false, "8.8.8.8:0": false, "9.9.9.255:5": false, "9.9.9.9:5": true,
+		"192.168.2.1:5": false, "255.255.255.255:5": false, "224.0.0.1:5": false, "0.0.0.0:5": false, "8.8.8.8:0": false, "198.18.0.1:5": false, "9.9.9.255:5": false, "9.9.9.9:5": true,
 	} {
 		if may(netip.MustParseAddrPort(a)) != want {
 			t.Errorf("%s: %v", a, !want)

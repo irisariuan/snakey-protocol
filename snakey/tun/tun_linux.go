@@ -101,6 +101,10 @@ func (d *Device) Configure(s Settings) error {
 		if err != nil {
 			return fail(err)
 		}
+		// If a blackhole was there, this route has taken its place. Its
+		// undo would delete this one: for IPv6 the kernel does not look
+		// at a route's type (net/ipv6/route.c, ip6_route_del).
+		d.dropCleanup(blackhole + r.String())
 		applied = append(applied, r)
 	}
 	for _, old := range d.routes {

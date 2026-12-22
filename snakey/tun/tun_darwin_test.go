@@ -396,3 +396,31 @@ func TestDarwinUnpinnedServerExactRoute(t *testing.T) {
 		t.Fatalf("server sent into the tunnel: %+v", r)
 	}
 }
+
+// TestDarwinBlocksIPv6 checks that an interface with no IPv6 address, also
+// one too small for IPv6 (MTU below 1280), takes a blocked IPv6 prefix.
+// Documentation ranges only.
+func TestDarwinBlocksIPv6(t *testing.T) {
+	rootTest(t)
+	for _, mtu := range []int{1400, 1200} {
+		d, err := Open("", mtu)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		if err := d.Configure(Settings{
+			MTU:       mtu,
+			Addresses: []netip.Prefix{netip.MustParsePrefix("10.99.0.2/32")},
+			Block:     []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")},
+		}); err != nil {
+			t.Fatalf("MTU %d: %v", mtu, err)
+		}
+		out, err := output("route", "-n", "get", "-inet6", "2001:db8::1")
+		if err != nil || !strings.Contains(out, "interface: "+d.Name()) {
+			t.Fatalf("MTU %d: the blocked prefix goes elsewhere: %v\n%s", mtu, err, out)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

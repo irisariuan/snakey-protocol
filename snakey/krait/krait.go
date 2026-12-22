@@ -157,8 +157,9 @@ func (o outside) client() *http.Client {
 // stunAddrs looks the STUN servers up, at most one address per server and
 // IP version. Servers that cannot be found are left out: without an
 // answer there are still the local addresses to try. All at once, as each
-// may wait for a resolver that is not there.
-func (o outside) stunAddrs(ctx context.Context, servers []string, v4, v6 bool) []netip.AddrPort {
+// may wait for a resolver that is not there. all is false if one was not
+// found.
+func (o outside) stunAddrs(ctx context.Context, servers []string, v4, v6 bool) (addrs []netip.AddrPort, all bool) {
 	found := make([][]netip.AddrPort, len(servers))
 	var wg sync.WaitGroup
 	for i, s := range servers {
@@ -190,7 +191,8 @@ func (o outside) stunAddrs(ctx context.Context, servers []string, v4, v6 bool) [
 		})
 	}
 	wg.Wait()
-	return slices.Concat(found...)
+	all = !slices.ContainsFunc(found, func(f []netip.AddrPort) bool { return len(f) == 0 })
+	return slices.Concat(found...), all
 }
 
 // CheckSTUN checks a STUN server's address.

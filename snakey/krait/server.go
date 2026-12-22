@@ -319,14 +319,14 @@ func (s *Server) stunServers(ctx context.Context) []netip.AddrPort {
 		s.stunBusy = done
 		s.wg.Go(func() {
 			port4, port6 := s.ports()
-			got := s.out.stunAddrs(s.ctx, s.cfg.STUN, port4 != 0, port6 != 0)
+			got, all := s.out.stunAddrs(s.ctx, s.cfg.STUN, port4 != 0, port6 != 0)
 			s.stunMu.Lock()
 			defer s.stunMu.Unlock()
 			keep := stunKeep
-			if len(got) < len(s.cfg.STUN) {
+			if !all {
 				keep = stunRetry
 			}
-			if len(got) >= len(s.stun) || len(got) == len(s.cfg.STUN) {
+			if len(got) > 0 {
 				s.stun = got
 			}
 			s.stunNext = time.Now().Add(keep)

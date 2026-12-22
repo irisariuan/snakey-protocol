@@ -26,7 +26,8 @@ func ListenSTUN(addr string) (*STUNServer, error) {
 	for _, n := range []string{"udp4", "udp6"} {
 		pc, err := net.ListenPacket(n, addr)
 		if err != nil {
-			if errors.Is(err, syscall.EADDRINUSE) {
+			// 10048 is WSAEADDRINUSE; Go's syscall.EADDRINUSE is not it.
+			if errors.Is(err, syscall.EADDRINUSE) || errors.Is(err, syscall.Errno(10048)) {
 				s.Close() // half a server would look like a working one
 				return nil, err
 			}

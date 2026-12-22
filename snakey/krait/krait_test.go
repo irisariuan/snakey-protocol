@@ -324,8 +324,8 @@ func TestSlowLookups(t *testing.T) {
 		return []netip.Addr{netip.MustParseAddr("192.0.2.1")}, nil
 	}, guard: func(netip.Addr) error { return nil }}
 	start := time.Now()
-	got := o.stunAddrs(t.Context(), []string{"a:1", "b:2", "c:3", "d:4", "e:5"}, true, true)
-	if len(got) != 5 || got[4].Port() != 5 || time.Since(start) > 350*time.Millisecond {
+	got, all := o.stunAddrs(t.Context(), []string{"a:1", "b:2", "c:3", "d:4", "e:5"}, true, true)
+	if !all || len(got) != 5 || got[4].Port() != 5 || time.Since(start) > 350*time.Millisecond {
 		t.Errorf("%v after %v", got, time.Since(start))
 	}
 }

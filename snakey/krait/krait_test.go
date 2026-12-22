@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -168,6 +169,26 @@ func TestCarriesPackets(t *testing.T) {
 	// The meeting point has no part in it any more.
 	if n := r.hits.Load(); n != 2 {
 		t.Errorf("%d requests at the meeting point, want 2", n)
+	}
+}
+
+// Sockets bound by the target's own Control need no route: Protect stays
+// out of it.
+func TestOwnControl(t *testing.T) {
+	r := newRig(t)
+	var n atomic.Int64
+	r.t.Control = func(string, string, syscall.RawConn) error { n.Add(1); return nil }
+	d := dialer()
+	d.Protect = func(a netip.Addr) error { t.Errorf("Protect(%s)", a); return nil }
+	d.Control = func(string, string, syscall.RawConn) error { t.Error("the dialer's Control"); return nil }
+	s, err := Dial(t.Context(), r.t, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	roundTrip(t, s, 1)
+	if n.Load() < 2 { // UDP, and the meeting point's TCP
+		t.Errorf("called for %d sockets", n.Load())
 	}
 }
 

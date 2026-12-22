@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"syscall"
 	"time"
 
 	"github.com/irisariuan/snakey-protocol/snakey/mamba"
@@ -29,6 +30,14 @@ type Target struct {
 	// NoOffload and Passthrough are as in mamba.Target.
 	NoOffload   bool
 	Passthrough bool
+	// Control, if set, is called for every socket (as
+	// net.Dialer.Control) in place of the Dialer's Control and Protect.
+	// It must keep the socket outside the tunnel by itself, whatever the
+	// address, by binding it to a network interface for example. That is
+	// better than Protect, where a system has it: Krait talks to several
+	// addresses, some shared with others (a CDN's), and a route for each
+	// would let every program reach them outside the tunnel.
+	Control func(network, address string, c syscall.RawConn) error
 }
 
 // Hosts are the names Dial looks up: the meeting point and the STUN
@@ -74,7 +83,11 @@ func dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 	if err != nil {
 		return nil, err
 	}
-	out := outside{once(d.Resolve), d.Guard, d.Control}
+	control, guard := d.Control, d.Guard
+	if t.Control != nil {
+		control, guard = t.Control, func(netip.Addr) error { return nil }
+	}
+	out := outside{once(d.Resolve), guard, control}
 	// Looked up while the STUN servers are: with the tunnel down behind a
 	// kill switch each lookup may wait for a resolver that is not there,
 	// before the last known address is used.
@@ -82,7 +95,7 @@ func dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 		go out.resolve(ctx, u.Hostname())
 	}
 
-	socks, err := listen(ctx, d)
+	socks, err := listen(ctx, control)
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +120,7 @@ func dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 			s.c.WriteToUDPAddrPort(b, to)
 		}
 	}
-	nets := localNets(nil, d.Control)
+	nets := localNets(nil, control)
 	servers, _ := out.stunAddrs(ctx, stun, socks[0].v4, len(socks) > 1 || !socks[0].v4)
 	seen := a.ask(ctx, servers, send)
 	var port4, port6 uint16
@@ -141,7 +154,7 @@ func dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 	c := newChecker(mine.creds, theirs.creds, true, send, func(ap netip.AddrPort) bool {
 		// Guard keeps the address outside the tunnel, as for any
 		// server address before it is dialled.
-		return may(ap) && socks.of(ap) != nil && d.Guard(ap.Addr()) == nil
+		return may(ap) && socks.of(ap) != nil && guard(ap.Addr()) == nil
 	})
 	for range socks {
 		check <- c
@@ -178,8 +191,8 @@ type sock struct {
 type socks []*sock
 
 // listen opens the client's sockets. One IP version is enough.
-func listen(ctx context.Context, d *tunnel.Dialer) (socks, error) {
-	lc := net.ListenConfig{Control: d.Control}
+func listen(ctx context.Context, control func(string, string, syscall.RawConn) error) (socks, error) {
+	lc := net.ListenConfig{Control: control}
 	var out socks
 	var errs []error
 	for _, n := range []string{"udp4", "udp6"} {

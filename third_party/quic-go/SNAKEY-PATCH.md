@@ -108,4 +108,4 @@ packets that carry only DATAGRAM frames. With this patch the same link gives
 snakey's go.mod points `github.com/quic-go/quic-go` here with a `replace`
 line. Go applies `replace` only in the main module, so a program that imports
 the snakey library needs the same line in its own go.mod, or it fails to
-build with "unknown field CongestionControl".
+build with "unknown field SnakeyCongestionControl".

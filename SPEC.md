@@ -786,7 +786,7 @@ These are **not** relied on anywhere above as settled fact:
 ## 14. Implementation status
 
 Built in this repository (Go 1.26, `quic-go` v0.67.0, `connect-ip-go` v0.8.0,
-`coder/websocket` v1.8.16, `golang.zx2c4.com/wireguard/tun`):
+`coder/websocket` v1.8.17, `golang.zx2c4.com/wireguard/tun`):
 
 | Part | Where | Tested how |
 |------|-------|------------|

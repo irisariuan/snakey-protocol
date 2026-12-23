@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -251,6 +252,41 @@ func TestOnwardRefused(t *testing.T) {
 	c.why[0] = WhyLast
 	if ids, _ := c.client().Renew(ctx, []string{is.ID}); len(ids) != 0 {
 		t.Error("the pass outlives the way it is for")
+	}
+}
+
+// A device holds only so many passes that go on, however fast it asks, and a
+// request that got none does not count.
+func TestMaxOnward(t *testing.T) {
+	c := newChain()
+	c.s[0].MaxOnward = 2
+	ask := func(n int) error {
+		_, err := c.client().Issue(t.Context(), Request{Name: "x", Pin: pinN(n), Hops: 8, NotHere: true})
+		return err
+	}
+	c.links[1].cut = true
+	for range 4 {
+		if ask(20) == nil {
+			t.Fatal("a pass without the next server")
+		}
+	}
+	c.links[1].cut = false
+	for n := range 6 {
+		pinN(20 + n) // the map is not for several at once
+	}
+	var wg sync.WaitGroup
+	for n := range 6 {
+		wg.Go(func() { ask(20 + n) })
+	}
+	wg.Wait()
+	if n := len(c.s[0].passes); n == 0 || n > 2 || len(c.s[0].asking) != 0 {
+		t.Errorf("%d passes, asking %v", n, c.s[0].asking)
+	}
+	for n := range 6 {
+		ask(20 + n)
+	}
+	if n := len(c.s[0].passes); n != 2 {
+		t.Errorf("%d passes", n)
 	}
 }
 

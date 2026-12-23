@@ -297,20 +297,28 @@ func pathCmd(args []string) error {
 
 func printPath(w io.Writer, path []pass.PathHop) {
 	reach := pass.Reach(path)
+	off := slices.IndexFunc(path, func(h pass.PathHop) bool { return !h.Passes })
 	fmt.Fprintln(w, "this machine")
 	for i, h := range path {
-		note := "last server"
+		var notes []string
 		switch {
 		case i < reach:
-			note = "can be skipped"
-		case i < len(path)-1:
-			note = fmt.Sprintf("cannot be skipped: passes are off here for %q", h.Asker)
-		case h.End == pass.WhyDown || h.End == pass.WhyUnknown || h.End == pass.WhyMixed || h.End == pass.WhyFar:
-			note = "goes on, but " + h.End.String()
+			notes = append(notes, "can be skipped")
+		case i == reach && reach > 0:
+			notes = append(notes, "fast hop goes straight here")
+		case i == off && i == 0 && len(path) > 1:
+			notes = append(notes, fmt.Sprintf("cannot be skipped: passes are off here for %q", h.Asker))
+		case i == off && i > 0:
+			notes = append(notes, fmt.Sprintf("cannot be reached straight: passes are off here for %q", h.Asker))
 		}
-		fmt.Fprintf(w, "%s└▶ %s %s   %s\n", strings.Repeat("   ", i), cmp.Or(h.Kind, "server"), cmp.Or(h.Name, "?"), note)
-	}
-	if reach > 0 {
-		fmt.Fprintf(w, "With fast hop, new connections go straight to %s.\n", cmp.Or(path[reach].Name, "the last server"))
+		if i == len(path)-1 {
+			switch h.End {
+			case pass.WhyDown, pass.WhyUnknown, pass.WhyMixed, pass.WhyFar, pass.WhyOther:
+				notes = append(notes, "goes on, but "+h.End.String())
+			default:
+				notes = append(notes, "last server")
+			}
+		}
+		fmt.Fprintf(w, "%s└▶ %s %s   %s\n", strings.Repeat("   ", i), cmp.Or(h.Kind, "server"), cmp.Or(h.Name, "?"), strings.Join(notes, "; "))
 	}
 }

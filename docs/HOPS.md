@@ -65,10 +65,10 @@ straight to C, and new connections go that way. The chain stays up beside it:
   goes to them.
 
 **Who allows it.** Every server that is asked must let the one before it hand
-out passes: `sudo snakey device passes NAME on`, on A for the device and on B
-for A. If B says no, the device goes straight to B, and B passes its traffic on
-to C as usual. If A says no, there is no direct session. If C cannot be reached
-from where the device is, it tries B.
+out passes: `sudo snakey device passes NAME on`, on A for the device, on B
+for A and on C for B. If C says no, the device goes straight to B, and B passes
+its traffic on to C as usual. If A or B says no, there is no direct session. If
+C cannot be reached from where the device is, it tries B.
 
 **See the way.** On the device:
 
@@ -76,9 +76,8 @@ from where the device is, it tries B.
 $ snakey path -config client.json
 this machine
 └▶ server a   can be skipped
-   └▶ server b   cannot be skipped: passes are off here for "a"
-      └▶ server c   last server
-With fast hop, new connections go straight to b.
+   └▶ server b   fast hop goes straight here
+      └▶ server c   cannot be reached straight: passes are off here for "b"; last server
 ```
 
 A server's name there is its `name` in `server.json`, or the machine's name.

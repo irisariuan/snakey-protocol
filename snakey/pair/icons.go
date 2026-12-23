@@ -4,14 +4,15 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"slices"
 	"strings"
 	"unicode"
 )
 
 // IconNames is the icon set, indexed by icon number (0-63). The pictures
 // are in icons/, named NN-name.svg (drawn by the project owner; source:
-// snake-app/assets/generic, order from its icons.json). Each screen shows
-// the picture with this name under it. Never change the order, or old and
+// snake-app/assets/generic, order from its icons.json). Screens show the
+// picture; the name is for screen readers and terminals. Never change the order, or old and
 // new programs show different icons for the same pairing.
 var IconNames = [64]string{
 	"Fork",
@@ -80,6 +81,52 @@ var IconNames = [64]string{
 	"User",
 }
 
+// ColorNames are the colours of icons to enter, by number. Each has a mark
+// of its own that screens draw in the icon's corner, for people who cannot
+// tell the colours apart: circle, triangle, square, diamond, plus. Never
+// change the order.
+var ColorNames = [5]string{"Red", "Yellow", "Green", "Blue", "Purple"}
+
+// IconGroup is icons that belong together.
+type IconGroup struct {
+	Name  string
+	Icons [8]int
+}
+
+// IconGroups are all icons in the groups, and the order, in which every
+// screen offers them. Unlike the numbers they may change: nothing on the
+// wire depends on them.
+var IconGroups = [8]IconGroup{
+	{"Snakes and Faces", [8]int{0, 1, 2, 3, 4, 7, 60, 63}},
+	{"Tunnels", [8]int{10, 11, 12, 13, 5, 14, 15, 39}},
+	{"Network", [8]int{16, 17, 9, 20, 22, 23, 21, 24}},
+	{"Security", [8]int{6, 27, 28, 25, 26, 8, 29, 61}},
+	{"Devices", [8]int{30, 31, 34, 33, 35, 36, 32, 37}},
+	{"Travel", [8]int{38, 40, 41, 42, 43, 44, 45, 53}},
+	{"Status", [8]int{46, 50, 52, 47, 19, 48, 49, 51}},
+	{"Things", [8]int{56, 57, 55, 58, 59, 18, 54, 62}},
+}
+
+// GroupOf is the name of the group that icon i is in.
+func GroupOf(i int) string {
+	for _, g := range IconGroups {
+		if slices.Contains(g.Icons[:], i) {
+			return g.Name
+		}
+	}
+	return ""
+}
+
+// ColorName is the name of colour c.
+func ColorName(c int) string {
+	if c < 0 || c >= len(ColorNames) {
+		return fmt.Sprintf("?%d", c)
+	}
+	return ColorNames[c]
+}
+
+func (c ColorIcon) String() string { return ColorName(c.Color) + " " + IconName(c.Icon) }
+
 //go:embed icons/*.svg
 var iconFiles embed.FS
 
@@ -100,17 +147,24 @@ func IconSVG(i int) ([]byte, error) {
 	return iconFiles.ReadFile(m[0])
 }
 
-// ParseIcons reads the icons a person typed by name, in order: separated
-// by spaces, commas or dots, in any case, each cut short as long as only
-// one icon starts that way.
-func ParseIcons(s string) (Icons, error) {
-	var out Icons
+// ParseIcons reads the icons a person typed, in order, each as its colour
+// and its name: separated by spaces, commas or dots, in any case, each
+// word cut short as long as only one fits.
+func ParseIcons(s string) (Entered, error) {
+	var out Entered
 	words := strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
 		return unicode.IsSpace(r) || r == ',' || r == '.' || r == '·'
 	})
 	n := 0
 	for i := 0; i < len(words); i++ {
-		icon, err := iconNamed(words[i])
+		color, err := named(words[i], "color", ColorNames[:])
+		if err != nil {
+			return out, fmt.Errorf("each icon starts with its color, as in \"red key\": %w", err)
+		}
+		if i++; i == len(words) {
+			return out, fmt.Errorf("the icon after %q is missing", words[i-1])
+		}
+		icon, err := named(words[i], "icon", IconNames[:])
 		if err != nil {
 			return out, err
 		}
@@ -118,35 +172,36 @@ func ParseIcons(s string) (Icons, error) {
 		if _, second, two := strings.Cut(strings.ToLower(IconNames[icon]), " "); two && i+1 < len(words) && words[i+1] == second {
 			i++
 		}
-		if n < IconCount {
-			out[n] = icon
+		if n < EntryCount {
+			out[n] = ColorIcon{Icon: icon, Color: color}
 		}
 		n++
 	}
-	if n != IconCount {
-		return out, fmt.Errorf("type the %d icons, in order (that was %d)", IconCount, n)
+	if n != EntryCount {
+		return out, fmt.Errorf("type the %d icons with their colors, in order (that was %d)", EntryCount, n)
 	}
 	return out, nil
 }
 
-func iconNamed(word string) (int, error) {
+// named finds the one of names that word is, or is the start of.
+func named(word, what string, names []string) (int, error) {
 	var found []int
-	var names []string
-	for i, name := range IconNames {
-		name = strings.ToLower(name)
-		if name == word {
+	var could []string
+	for i, name := range names {
+		low := strings.ToLower(name)
+		if low == word {
 			return i, nil
 		}
-		if strings.HasPrefix(name, word) {
+		if strings.HasPrefix(low, word) {
 			found = append(found, i)
-			names = append(names, IconNames[i])
+			could = append(could, name)
 		}
 	}
 	switch len(found) {
 	case 0:
-		return 0, fmt.Errorf("no icon is called %q", word)
+		return 0, fmt.Errorf("no %s is called %q", what, word)
 	case 1:
 		return found[0], nil
 	}
-	return 0, fmt.Errorf("%q can be %s", word, strings.Join(names, " or "))
+	return 0, fmt.Errorf("%q can be %s", word, strings.Join(could, " or "))
 }

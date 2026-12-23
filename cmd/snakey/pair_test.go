@@ -133,16 +133,17 @@ func TestPairByIcons(t *testing.T) {
 	srvDone := make(chan error, 1)
 	go func() { srvDone <- runDevice(answers(), &sout, "pair", sdir, "") }()
 	icons := shownIcons(t, &sout)
-	if strings.Count(icons, "·") != pair.IconCount-1 {
+	if strings.Count(icons, "·") != pair.EntryCount-1 {
 		t.Fatalf("icons: %q", icons)
 	}
 
 	cdir := filepath.Join(t.TempDir(), "cli")
 	err := runClientSetup(answers(
 		"tv",
-		"",         // pair by icons
-		"1",        // the server found nearby
-		"key gaze", // too few: asked again
+		"",                   // pair by icons
+		"1",                  // the server found nearby
+		"?",                  // the list of all icons
+		"red key, blue gaze", // too few: asked again
 		icons,
 		"", // all protocols
 		"", // routes
@@ -163,7 +164,7 @@ func TestPairByIcons(t *testing.T) {
 	if cc.Mamba == nil || cc.QUIC == nil || cc.WS == nil || cc.QUIC.KnockKey != sc.KnockKey {
 		t.Fatalf("device config: %+v", cc)
 	}
-	if !strings.Contains(cout.String(), `allows this device as "tv"`) {
+	if !strings.Contains(cout.String(), `allows this device as "tv"`) || !strings.Contains(cout.String(), "Dish, Tower") {
 		t.Fatalf("device output:\n%s", cout.String())
 	}
 }
@@ -176,10 +177,12 @@ func TestPairWrongIcons(t *testing.T) {
 	srvDone := make(chan error, 1)
 	go func() { srvDone <- runDevice(answers(), &sout, "pair", sdir, "") }()
 	icons := strings.Split(shownIcons(t, &sout), " · ")
-	if icons[0] == "Key" {
-		icons[0] = "Bell"
+	// Only the colour is wrong.
+	color, icon, _ := strings.Cut(icons[0], " ")
+	if color == "Red" {
+		icons[0] = "Blue " + icon
 	} else {
-		icons[0] = "Key"
+		icons[0] = "Red " + icon
 	}
 	cdir := filepath.Join(t.TempDir(), "cli")
 	err := runClientSetup(answers("tv", "", pairPrefix+ln.Addr().String(), strings.Join(icons, ",")), &cout, cdir)

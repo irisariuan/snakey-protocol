@@ -1,6 +1,6 @@
 // Package pair lets a device and a snakey server meet without copying
-// codes: the server shows 7 icons, the person enters them on the device,
-// and then the device's public keys and the server's invite cross over the
+// codes: the server shows 5 coloured icons, the person enters them on the
+// device, and then the device's public keys and the server's invite cross over the
 // link that the icons proved (enter.go). With a side too old for that,
 // both screens show the same 7 icons instead, and the person checks they
 // match and confirms on both; the rest of this comment is about the link
@@ -40,6 +40,7 @@ package pair
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdh"
 	"crypto/hkdf"
 	"crypto/rand"
@@ -62,10 +63,24 @@ import (
 // Port is the TCP port a server listens on while it waits for a device.
 const Port = 7445
 
-// IconCount is how many icons a side shows, or the person enters.
-const IconCount = 7
+// IconCount is how many icons both sides show when the person compares
+// them, EntryCount how many the person enters.
+const (
+	IconCount  = 7
+	EntryCount = 5
+)
 
-// Icons are icon numbers (0-63), in order.
+// ColorIcon is an icon (0-63) in a colour (0-4, ColorNames).
+type ColorIcon struct {
+	Icon  int
+	Color int
+}
+
+// Entered are the icons that the server shows and the person enters, in
+// order.
+type Entered = [EntryCount]ColorIcon
+
+// Icons are the icon numbers (0-63) to compare, in order.
 type Icons = [IconCount]int
 
 const maxFrame = 16 << 10
@@ -148,7 +163,46 @@ func (k *Kind) Dial(conn net.Conn) (*Session, error) { return k.dial(conn, false
 
 // DialEnter is Dial for a device on which the person can enter the
 // server's icons; the session's Entering says whether the server can too.
-func (k *Kind) DialEnter(conn net.Conn) (*Session, error) { return k.dial(conn, true) }
+// After ErrOlderServer the link is of no use; Connect sees to that.
+func (k *Kind) DialEnter(conn net.Conn) (*Session, error) {
+	s, err := k.dial(conn, true)
+	if err == nil && s.Entering {
+		err = s.colours(true)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// Connect connects to a server with dial and runs the key agreement until
+// ctx ends. enter says that the person can enter the server's icons; when
+// the server is too old for that it connects a second time, to compare.
+// The caller sets deadlines on the session if it wants them.
+func (k *Kind) Connect(ctx context.Context, dial func() (net.Conn, error), enter bool) (*Session, error) {
+	conn, err := dial()
+	if err != nil {
+		return nil, err
+	}
+	agree := k.Dial
+	if enter {
+		agree = k.DialEnter
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	s, err := agree(conn)
+	if !stop() && ctx.Err() != nil {
+		conn.Close()
+		return nil, context.Cause(ctx)
+	}
+	if err != nil {
+		conn.Close()
+		if errors.Is(err, ErrOlderServer) {
+			return k.Connect(ctx, dial, false)
+		}
+		return nil, err
+	}
+	return s, nil
+}
 
 // enterBit is the top bit of an X25519 public key's last byte.
 const enterBit = 0x80
@@ -190,7 +244,18 @@ func (k *Kind) Accept(conn net.Conn) (*Session, error) { return k.accept(conn, f
 
 // AcceptEnter is Accept for a server that shows icons to enter; the
 // session's Entering says whether the device can take them.
-func (k *Kind) AcceptEnter(conn net.Conn) (*Session, error) { return k.accept(conn, true, nil) }
+// It needs a short deadline on conn: a device from before the colours says
+// nothing until its person has entered icons (ErrOlderDevice).
+func (k *Kind) AcceptEnter(conn net.Conn) (*Session, error) {
+	s, err := k.accept(conn, true, nil)
+	if err == nil && s.Entering {
+		err = s.colours(false)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
+}
 
 // accept calls showing just before it sends the server's key. From then
 // on the device can work out the icons to compare, before it has shown its
@@ -363,7 +428,8 @@ func (s *Session) SetDeadline(t time.Time) error { return s.conn.SetDeadline(t) 
 
 // Message is what crosses the link.
 //
-// When the person enters the icons, Entry messages come first (enter.go).
+// When the person enters the icons, Colours and Entry messages come first
+// (enter.go).
 // Once they are proven, the device sends Match with its Device, and the
 // server answers with Match and the Invite, or NoMatch.
 //
@@ -394,6 +460,7 @@ const (
 	Match   = "match"
 	NoMatch = "nomatch"
 	Entry   = "entry"
+	Colours = "colours"
 )
 
 // Device is a device's public side: what a snakey-device: code holds.

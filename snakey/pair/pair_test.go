@@ -205,32 +205,26 @@ func TestKindsAreListedApart(t *testing.T) {
 }
 
 func TestParseIcons(t *testing.T) {
-	want := Icons{6, 8, 43, 35, 14, 8, 0}
+	want := Entered{{6, 0}, {8, 3}, {43, 1}, {14, 4}, {8, 2}}
 	for _, in := range []string{
-		"Key · Private Route · Pin · Router · Through · Private Route · Fork",
-		"key, private, pin, rout, thr, priv, fork",
-		" KEY private route PIN router. through private-route fork",
+		"Red Key · Blue Private Route · Yellow Pin · Purple Through · Green Private Route",
+		"r key, b private, y pin, p thr, g priv",
+		" RED KEY blue private route yel PIN. purple through green private",
 	} {
-		got, err := ParseIcons(in)
-		if in[0] == ' ' {
-			if err == nil {
-				t.Errorf("took %q", in)
-			}
-			continue
-		}
-		if err != nil || got != want {
+		if got, err := ParseIcons(in); err != nil || got != want {
 			t.Errorf("%q: %v, %v", in, got, err)
 		}
 	}
-	for _, in := range []string{"", "key", "p p p p p p p", "key key key key key key key key", "key key key key key key shark"} {
+	for _, in := range []string{"", "red key", "key red key red key red key red key red", "red p red p red p red p red p",
+		strings.Repeat("red key ", 6), "red key red key red key red key red", "red key red key red key red key red shark"} {
 		if _, err := ParseIcons(in); err == nil {
 			t.Errorf("took %q", in)
 		}
 	}
-	for i, n := range IconNames {
-		all := strings.Repeat(n+" ", IconCount)
-		if got, err := ParseIcons(all); err != nil || got != (Icons{i, i, i, i, i, i, i}) {
-			t.Errorf("%s: %v, %v", n, got, err)
+	for i := range IconNames {
+		c := ColorIcon{Icon: i, Color: i % len(ColorNames)}
+		if got, err := ParseIcons(strings.Repeat(c.String()+" ", EntryCount)); err != nil || got != (Entered{c, c, c, c, c}) {
+			t.Errorf("%s: %v, %v", c, got, err)
 		}
 	}
 }

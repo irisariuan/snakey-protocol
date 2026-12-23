@@ -635,7 +635,7 @@ func TestNext(t *testing.T) {
 	n.MTU = func(a netip.Addr) int { return 1000 }
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	params := tunnel.Params{Addresses: nets(out4 + "/32"), Routes: nets("1.0.0.0/8"), MTU: 1280}
+	params := tunnel.Params{Addresses: nets(out4 + "/32"), Routes: nets("1.0.0.0/8", "10.50.0.0/24"), MTU: 1280}
 	s := newPeer(params)
 	told := make(chan tunnel.Params, 4)
 	done := make(chan error, 1)
@@ -672,6 +672,23 @@ func TestNext(t *testing.T) {
 	for q.hopLimit() {
 	}
 	refused(old, 11, 0)
+	// The next server's own services are not for devices, its DNS is.
+	n.SetServers([]netip.Addr{ip("1.0.0.7")}, nil, 7444)
+	refused(build(protoTCP, in4, "1.0.0.7", tcp(5000, 7444, 2), false), 3, 0)
+	refused(build(protoUDP, in4, "1.0.0.7", udp(5000, 7444, "x"), false), 3, 0)
+	n.Take([][]byte{pkt("1.0.0.7"), build(protoICMP, in4, "1.0.0.7", echo(8, 1), false)})
+	get(t, s.sent)
+	get(t, s.sent)
+
+	// One that does not say its address: the port is closed at every private one.
+	n.SetServers(nil, []netip.Addr{ip("1.0.0.8")}, 7444)
+	refused(build(protoTCP, in4, "10.50.0.1", tcp(5000, 7444, 2), false), 3, 0)
+	refused(build(protoTCP, in4, "1.0.0.8", tcp(5000, 7444, 2), false), 3, 0)
+	for _, b := range [][]byte{build(protoTCP, in4, "10.50.0.1", tcp(5000, 443, 2), false), build(protoTCP, in4, "1.0.0.7", tcp(5001, 7444, 2), false)} {
+		n.Take([][]byte{b})
+		get(t, s.sent)
+	}
+
 	// Too large: cut without the "don't fragment" bit, refused with it.
 	large := func(src, dst string, l4 []byte, df bool) []byte {
 		b := build(protoUDP, src, dst, l4, false)

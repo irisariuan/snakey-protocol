@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,6 +26,10 @@ type Next struct {
 	// interface would do. Set it before the first Serve.
 	MTU func(netip.Addr) int
 
+	// DeliverBatch, if set, gets what arrives together at once, instead
+	// of deliver for each. Set it before the first Serve.
+	DeliverBatch func(pkts [][]byte)
+
 	// deliver sends a packet to the device that owns its destination.
 	deliver func(pkt []byte)
 	gateway []netip.Addr
@@ -33,6 +38,9 @@ type Next struct {
 	link    atomic.Pointer[link]
 	pool    sync.Pool
 	dropped atomic.Uint64
+	carries atomic.Pointer[func(netip.Addr) bool]
+	inner   atomic.Pointer[inner]
+	servers atomic.Pointer[servers]
 }
 
 // link is one session with the next server.
@@ -64,6 +72,53 @@ func (n *Next) SetRule(r Rule) { n.rule.Store(&r) }
 // Rule returns which destinations go on.
 func (n *Next) Rule() Rule { return *n.rule.Load() }
 
+// SetServers names the next server's own tunnel addresses. Devices get only
+// DNS and ping there. To the next server they all look like this one, and it
+// tells its devices apart by their address: a service of it, like the one
+// for passes, would give any device what only this server may have. Set it
+// from told in Serve, at the latest.
+//
+// An older server does not say them. Then passes, the port its pass service
+// likely has, is closed at every private address instead, and at guess, where
+// the server may be.
+func (n *Next) SetServers(a, guess []netip.Addr, passes int) {
+	n.servers.Store(&servers{addrs: slices.Clone(a), guess: slices.Clone(guess), passes: uint16(passes)})
+}
+
+type servers struct {
+	addrs []netip.Addr
+	// used when addrs is empty
+	guess  []netip.Addr
+	passes uint16
+}
+
+var cgnat = netip.MustParsePrefix("100.64.0.0/10")
+
+// closed reports whether a device's packet is for a service of the next
+// server that is not for devices.
+func (n *Next) closed(p *packet) bool {
+	s := n.servers.Load()
+	if s == nil {
+		return false
+	}
+	dst := p.dst.Unmap()
+	if len(s.addrs) == 0 {
+		if p.proto != protoTCP || !p.first || !dst.IsPrivate() && !cgnat.Contains(dst) && !slices.Contains(s.guess, dst) {
+			return false
+		}
+		_, port, ok := p.ports()
+		return !ok || port == s.passes
+	}
+	if !slices.Contains(s.addrs, dst) {
+		return false
+	}
+	if p.proto == protoICMP || p.proto == protoICMPv6 || !p.first {
+		return false // parts go nowhere without the first one
+	}
+	_, port, ok := p.ports()
+	return !ok || port != 53
+}
+
 // Dropped counts the packets dropped because too many were waiting for
 // the next server.
 func (n *Next) Dropped() uint64 { return n.dropped.Load() }
@@ -94,7 +149,7 @@ func (n *Next) pass(l *link, b []byte) {
 		return
 	}
 	switch {
-	case !l.reaches(p.dst):
+	case !l.reaches(p.dst), n.closed(&p):
 		n.refuse(&p, noRoute, 0)
 		return
 	case len(p.b) > l.mtu && !p.mayCut():
@@ -104,7 +159,12 @@ func (n *Next) pass(l *link, b []byte) {
 		n.refuse(&p, expired, 0)
 		return
 	}
-	if !n.nat.leave(&p) {
+	n.forward(l, &p)
+}
+
+// forward gives a packet its address there and queues it.
+func (n *Next) forward(l *link, p *packet) {
+	if !n.nat.leave(p) {
 		return
 	}
 	n.send(l, p.b)
@@ -157,10 +217,10 @@ func (l *link) follow(s tunnel.Session, seen tunnel.Params, told func(tunnel.Par
 			changed = w.Changed()
 		}
 		if p := s.Params(); !tunnel.Equal(p, seen) {
-			l.routes.Store(&p.Routes)
 			if seen = p; told != nil {
 				told(p)
 			}
+			l.routes.Store(&p.Routes) // after told, which may close some of it
 		}
 		select {
 		case <-l.ctx.Done():
@@ -214,11 +274,11 @@ func (n *Next) Serve(ctx context.Context, s tunnel.Session, told func(tunnel.Par
 	if l.mtu <= 0 {
 		l.mtu = tunnel.DefaultMTU
 	}
-	n.link.Store(l)
-	defer n.link.CompareAndSwap(l, nil)
 	if told != nil {
 		told(p)
 	}
+	n.link.Store(l)
+	defer n.link.CompareAndSwap(l, nil)
 	var following sync.WaitGroup
 	following.Go(func() { l.follow(s, p, told) })
 	defer following.Wait()
@@ -229,8 +289,9 @@ func (n *Next) Serve(ctx context.Context, s tunnel.Session, told func(tunnel.Par
 // linkDevice is what a session with the next server sees in place of a
 // network interface.
 type linkDevice struct {
-	n *Next
-	l *link
+	n     *Next
+	l     *link
+	batch [][]byte
 }
 
 var _ tunnel.BatchDevice = (*linkDevice)(nil)
@@ -269,19 +330,40 @@ func (d *linkDevice) ReadBatch(bufs [][]byte, sizes []int) (int, error) {
 // Write takes a packet from the next server.
 func (d *linkDevice) Write(b []byte) (int, error) {
 	if p, ok := parse(b, false); ok && d.n.nat.enter(&p) {
-		d.n.arrive(d.l, p)
-		for _, b := range p.late {
-			if p, ok := parse(b, false); ok {
-				d.n.arrive(d.l, p)
-			}
-		}
+		d.n.take(d.l, p)
 	}
 	return len(b), nil
+}
+
+// take delivers a packet and the parts that waited for it.
+func (n *Next) take(l *link, p packet) {
+	n.arrive(l, p)
+	for _, b := range p.late {
+		if p, ok := parse(b, false); ok {
+			n.arrive(l, p)
+		}
+	}
+}
+
+// plain reports whether a packet can go to its device as it is.
+func (n *Next) plain(p *packet) bool {
+	if in := n.inner.Load(); in != nil && (p.dst == in.v4 || p.dst == in.v6) {
+		return false
+	}
+	if n.MTU == nil {
+		return true
+	}
+	mtu := n.MTU(p.dst)
+	return mtu <= 0 || len(p.b) <= mtu
 }
 
 // arrive takes a packet from the next server that has the device's address
 // again.
 func (n *Next) arrive(l *link, p packet) {
+	if in := n.inner.Load(); in != nil && (p.dst == in.v4 || p.dst == in.v6) {
+		in.recv(p.b)
+		return
+	}
 	if !p.hopLimit() {
 		return
 	}
@@ -308,8 +390,28 @@ func (n *Next) arrive(l *link, p packet) {
 }
 
 func (d *linkDevice) WriteBatch(pkts [][]byte) error {
+	if d.n.DeliverBatch == nil {
+		for _, b := range pkts {
+			d.Write(b)
+		}
+		return nil
+	}
+	d.batch = d.batch[:0]
 	for _, b := range pkts {
-		d.Write(b)
+		p, ok := parse(b, false)
+		if !ok || !d.n.nat.enter(&p) {
+			continue
+		}
+		if len(p.late) == 0 && d.n.plain(&p) {
+			if p.hopLimit() {
+				d.batch = append(d.batch, p.b)
+			}
+			continue
+		}
+		d.n.take(d.l, p)
+	}
+	if len(d.batch) > 0 {
+		d.n.DeliverBatch(d.batch)
 	}
 	return nil
 }

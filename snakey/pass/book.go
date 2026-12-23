@@ -70,6 +70,14 @@ type Request struct {
 	// MambaKey is the guest's Mamba public key. Empty keeps the guest
 	// off Mamba.
 	MambaKey string `json:"mamba_key,omitempty"`
+	// Hops is how many servers further on than the one asked the pass may
+	// be for, if that one passes the issuing device's traffic on to a next
+	// server (Service). 0 means the server asked itself. The pass is for
+	// the furthest one that agrees.
+	Hops int `json:"hops,omitempty"`
+	// NotHere asks for no pass at all rather than one for the server
+	// asked: the guest is the issuing device, which has a session there.
+	NotHere bool `json:"not_here,omitempty"`
 }
 
 // Grant is one booked pass.

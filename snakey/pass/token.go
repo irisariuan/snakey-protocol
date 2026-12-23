@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/hop"
 	"github.com/irisariuan/snakey-protocol/snakey/mamba"
 )
 
@@ -45,12 +47,34 @@ type Token struct {
 	Grace int `json:"grace,omitempty"`
 	// Order is the transport order to try ("mamba", "cobra", "quic", "ws").
 	Order []string `json:"order,omitempty"`
+	// Through are the rules of the servers this pass skips, first one
+	// first (Service): the guest reaches them only the ordinary way. A
+	// destination belongs into the direct session only if Carries says
+	// so; the rest is served by a server on the way, or means a network
+	// at one of them. A token with rules is version 2, so that a program
+	// that does not know them refuses it.
+	Through []hop.Rule `json:"through,omitempty"`
+}
+
+// Carries reports whether packets to dst pass every server this token
+// skips, so that the direct session is a way for them (if the server's
+// routes cover dst too).
+func (t Token) Carries(dst netip.Addr) bool {
+	for _, r := range t.Through {
+		if !r.Onward(dst) {
+			return false
+		}
+	}
+	return true
 }
 
 // String encodes the token.
 func (t Token) String() string {
 	if t.Version == 0 {
 		t.Version = 1
+	}
+	if len(t.Through) > 0 {
+		t.Version = 2
 	}
 	b, _ := json.Marshal(t)
 	return TokenPrefix + base64.RawURLEncoding.EncodeToString(b)
@@ -72,7 +96,7 @@ func ParseToken(s string) (Token, error) {
 	if err != nil || json.Unmarshal(b, &t) != nil {
 		return t, errors.New("pass: the token is damaged")
 	}
-	if t.Version != 1 {
+	if t.Version != 1 && t.Version != 2 {
 		return t, fmt.Errorf("pass: token version %d is not understood", t.Version)
 	}
 	if t.ID == "" {

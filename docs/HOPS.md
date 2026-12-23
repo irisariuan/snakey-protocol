@@ -47,6 +47,57 @@ In `server.json` it is
   same tunnel network: that address is A for its devices, so B's cannot be used.
 - A change of `next` needs a restart of the server.
 
+## Fast hop: skip the servers between
+
+```
+ device ══▶ server A ══▶ server B ══▶ server C ──▶ internet
+    ╚═══════════════ direct ═══════════▲
+```
+
+With `"fast_hop": true` in the client's config, the device also connects
+straight to C, and new connections go that way. The chain stays up beside it:
+
+- It carries everything until the direct session is up, and new connections
+  again when that ends. Connections do not change from one way to the other;
+  if the direct session does not come back within its grace time, those on it
+  break.
+- What A and B serve themselves (their tunnel networks and own `routes`) always
+  goes to them.
+
+**Who allows it.** Every server that is asked must let the one before it hand
+out passes: `sudo snakey device passes NAME on`, on A for the device and on B
+for A. If B says no, the device goes straight to B, and B passes its traffic on
+to C as usual. If A says no, there is no direct session. If C cannot be reached
+from where the device is, it tries B.
+
+**See the way.** On the device:
+
+```
+$ snakey path -config client.json
+this machine
+└▶ server a   can be skipped
+   └▶ server b   cannot be skipped: passes are off here for "a"
+      └▶ server c   last server
+With fast hop, new connections go straight to b.
+```
+
+A server's name there is its `name` in `server.json`, or the machine's name.
+Any device of a server may ask this, also one without passes. A server from
+before this version shows as one that does not answer.
+
+**What changes.** C sees the device's real address instead of B's. A and B no
+longer see the traffic, so nothing they do to it (a firewall, a log) applies.
+The device uses fresh keys for each start of the client. A pass is renewed over
+the chain, so when A or B goes away the direct session ends after about two
+minutes, or at once if the device's own session with A ends.
+
+The direct server's address goes past the tunnel for everything on the device,
+as the ordinary server's does, while the session is up or being tried. That
+address comes from B or C, so use fast hop only with servers you trust that far.
+After it had to stop at B, the client tries C again when that session ends. One
+server gives another at most 32 passes, so with more devices than that some
+stop earlier.
+
 ## What to expect
 
 - **Next server down.** What belongs there is dropped. It does not leave from
@@ -62,6 +113,11 @@ In `server.json` it is
   device at A and for A at B. If A has none at B, it is refused. If the device
   has none at A, a client that sends everything into the tunnel blocks IPv6
   itself; with `routes`, its IPv6 stays on its own network.
+- **The next server's own tunnel address** takes only DNS and ping from A's
+  devices. To B they all are A, so any other service of B there would give them
+  A's rights, for example to passes. A server that is too old to say its
+  address gets no connections to port 7444 at any private address instead, so
+  if it has another `pass_port`, update it.
 - **Connections from outside to a device** do not work through a next server.
 - **Limits.** 131072 flows, 8192 for one tunnel address of a device.
 
@@ -75,5 +131,13 @@ per device socket whoever the peer is, and lets in only peers that socket sent
 to, so calls between two devices can still find a direct path. TCP entries
 last 2 hours 4 minutes, UDP 2 minutes (RFC 5382, RFC 4787).
 
-`scripts/hop-e2e.sh` runs a chain of three servers with real interfaces and
+For fast hop the device asks A for a pass (`snakey/pass`) with a number of hops,
+A asks B with its own session there, and so on; the last one that agrees books
+the device's keys, and the one before it writes the token, because it knows how
+to reach it. Each server on the way back adds its rule about which networks it
+serves itself, so the device knows what not to send past it. A server reaches
+the next one's pass service through the session itself, not the system's
+network, where the next one's tunnel address usually is its own.
+
+`scripts/fasthop-e2e.sh` tests that. `scripts/hop-e2e.sh` runs a chain of three servers with real interfaces and
 checks for leaks while the next server is down.

@@ -85,6 +85,8 @@ func main() {
 		err = client(os.Args[2:])
 	case "next":
 		err = nextCmd(os.Args[2:])
+	case "path":
+		err = pathCmd(os.Args[2:])
 	case "pass":
 		err = passCmd(os.Args[2:])
 	case "service":
@@ -113,6 +115,7 @@ func usage() {
   snakey meet [-listen ADDR] [-cert FILE -key FILE] [-stun ADDR] [-room ROOM]…   Krait's meeting point
   snakey server -config FILE
   snakey client -config FILE
+  snakey path -config FILE                which servers this machine's traffic passes
   snakey next [show|set|off] [-dir DIR]   pass devices' traffic on to another server (snakey next help)
   snakey pass issue|client ...   short-lived access for another device (snakey pass help)
   snakey service install server|client [-config FILE]   start at boot (systemd, launchd)
@@ -331,11 +334,19 @@ func server(args []string) error {
 	stopBook := make(chan struct{})
 	defer close(stopBook)
 	go book.Run(stopBook, ended)
-	if c.issuers() > 0 {
-		ps, err := pass.Listen(gateways, c.PassPort, pass.Handler(book, passCaller(now, live.lookup), ended))
-		if err != nil {
+	service := &pass.Service{Book: book, Who: passCaller(now, live.lookup), Ended: ended, Name: c.Name, Kind: "server"}
+	if service.Name == "" {
+		service.Name, _ = os.Hostname()
+	}
+	if live.next != nil {
+		service.Next = live.next.onward
+	}
+	if ps, err := pass.Listen(gateways, c.PassPort, service.Handler()); err != nil {
+		if c.issuers() > 0 {
 			return err
 		}
+		log.Warn("devices cannot ask which servers their traffic passes", "err", err)
+	} else {
 		defer ps.Close()
 		log.Info("pass service listening", "port", cmp.Or(c.PassPort, pass.DefaultPort), "issuers", c.issuers())
 	}
@@ -488,7 +499,7 @@ func client(args []string) error {
 	ctx, stop := signalContext()
 	defer stop()
 	r := &clientRunner{cfg: c, dialer: d, log: log, configPath: *path, mtu: mtu,
-		statePath: strings.TrimSuffix(*path, filepath.Ext(*path)) + ".state.json"}
+		statePath: statePathOf(*path)}
 	if r.targets, err = r.targetsOf(&c); err != nil {
 		return err
 	}
@@ -551,6 +562,8 @@ type clientRunner struct {
 	// put a fake interface here.
 	openTUN func(name string, mtu int) (tunDevice, error)
 
+	guest *guestKeys // for passes (fastHop)
+
 	mu      sync.Mutex
 	dev     tunDevice
 	held    *heldDevice
@@ -585,6 +598,8 @@ type clientState struct {
 	Routes    []netip.Prefix          `json:"routes"`
 	MTU       int                     `json:"mtu"`
 	Servers   map[string][]netip.Addr `json:"servers,omitempty"`
+	// Gateways are the server's own tunnel addresses, for snakey path.
+	Gateways []netip.Addr `json:"gateways,omitempty"`
 	// DNS are the server's DNS servers, put in place at the next start
 	// together with the kill switch.
 	DNS []netip.Addr `json:"dns,omitempty"`
@@ -594,6 +609,18 @@ var (
 	all4 = netip.MustParsePrefix("0.0.0.0/0")
 	all6 = netip.MustParsePrefix("::/0")
 )
+
+func statePathOf(config string) string {
+	return strings.TrimSuffix(config, filepath.Ext(config)) + ".state.json"
+}
+
+func readState(config string, st *clientState) error {
+	b, err := os.ReadFile(statePathOf(config))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, st)
+}
 
 // settings turns session parameters into interface settings. When all
 // IPv4 traffic goes through the tunnel, the interface also takes the IPv6
@@ -810,7 +837,7 @@ func (r *clientRunner) saveState(p tunnel.Params) {
 	if r.cfg.NoKillSwitch || r.cfg.NoRoutes {
 		return
 	}
-	st := clientState{Addresses: p.Addresses, Routes: p.Routes, MTU: p.MTU, Servers: r.dialer.Known(), DNS: p.DNS}
+	st := clientState{Addresses: p.Addresses, Routes: p.Routes, MTU: p.MTU, Servers: r.dialer.Known(), DNS: p.DNS, Gateways: p.Gateways}
 	if err := writeJSON(r.statePath, st, 0o600); err != nil {
 		r.log.Warn("could not save the client state", "err", err)
 	}
@@ -1023,6 +1050,12 @@ func (r *clientRunner) serve(ctx context.Context, s tunnel.Session, up func(tunn
 	r.log.Info("tunnel up", "protocol", transport.ProtocolName(s.Transport()), "transport", s.Transport(), "server", s.Peer(), "tun", name,
 		"addresses", p.Addresses, "routes", p.Routes, "dns", p.DNS, "mtu", p.MTU)
 
+	if r.cfg.FastHop {
+		var f *fastHop
+		if f, view = newFastHop(r, s, p, view); f != nil {
+			following.Go(func() { f.run(sctx) })
+		}
+	}
 	following.Add(1)
 	go func() {
 		defer following.Done()

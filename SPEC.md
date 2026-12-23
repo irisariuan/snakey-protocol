@@ -286,6 +286,10 @@ next server, as an ordinary device of that one.
 - The passing server translates addresses itself (`snakey/hop`), so equal
   tunnel networks do not clash and the next server needs no routes back.
 - It fails closed: without a session to the next server, its traffic is dropped.
+- Fast hop: a device can have a direct session with a server further on, with a
+  pass (§6.7) that each server asks of the next one. A token for a server
+  further on is version 2 and lists what the skipped servers serve themselves
+  (`through`); programs that do not know it refuse it and use the chain.
 - Setup, limits and details: [docs/HOPS.md](docs/HOPS.md).
 
 ### 4.5 Path selection
@@ -467,7 +471,7 @@ to a device that says it takes them:
 | Krait | as Mamba | as Mamba | as Mamba |
 | Cobra | control `0 'w'` on its lanes | control `0 'u'` rev, len, JSON (TCP, no confirmation) | in the parameters |
 | Boa | frame type 5 | frame type 4 (JSON, like frame type 2) | in the parameters |
-| Viper | request header `Snakey-Updates: 1` | ROUTE_ADVERTISEMENT and DNS capsules (RFC 9484) | response header `Snakey-Invite`; a change ends the session |
+| Viper | request header `Snakey-Updates: 1` | ROUTE_ADVERTISEMENT and DNS capsules (RFC 9484) | response header `Snakey-Invite`; a change ends the session (the gateways are in `Snakey-Gateways`) |
 
 Routes, DNS and the invite change in place. A change of addresses or MTU ends
 the session instead, and the device connects again; so does any change for a
@@ -513,8 +517,9 @@ key. Package `snakey/pass`.
    source does not belong to the session (§ `tunnel.Router`). The service is
    bound to the tunnel addresses only. Mamba and Boa now tell clients the
    server's tunnel addresses (`gateways` in the session parameters; older
-   clients ignore it); over Viper, `pass.Gateways` guesses from the announced
-   DNS and routes.
+   clients ignore it; Viper does in a response
+   header). For older servers `pass.Gateways` guesses from the announced DNS
+   and routes.
 3. A server answers only devices it lets issue (`"may_issue": true` in the
    device entry; **off by default**). It books a temporary device for exactly
    the keys named, with its own free tunnel address and the issuer's routes

@@ -28,6 +28,11 @@ type Rule struct {
 	Routes []netip.Prefix `json:"routes,omitempty"`
 }
 
+// Equal reports whether two rules say the same.
+func (r Rule) Equal(o Rule) bool {
+	return slices.Equal(r.Own, o.Own) && slices.Equal(r.Routes, o.Routes)
+}
+
 // Onward reports whether packets to dst go to the next server. Those that
 // mean something on one link only (multicast, link-local and such) never
 // do.

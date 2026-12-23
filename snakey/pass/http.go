@@ -26,6 +26,7 @@ const (
 	PathIssue  = "/snakey/v1/passes"
 	PathRenew  = "/snakey/v1/passes/renew"
 	PathCancel = "/snakey/v1/passes/cancel"
+	PathPath   = "/snakey/v1/path"
 )
 
 // Issued is the server's answer to an issue request.
@@ -39,6 +40,13 @@ type Issued struct {
 	// session ended, for it to connect again (0 from a server that ends
 	// the pass with the session).
 	GraceSeconds int `json:"grace_seconds,omitempty"`
+	// Token is the whole token if the pass is for a server further on
+	// than the one asked (Request.Hops). Empty: it is for that one, and
+	// the issuing device makes the token.
+	Token string `json:"token,omitempty"`
+	// End is why the pass is for no server after the one it is for, with
+	// Hops.
+	End Why `json:"end,omitempty"`
 }
 
 type renewBody struct {
@@ -56,7 +64,18 @@ type cancelBody struct {
 
 type errorAnswer struct {
 	Error string `json:"error"`
+	End   Why    `json:"end,omitempty"`
 }
+
+// Refusal is the error of a Client whose server answered no.
+type Refusal struct {
+	Status  int
+	Message string
+	// End is set when there was a server further on to ask, or none.
+	End Why
+}
+
+func (r *Refusal) Error() string { return "pass: server refused: " + r.Message }
 
 // Caller identifies who sent a request to the pass service by the
 // request's source address, which inside the tunnel is the sending
@@ -72,6 +91,12 @@ type Caller func(src netip.Addr) (dev auth.Device, params tunnel.Params, mayIssu
 // check trusts the source address, which is only true for packets that came
 // through the tunnel.
 func Handler(b *Book, who Caller, ended func(Grant)) http.Handler {
+	return (&Service{Book: b, Who: who, Ended: ended}).Handler()
+}
+
+// Handler serves the pass service; see the function Handler.
+func (s *Service) Handler() http.Handler {
+	b, who, ended := s.Book, s.Who, s.Ended
 	mux := http.NewServeMux()
 	issuer := func(w http.ResponseWriter, r *http.Request) (auth.Device, tunnel.Params, bool) {
 		ap, err := netip.ParseAddrPort(r.RemoteAddr)
@@ -99,6 +124,20 @@ func Handler(b *Book, who Caller, ended func(Grant)) http.Handler {
 		if !readJSON(w, r, &req) {
 			return
 		}
+		var end Why
+		if req.Hops > 0 || req.NotHere {
+			var is Issued
+			if is, end = s.issueOnward(r.Context(), dev, req); end == "" {
+				writeJSON(w, is)
+				return
+			}
+			if req.NotHere {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				json.NewEncoder(w).Encode(errorAnswer{Error: "pass: no server further on gives one: " + end.String(), End: end})
+				return
+			}
+		}
 		g, err := b.Issue(dev, params, req)
 		// A pass this one replaced, or one that expired meanwhile, must
 		// lose its session too.
@@ -114,7 +153,7 @@ func Handler(b *Book, who Caller, ended func(Grant)) http.Handler {
 			writeErr(w, code, err.Error())
 			return
 		}
-		writeJSON(w, Issued{ID: g.ID, Addresses: g.Addresses, UseBy: g.UseBy, LeaseSeconds: int(b.Lease() / time.Second), GraceSeconds: int(b.Grace() / time.Second)})
+		writeJSON(w, Issued{ID: g.ID, Addresses: g.Addresses, UseBy: g.UseBy, LeaseSeconds: int(b.Lease() / time.Second), GraceSeconds: int(b.Grace() / time.Second), End: end})
 	})
 	mux.HandleFunc("POST "+PathRenew, func(w http.ResponseWriter, r *http.Request) {
 		dev, _, ok := issuer(w, r)
@@ -125,7 +164,7 @@ func Handler(b *Book, who Caller, ended func(Grant)) http.Handler {
 		if !readJSON(w, r, &body) {
 			return
 		}
-		ren := b.Renew(dev.Name, body.IDs)
+		ren := append(b.Renew(dev.Name, body.IDs), s.renewOnward(r.Context(), dev, body.IDs)...)
 		endSwept(b, ended)
 		if ren == nil {
 			ren = []string{}
@@ -144,7 +183,25 @@ func Handler(b *Book, who Caller, ended func(Grant)) http.Handler {
 		if g, ok := b.Cancel(dev.Name, body.ID); ok && ended != nil {
 			ended(g)
 		}
+		s.cancelOnward(dev, body.ID)
 		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("POST "+PathPath, func(w http.ResponseWriter, r *http.Request) {
+		ap, err := netip.ParseAddrPort(r.RemoteAddr)
+		if err != nil {
+			writeErr(w, http.StatusForbidden, "unknown caller")
+			return
+		}
+		dev, _, may, ok := who(ap.Addr().Unmap())
+		if !ok {
+			writeErr(w, http.StatusForbidden, "unknown caller")
+			return
+		}
+		var body pathBody
+		if !readJSON(w, r, &body) {
+			return
+		}
+		writeJSON(w, pathAnswer{Path: s.path(r.Context(), dev, may, body.Hops)})
 	})
 	return mux
 }
@@ -314,7 +371,7 @@ func (c *Client) do(ctx context.Context, path string, in, out any) error {
 		if e.Error == "" {
 			e.Error = resp.Status
 		}
-		return fmt.Errorf("pass: server refused: %s", e.Error)
+		return &Refusal{Status: resp.StatusCode, Message: e.Error, End: e.End}
 	}
 	if out == nil {
 		return nil
@@ -334,6 +391,18 @@ func (c *Client) Renew(ctx context.Context, ids []string) ([]string, error) {
 	var out renewAnswer
 	err := c.do(ctx, PathRenew, renewBody{IDs: ids}, &out)
 	return out.Renewed, err
+}
+
+// Path asks which servers this device's traffic passes, the one asked
+// first, and at most hops further ones. A Refusal with status 404 is an
+// older server.
+func (c *Client) Path(ctx context.Context, hops int) ([]PathHop, error) {
+	var out pathAnswer
+	err := c.do(ctx, PathPath, pathBody{Hops: hops}, &out)
+	for i, h := range out.Path {
+		out.Path[i] = h.clean()
+	}
+	return out.Path, err
 }
 
 // Cancel ends a pass now.

@@ -121,9 +121,11 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 		cancel()
 		httpTr.CloseIdleConnections()
 	}
+	stop := context.AfterFunc(ctx, cancel) // reads and writes end with sctx
 	nc := websocket.NetConn(sctx, ws, websocket.MessageBinary)
 	tc := tls.Client(nc, inner)
 	fail := func(err error) (tunnel.Session, error) {
+		stop()
 		tc.Close()
 		closeFn()
 		return nil, err
@@ -137,6 +139,9 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 		return fail(err)
 	}
 	tc.SetReadDeadline(time.Time{})
+	if !stop() {
+		return fail(fmt.Errorf("ws: %w", ctx.Err()))
+	}
 	s := newSession(tc, params, u.Host, d.Shape, closeFn)
 	mu.Lock()
 	s.underlay = underlay

@@ -1,5 +1,5 @@
 // Draws the pairing icons (snakey/pair/icons) as 24 x 24 dots for the
-// terminal: cmd/snakey/icons.dots, 72 bytes an icon, row by row, the most
+// terminal: snakey/pair/pairterm/icons.dots, 72 bytes an icon, row by row, the most
 // significant bit first. Run it again when an icon changes:
 //   node scripts/icon-dots.js     (needs Playwright with Chromium)
 const { chromium } = require('playwright');
@@ -29,6 +29,6 @@ const size = 24;
     }, [svg, size]);
     dots.forEach((on, i) => { if (on) out[(n * size * size + i) >> 3] |= 0x80 >> (i & 7); });
   }
-  fs.writeFileSync(path.join(root, 'cmd/snakey/icons.dots'), out);
+  fs.writeFileSync(path.join(root, 'snakey/pair/pairterm/icons.dots'), out);
   await browser.close();
 })();

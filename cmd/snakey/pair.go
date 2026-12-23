@@ -16,6 +16,7 @@ import (
 	"rsc.io/qr"
 
 	"github.com/irisariuan/snakey-protocol/snakey/pair"
+	"github.com/irisariuan/snakey-protocol/snakey/pair/pairterm"
 )
 
 // Pairing by icons: the server waits and shows 5 coloured icons ("snakey device
@@ -116,7 +117,7 @@ func (d *deviceCmd) pair(name string) error {
 	code := pair.NewCode()
 	d.w.say("")
 	d.w.say("Enter these icons on the device, with their colors, in this order:")
-	sayEntered(d.w, code.Icons())
+	pairterm.Entered(d.w.out, code.Icons())
 
 	ctx, cancel := context.WithTimeout(context.Background(), pairWait)
 	defer cancel()
@@ -436,7 +437,7 @@ func pairWithServer(w *wizard, me pair.Device, browse func() []pair.Found) (pair
 		w.say("red key, blue router, … (or ? for all icons and their names)")
 		if _, err := w.askValid("The server's icons", "", func(a string) error {
 			if strings.TrimSpace(a) == "?" {
-				sayAllIcons(w)
+				pairterm.All(w.out)
 				return errors.New("type the icons the server shows, such as red key")
 			}
 			icons, err = pair.ParseIcons(a)

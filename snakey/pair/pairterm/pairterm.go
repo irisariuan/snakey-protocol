@@ -1,16 +1,17 @@
-package main
+// Package pairterm shows the pairing icons in a terminal. The apps and the
+// router page show only pictures, so a terminal on either side draws them
+// too, next to the names that are typed.
+package pairterm
 
 import (
 	_ "embed"
+	"fmt"
+	"io"
 	"os"
 	"strings"
 
 	"github.com/irisariuan/snakey-protocol/snakey/pair"
 )
-
-// The pairing icons in a terminal. The apps and the router page show only
-// pictures, so a terminal on either side draws them too, next to the names
-// that are typed.
 
 // iconDots are the icons as 24 x 24 dots (scripts/icon-dots.js).
 //
@@ -53,10 +54,10 @@ func iconArt(n int) [iconRows]string {
 // colorCodes are the terminal colours of pair.ColorNames (256 colours).
 var colorCodes = [len(pair.ColorNames)]string{"203", "220", "78", "75", "177"}
 
-// draws says whether pictures make sense on the wizard's output: not in a
+// draws says whether pictures make sense on w: not in a
 // file, nor on a Linux text console, whose font has no Braille.
-func (w *wizard) draws() bool {
-	f, ok := w.out.(*os.File)
+func draws(w io.Writer) bool {
+	f, ok := w.(*os.File)
 	if !ok {
 		return false
 	}
@@ -65,9 +66,9 @@ func (w *wizard) draws() bool {
 	return err == nil && st.Mode()&os.ModeCharDevice != 0 && term != "" && term != "dumb" && term != "linux"
 }
 
-// drawIcons draws icons next to each other, each in the colour that
+// draw draws icons next to each other, each in the colour that
 // color gives for its place (-1: none), with a caption under it.
-func (w *wizard) drawIcons(icons []int, color func(i int) int, caption func(i int) string) {
+func draw(w io.Writer, icons []int, color func(i int) int, caption func(i int) string) {
 	paint := func(i int, s string) string {
 		if c := color(i); c >= 0 && os.Getenv("NO_COLOR") == "" {
 			return "\x1b[38;5;" + colorCodes[c] + "m" + s + "\x1b[0m"
@@ -83,7 +84,7 @@ func (w *wizard) drawIcons(icons []int, color func(i int) int, caption func(i in
 		for i := range art {
 			b.WriteString("  " + paint(i, art[i][row]))
 		}
-		w.say("%s", b.String())
+		fmt.Fprintln(w, b.String())
 	}
 	var b strings.Builder
 	for i := range art {
@@ -91,45 +92,45 @@ func (w *wizard) drawIcons(icons []int, color func(i int) int, caption func(i in
 		pad := max(0, iconCols-len(name))
 		b.WriteString("  " + strings.Repeat(" ", pad/2) + string(name) + strings.Repeat(" ", pad-pad/2))
 	}
-	w.say("%s", strings.TrimRight(b.String(), " "))
+	fmt.Fprintln(w, strings.TrimRight(b.String(), " "))
 }
 
-// sayEntered shows the icons to enter on the device.
-func sayEntered(w *wizard, icons pair.Entered) {
+// Entered shows the icons to enter on the device.
+func Entered(w io.Writer, icons pair.Entered) {
 	names := make([]string, len(icons))
 	groups := make([]string, len(icons))
 	numbers := make([]int, len(icons))
 	for i, c := range icons {
 		names[i], groups[i], numbers[i] = c.String(), pair.GroupOf(c.Icon), c.Icon
 	}
-	w.say("")
-	if w.draws() {
-		w.drawIcons(numbers, func(i int) int { return icons[i].Color }, func(i int) string { return pair.ColorName(icons[i].Color) })
-		w.say("")
+	fmt.Fprintln(w)
+	if draws(w) {
+		draw(w, numbers, func(i int) int { return icons[i].Color }, func(i int) string { return pair.ColorName(icons[i].Color) })
+		fmt.Fprintln(w)
 	}
-	w.say("    %s", strings.Join(names, " · "))
-	w.say("")
-	w.say("The groups they are in on the device: %s.", strings.Join(groups, ", "))
+	fmt.Fprintf(w, "    %s\n", strings.Join(names, " · "))
+	fmt.Fprintln(w)
+	fmt.Fprintf(w, "The groups they are in on the device: %s.\n", strings.Join(groups, ", "))
 }
 
-// sayAllIcons lists every icon with its name, in the groups that all
+// All lists every icon with its name, in the groups that all
 // screens use.
-func sayAllIcons(w *wizard) {
+func All(w io.Writer) {
 	for _, g := range pair.IconGroups {
-		w.say("")
-		w.say("%s", g.Name)
-		if !w.draws() {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, g.Name)
+		if !draws(w) {
 			names := make([]string, len(g.Icons))
 			for i, n := range g.Icons {
 				names[i] = pair.IconName(n)
 			}
-			w.say("  %s", strings.Join(names, ", "))
+			fmt.Fprintf(w, "  %s\n", strings.Join(names, ", "))
 			continue
 		}
 		for half := g.Icons[:]; len(half) > 0; half = half[4:] {
-			w.drawIcons(half[:4], func(int) int { return -1 }, func(i int) string { return pair.IconName(half[i]) })
+			draw(w, half[:4], func(int) int { return -1 }, func(i int) string { return pair.IconName(half[i]) })
 		}
 	}
-	w.say("")
-	w.say("Colors: %s.", strings.Join(pair.ColorNames[:], ", "))
+	fmt.Fprintln(w)
+	fmt.Fprintf(w, "Colors: %s.\n", strings.Join(pair.ColorNames[:], ", "))
 }

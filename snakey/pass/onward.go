@@ -1,6 +1,7 @@
 package pass
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -48,8 +49,13 @@ type Service struct {
 	// Name and Kind ("server" or "router") describe this server to its
 	// devices (Client.Path).
 	Name, Kind string
+	// MaxOnward is how many passes for servers further on one device may
+	// hold here; 0 means as many as the book gives one device. They all
+	// count as this server's own at the next one, which has a limit too.
+	MaxOnward int
 
 	mu     sync.Mutex
+	asking map[string]int // passes being asked for, by device
 	passes map[string]*onwardPass
 	paths  map[string]*pathSeen
 }
@@ -243,7 +249,15 @@ func (s *Service) issueOnward(ctx context.Context, dev auth.Device, req Request)
 	if why := s.mayPass(dev, req.Pin, mk); why != "" {
 		return Issued{}, why
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeFor(hops))
+	defer func() { // it counts as a pass by now, or there is none
+		s.mu.Lock()
+		if s.asking[dev.Name]--; s.asking[dev.Name] <= 0 {
+			delete(s.asking, dev.Name)
+		}
+		s.mu.Unlock()
+	}()
+	// A caller that hangs up must not leave a pass there that nobody counts.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeFor(hops))
 	defer cancel()
 	ask := req
 	ask.Hops, ask.NotHere = hops-1, false
@@ -278,11 +292,12 @@ func (s *Service) issueOnward(ctx context.Context, dev auth.Device, req Request)
 	return is, ""
 }
 
-// mayPass is what Book.Issue checks, for passes that go on.
+// mayPass is what Book.Issue checks, for passes that go on. If it says yes,
+// the pass counts in s.asking.
 func (s *Service) mayPass(dev auth.Device, pin string, mk mamba.Key) Why {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	n, now := 0, s.Book.cfg.Now()
+	n, now := s.asking[dev.Name], s.Book.cfg.Now()
 	for id, p := range s.passes {
 		switch {
 		case now.Sub(p.renewed) > s.Book.Lease():
@@ -295,9 +310,13 @@ func (s *Service) mayPass(dev auth.Device, pin string, mk mamba.Key) Why {
 			return WhyRefused // another device's guest
 		}
 	}
-	if n >= s.Book.cfg.MaxPerIssuer {
+	if n >= cmp.Or(s.MaxOnward, s.Book.cfg.MaxPerIssuer) {
 		return WhyFull
 	}
+	if s.asking == nil {
+		s.asking = map[string]int{}
+	}
+	s.asking[dev.Name]++
 	return ""
 }
 

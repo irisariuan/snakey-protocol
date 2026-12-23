@@ -303,6 +303,9 @@ func (s *clientSession) raw(msg []byte) error {
 	} else {
 		_, err = s.conn.Write(msg)
 	}
+	if err != nil && queueFull(err) {
+		return nil // as if it was lost on the way: the next try is soon
+	}
 	return err
 }
 

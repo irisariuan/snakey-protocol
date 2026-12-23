@@ -2,10 +2,13 @@ package cdn
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/irisariuan/snakey-protocol/internal/testkit"
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
@@ -40,5 +43,34 @@ func TestCancelledDialEnds(t *testing.T) {
 	}
 	if d := time.Since(<-cancelled); d > 500*time.Millisecond {
 		t.Errorf("ended %v after the cancel: %v", d, err)
+	}
+}
+
+// So does one that is cancelled while it checks the server's certificate, when
+// the network is silent from then on.
+func TestCancelledHandshakeEnds(t *testing.T) {
+	ws, silent := make(chan *websocket.Conn, 1), make(chan struct{})
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err == nil {
+			ws <- c
+			<-silent
+		}
+	}))
+	defer hs.Close()
+	defer close(silent)
+	ctx, cancel := context.WithCancel(context.Background())
+	c, _, err := websocket.Dial(ctx, hs.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-ws
+	nc := &dialConn{Conn: websocket.NetConn(context.Background(), c, websocket.MessageBinary), ws: c}
+	nc.dial.Store(&ctx)
+	cancel()
+	began := time.Now()
+	nc.Close()
+	if d := time.Since(began); d > 500*time.Millisecond {
+		t.Errorf("closed after %v", d)
 	}
 }

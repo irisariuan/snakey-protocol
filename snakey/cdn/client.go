@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -125,7 +126,8 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 		cancel()      // reads and writes end with sctx
 		ws.CloseNow() // or a close between them waits for the peer
 	})
-	nc := websocket.NetConn(sctx, ws, websocket.MessageBinary)
+	nc := &dialConn{Conn: websocket.NetConn(sctx, ws, websocket.MessageBinary), ws: ws}
+	nc.dial.Store(&ctx)
 	tc := tls.Client(nc, inner)
 	fail := func(err error) (tunnel.Session, error) {
 		stop()
@@ -145,6 +147,7 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 	if !stop() {
 		return fail(fmt.Errorf("ws: %w", ctx.Err()))
 	}
+	nc.dial.Store(nil)
 	s := newSession(tc, params, u.Host, d.Shape, closeFn)
 	mu.Lock()
 	s.underlay = underlay
@@ -154,6 +157,21 @@ func Dial(ctx context.Context, t Target, d *tunnel.Dialer) (tunnel.Session, erro
 		return nil, fmt.Errorf("ws: %w", err)
 	}
 	return s, nil
+}
+
+// dialConn closes without waiting for the peer when the dial it belongs to was
+// cancelled: crypto/tls closes the connection itself then.
+type dialConn struct {
+	net.Conn
+	ws   *websocket.Conn
+	dial atomic.Pointer[context.Context] // nil once the session is up
+}
+
+func (c *dialConn) Close() error {
+	if ctx := c.dial.Load(); ctx != nil && (*ctx).Err() != nil {
+		c.ws.CloseNow()
+	}
+	return c.Conn.Close()
 }
 
 // clientInner and serverInner return the configuration of the inner TLS

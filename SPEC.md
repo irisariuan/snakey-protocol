@@ -138,7 +138,7 @@ inside HTTP ([RFC 9484][rfc9484]). This gives snakey a real HTTP session as its
 outer shape — the best available disguise *as* HTTP — and lets tested libraries
 carry the risky parts. The Go implementation is
 [`connect-ip-go`][connectipgo] (v0.8.0, 2026‑11‑24, MIT), built on
-[`quic-go`][quicgo] (v0.66.0, requires Go 1.26).
+[`quic-go`][quicgo] (v0.67.0, requires Go 1.26).
 
 ### 4.2 Fast path — HTTP/3
 
@@ -368,7 +368,7 @@ a **knock**:
   QUIC stack, which ignores the ones that belong to no connection; no stateless
   reset key is configured, so it does not answer those either.
 
-This is verified in code: `quic-go` v0.66.0 takes the client's first Source
+This is verified in code: `quic-go` v0.67.0 takes the client's first Source
 Connection ID from `Transport.ConnectionIDGenerator` (`transport.go`), and
 reads packets through a `ReadBatch` method when the socket it is given has one
 (`internal/udp/conn_oob.go`), which is where the filter sits. A test sends a
@@ -578,10 +578,10 @@ service must never be reachable from outside the tunnel.
   then backs off a second time. With the outer controller off, the same link
   gives about 40 Mbit/s, level with WireGuard. Method and full numbers:
   [docs/BENCHMARK.md](docs/BENCHMARK.md).
-- **How:** stock `quic-go` v0.66.0 has no switch for this; its congestion
-  package is internal. snakey carries a vendored copy with a small patch in
+- **How:** stock `quic-go` has no switch for this (v0.67.0 offers NewReno
+  and Prague); its congestion package is internal. snakey carries a vendored copy with a small patch in
   `third_party/quic-go` (see `SNAKEY-PATCH.md` there) that adds
-  `quic.Config.CongestionControl` (`"none"` here). The switch covers the whole
+  `quic.Config.SnakeyCongestionControl` (`"none"` here). The switch covers the whole
   connection, so the few stream frames (the CONNECT-IP request and capsules)
   are not paced either; they are tiny. Loss recovery for stream frames, and
   flow control, are unchanged. A `replace` line in `go.mod` points at the copy.
@@ -785,8 +785,8 @@ These are **not** relied on anywhere above as settled fact:
 
 ## 14. Implementation status
 
-Built in this repository (Go 1.26, `quic-go` v0.66.0, `connect-ip-go` v0.8.0,
-`coder/websocket` v1.8.16, `golang.zx2c4.com/wireguard/tun`):
+Built in this repository (Go 1.26, `quic-go` v0.67.0, `connect-ip-go` v0.8.0,
+`coder/websocket` v1.8.17, `golang.zx2c4.com/wireguard/tun`):
 
 | Part | Where | Tested how |
 |------|-------|------------|

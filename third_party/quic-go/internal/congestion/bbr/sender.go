@@ -1,7 +1,7 @@
 package bbr
 
 // SNAKEY PATCH: Sender adapts Hysteria's bbrSender to the SendAlgorithmEx
-// interface of quic-go v0.66.0.
+// interface of quic-go v0.67.0.
 
 import (
 	internal "github.com/quic-go/quic-go/internal/congestion"
@@ -57,9 +57,11 @@ func (s *Sender) SetMaxDatagramSize(n protocol.ByteCount) {
 // The per-packet events carry too little for BBR; it takes the batched
 // ones below instead.
 func (s *Sender) OnPacketSent(monotime.Time, protocol.PacketNumber, protocol.ByteCount, bool) {}
-func (s *Sender) OnPacketAcked(protocol.PacketNumber, protocol.ByteCount)                     {}
-func (s *Sender) OnCongestionEvent(protocol.PacketNumber)                                     {}
-func (s *Sender) OnSpuriousLoss(protocol.PacketNumber)                                        {}
+func (s *Sender) OnPacketAcked(protocol.PacketNumber, protocol.ByteCount, protocol.ByteCount, monotime.Time) {
+}
+func (s *Sender) OnCongestionEvent(protocol.PacketNumber)                          {}
+func (s *Sender) OnECNCongestionEvent(protocol.PacketNumber, int64, monotime.Time) {}
+func (s *Sender) OnSpuriousLoss(protocol.PacketNumber)                             {}
 
 func (s *Sender) OnPacketSentEx(t monotime.Time, inFlight protocol.ByteCount, pn protocol.PacketNumber, bytes protocol.ByteCount, retransmittable bool) {
 	s.b.OnPacketSent(t, inFlight, pn, bytes, retransmittable)

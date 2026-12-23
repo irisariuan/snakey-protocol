@@ -21,7 +21,7 @@ import (
 func TestConnectionKeepsBurstForBusyReader(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	conf := &quic.Config{EnableDatagrams: true, CongestionControl: "none"}
+	conf := &quic.Config{EnableDatagrams: true, SnakeyCongestionControl: "none"}
 	ln, err := quic.ListenAddr("127.0.0.1:0", serverTLS(t), conf)
 	if err != nil {
 		t.Fatal(err)

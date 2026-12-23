@@ -33,29 +33,10 @@ func validateConfig(config *Config) error {
 	if config == nil {
 		return nil
 	}
-	switch config.CongestionControl { // SNAKEY PATCH
-	case "", "reno", "none", "bbr":
+	switch config.SnakeyCongestionControl { // SNAKEY PATCH
+	case "", "none", "bbr":
 	default:
-		return fmt.Errorf("unknown congestion control %q", config.CongestionControl)
-	}
-	const maxStreams = 1 << 60
-	if config.MaxIncomingStreams > maxStreams {
-		config.MaxIncomingStreams = maxStreams
-	}
-	if config.MaxIncomingUniStreams > maxStreams {
-		config.MaxIncomingUniStreams = maxStreams
-	}
-	if config.MaxStreamReceiveWindow > quicvarint.Max {
-		config.MaxStreamReceiveWindow = quicvarint.Max
-	}
-	if config.MaxConnectionReceiveWindow > quicvarint.Max {
-		config.MaxConnectionReceiveWindow = quicvarint.Max
-	}
-	if config.InitialPacketSize > 0 && config.InitialPacketSize < protocol.MinInitialPacketSize {
-		config.InitialPacketSize = protocol.MinInitialPacketSize
-	}
-	if config.InitialPacketSize > protocol.MaxPacketBufferSize {
-		config.InitialPacketSize = protocol.MaxPacketBufferSize
+		return fmt.Errorf("unknown congestion control %q", config.SnakeyCongestionControl)
 	}
 	// check that all QUIC versions are actually supported
 	for _, v := range config.Versions {
@@ -63,10 +44,15 @@ func validateConfig(config *Config) error {
 			return fmt.Errorf("invalid QUIC version: %s", v)
 		}
 	}
+	switch config.CongestionControl {
+	case CongestionControlNewReno, CongestionControlPrague:
+	default:
+		return fmt.Errorf("invalid congestion control algorithm: %d", config.CongestionControl)
+	}
 	return nil
 }
 
-// populateConfig populates fields in the quic.Config with their default values, if none are set
+// populateConfig returns a copy of the quic.Config with default values set and out-of-range values clamped
 // it may be called with nil
 // InitialPacketSize keeps zero to distinguish the default from an explicit packet-size floor.
 func populateConfig(config *Config) *Config {
@@ -89,7 +75,7 @@ func populateConfig(config *Config) *Config {
 	if initialStreamReceiveWindow == 0 {
 		initialStreamReceiveWindow = protocol.DefaultInitialMaxStreamData
 	}
-	maxStreamReceiveWindow := config.MaxStreamReceiveWindow
+	maxStreamReceiveWindow := min(config.MaxStreamReceiveWindow, quicvarint.Max)
 	if maxStreamReceiveWindow == 0 {
 		maxStreamReceiveWindow = protocol.DefaultMaxReceiveStreamFlowControlWindow
 	}
@@ -97,21 +83,26 @@ func populateConfig(config *Config) *Config {
 	if initialConnectionReceiveWindow == 0 {
 		initialConnectionReceiveWindow = protocol.DefaultInitialMaxData
 	}
-	maxConnectionReceiveWindow := config.MaxConnectionReceiveWindow
+	maxConnectionReceiveWindow := min(config.MaxConnectionReceiveWindow, quicvarint.Max)
 	if maxConnectionReceiveWindow == 0 {
 		maxConnectionReceiveWindow = protocol.DefaultMaxReceiveConnectionFlowControlWindow
 	}
-	maxIncomingStreams := config.MaxIncomingStreams
+	const maxStreams = 1 << 60
+	maxIncomingStreams := min(config.MaxIncomingStreams, maxStreams)
 	if maxIncomingStreams == 0 {
 		maxIncomingStreams = protocol.DefaultMaxIncomingStreams
 	} else if maxIncomingStreams < 0 {
 		maxIncomingStreams = 0
 	}
-	maxIncomingUniStreams := config.MaxIncomingUniStreams
+	maxIncomingUniStreams := min(config.MaxIncomingUniStreams, maxStreams)
 	if maxIncomingUniStreams == 0 {
 		maxIncomingUniStreams = protocol.DefaultMaxIncomingUniStreams
 	} else if maxIncomingUniStreams < 0 {
 		maxIncomingUniStreams = 0
+	}
+	initialPacketSize := min(config.InitialPacketSize, protocol.MaxPacketBufferSize)
+	if initialPacketSize > 0 && initialPacketSize < protocol.MinInitialPacketSize {
+		initialPacketSize = protocol.MinInitialPacketSize
 	}
 	return &Config{
 		GetConfigForClient:               config.GetConfigForClient,
@@ -129,10 +120,11 @@ func populateConfig(config *Config) *Config {
 		RequireStreamCreditRelease:       config.RequireStreamCreditRelease,
 		TokenStore:                       config.TokenStore,
 		EnableDatagrams:                  config.EnableDatagrams,
-		InitialPacketSize:                config.InitialPacketSize,
+		InitialPacketSize:                initialPacketSize,
 		DisablePathMTUDiscovery:          config.DisablePathMTUDiscovery,
 		EnableStreamResetPartialDelivery: config.EnableStreamResetPartialDelivery,
-		CongestionControl:                config.CongestionControl, // SNAKEY PATCH
+		CongestionControl:                config.CongestionControl,
+		SnakeyCongestionControl:          config.SnakeyCongestionControl, // SNAKEY PATCH
 		Allow0RTT:                        config.Allow0RTT,
 		Tracer:                           config.Tracer,
 	}

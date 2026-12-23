@@ -274,6 +274,20 @@ has no open port and a router that cannot be configured.
 - Wire format, what each party sees, and measurements:
   [docs/KRAIT.md](docs/KRAIT.md).
 
+### 4.9 Chains of servers
+
+Added on request (2026-12-23): a server can pass its devices' traffic on to a
+next server, as an ordinary device of that one.
+
+- No change on the wire: a chain is a row of independent sessions, over any of
+  the protocols. Each server in it decrypts and encrypts again, so it is
+  trusted as the last one is. (Sessions nested in each other, which would hide
+  the traffic from the servers in the middle, are not built.)
+- The passing server translates addresses itself (`snakey/hop`), so equal
+  tunnel networks do not clash and the next server needs no routes back.
+- It fails closed: without a session to the next server, its traffic is dropped.
+- Setup, limits and details: [docs/HOPS.md](docs/HOPS.md).
+
 ### 4.5 Path selection
 
 On connect, the client attempts the fast path and the reach path and uses the

@@ -297,12 +297,22 @@ func parseInvite(s string) (invite, error) {
 
 // runClientSetup is the device's wizard.
 func runClientSetup(in io.Reader, out io.Writer, dir string) error {
+	return clientSetup(in, out, dir, false)
+}
+
+// clientSetup is runClientSetup; with next, the device is a server that
+// passes its own devices' traffic on (snakey next set).
+func clientSetup(in io.Reader, out io.Writer, dir string, next bool) error {
 	w := newWizard(in, out)
 	if _, err := os.Stat(filepath.Join(dir, "client.json")); err == nil {
 		return fmt.Errorf("%s already holds a device setup; pick another -dir or remove it first", dir)
 	}
-	w.say("snakey device setup")
-	w.say("This makes this device's key and writes its config.")
+	if next {
+		w.say("The next server: this server becomes a device of it.")
+	} else {
+		w.say("snakey device setup")
+		w.say("This makes this device's key and writes its config.")
+	}
 	w.say("Press Enter to take the answer in [brackets].")
 	w.say("")
 
@@ -371,10 +381,12 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 	if cc.Transports, err = chooseTransports(w, cc, ep.Order); err != nil {
 		return err
 	}
-	w.say("")
-	routes, err := w.yesNo("Let the server decide which traffic goes through the tunnel?", true)
-	if err != nil {
-		return err
+	routes := false
+	if !next {
+		w.say("")
+		if routes, err = w.yesNo("Let the server decide which traffic goes through the tunnel?", true); err != nil {
+			return err
+		}
 	}
 	cc.NoRoutes = !routes
 	if routes {
@@ -411,6 +423,9 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 	w.say("Done. Files are in %s. The private key stays on this device.", dir)
 	if paired != nil {
 		w.say("The server allows this device as %q.", paired.name)
+		if next {
+			return nil
+		}
 		w.say("Connect (as root, it creates a network interface):")
 		w.say("  snakey client -config %s", filepath.Join(dir, "client.json"))
 		w.say("or keep it connected from boot on (systemd or launchd):")
@@ -418,6 +433,14 @@ func runClientSetup(in io.Reader, out io.Writer, dir string) error {
 		return nil
 	}
 	w.say("")
+	if next {
+		w.say("On the next server, allow this one:")
+		w.say("  snakey device add %s", name)
+		w.say("and when it asks for the device code, paste this one line (nothing in it is secret):")
+		w.say("  %s", deviceCode{Version: 1, Name: name, Pin: pin, MambaKey: mambaPub})
+		w.say("")
+		return nil
+	}
 	w.say("1. On the server, allow this device:")
 	w.say("     snakey device add %s", name)
 	w.say("   and when it asks for the device code, paste this one line:")

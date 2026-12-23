@@ -36,6 +36,7 @@ bytes.
 
 - [SPEC.md](SPEC.md): the design, the wire formats, what is verified, and what is not. Start with §14 for what is built.
 - [docs/USAGE.md](docs/USAGE.md): set up a server and a device.
+- [docs/HOPS.md](docs/HOPS.md): chain servers, so that traffic leaves from the last one.
 
 ## Status
 
@@ -57,9 +58,11 @@ snakey/transport   Viper (HTTP/3, CONNECT-IP) and fallback between protocols
 snakey/cdn         Boa (WebSocket with inner TLS)
 snakey/shape       padding at the start of a connection
 snakey/tunnel      what the protocols share: session, device, router
+snakey/hop         chains of servers: passing traffic on to a next one
 snakey/tun         the operating system's TUN interface (Linux, macOS)
 cmd/snakey         the program: setup wizards, device management, server, client
 scripts/e2e.sh     end-to-end test over real interfaces (Linux, root)
+scripts/hop-e2e.sh  a chain of three servers (Linux, root)
 scripts/krait-e2e.sh  Krait through two simulated home routers (Linux, root)
 scripts/service-test.sh  installs a server as a systemd/launchd service (CI)
 ```
@@ -90,6 +93,7 @@ go build ./cmd/snakey
 go test ./...
 sudo sh scripts/e2e.sh        # Linux; needs iproute2 and ping, iperf3 optional
 sudo sh scripts/krait-e2e.sh  # Linux; also needs iptables and openssl
+sudo sh scripts/hop-e2e.sh    # Linux; also needs python3
 ```
 
 The library is importable on its own. An application with its own packet

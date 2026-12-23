@@ -3,6 +3,7 @@
 //
 //	snakey setup [server|client]          set a server or a device up, step by step
 //	snakey device [list|show|add|remove|rename|address|invite]  manage a server's devices (menu without a command)
+//	snakey next [show|set|off]            pass devices' traffic on to another server
 //	snakey keygen -name NAME [-dir DIR]   create a key pair, print its pin
 //	snakey knockkey                       create a knock key for Viper (the HTTP/3 path)
 //	snakey meet [-listen ADDR] …          Krait's meeting point
@@ -82,6 +83,8 @@ func main() {
 		err = server(os.Args[2:])
 	case "client":
 		err = client(os.Args[2:])
+	case "next":
+		err = nextCmd(os.Args[2:])
 	case "pass":
 		err = passCmd(os.Args[2:])
 	case "service":
@@ -110,6 +113,7 @@ func usage() {
   snakey meet [-listen ADDR] [-cert FILE -key FILE] [-stun ADDR] [-room ROOM]…   Krait's meeting point
   snakey server -config FILE
   snakey client -config FILE
+  snakey next [show|set|off] [-dir DIR]   pass devices' traffic on to another server (snakey next help)
   snakey pass issue|client ...   short-lived access for another device (snakey pass help)
   snakey service install server|client [-config FILE]   start at boot (systemd, launchd)
   snakey service uninstall|restart|status server|client
@@ -269,6 +273,13 @@ func server(args []string) error {
 		return err
 	}
 	router := tunnel.NewRouter(dev, log)
+	if c.Next != nil {
+		if live.next, err = newNextHop(&c, dir, router.Deliver, log); err != nil {
+			return err
+		}
+		live.next.next.MTU = router.MTU
+		router.Onward = live.next.next.Take
+	}
 	book, err := c.passBook(now)
 	if err != nil {
 		return err
@@ -285,7 +296,12 @@ func server(args []string) error {
 			if p, ok := live.lookup(d); ok {
 				return p, true
 			}
-			return book.Params(d)
+			p, ok := book.Params(d)
+			if ok && live.next != nil {
+				// A pass has what was known when it was issued.
+				p = live.next.params(p)
+			}
+			return p, ok
 		},
 		Invite:   live.invite,
 		Gateways: gateways,
@@ -296,6 +312,14 @@ func server(args []string) error {
 		Log:   log,
 	}
 	live.ep = ep
+	if live.next != nil {
+		live.next.changed = func() { ep.Refresh() }
+		nctx, stopNext := context.WithCancel(context.Background())
+		var running sync.WaitGroup
+		running.Go(func() { live.next.run(nctx) })
+		defer running.Wait()
+		defer stopNext()
+	}
 	log.Info("snakey server", "pin", pin, "tun", dev.Name(), "mtu", mtu, "routes", routes, "devices", len(c.Devices))
 	if c.Passthrough {
 		log.Warn("passthrough is on: already encrypted payloads cross Mamba, Cobra and Krait without a second encryption")

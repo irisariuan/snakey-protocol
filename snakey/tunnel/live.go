@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
 )
@@ -102,7 +103,17 @@ type Updater interface {
 type liveSessions struct {
 	mu sync.Mutex
 	m  map[Session]auth.Device
+	// last is when Refresh last took the list.
+	last time.Time
+
+	// one lets only one refresh run at a time: an earlier one that is
+	// slower would put old parameters in place of new ones.
+	one sync.Mutex
 }
+
+// setupTime is longer than any session takes from the handshake, when it
+// gets its parameters, to Run.
+const setupTime = 30 * time.Second
 
 // Run serves a new session of dev: it calls Serve and keeps the session on
 // the list Refresh goes through until Serve returns. Transports call it.
@@ -112,7 +123,13 @@ func (e *Endpoint) Run(dev auth.Device, s Session) error {
 		e.live.m = map[Session]auth.Device{}
 	}
 	e.live.m[s] = dev
+	recent := !e.live.last.IsZero() && time.Since(e.live.last) < setupTime
 	e.live.mu.Unlock()
+	if recent {
+		// It may have its parameters from before that refresh, which
+		// did not see it.
+		go e.refresh(map[Session]auth.Device{s: dev})
+	}
 	defer func() {
 		e.live.mu.Lock()
 		delete(e.live.m, s)
@@ -134,13 +151,25 @@ func (e *Endpoint) Refresh() (updated, closed int) {
 	for s, d := range e.live.m {
 		all[s] = d
 	}
+	e.live.last = time.Now()
 	e.live.mu.Unlock()
+	return e.refresh(all)
+}
+
+func (e *Endpoint) refresh(all map[Session]auth.Device) (updated, closed int) {
+	// Who lost the right to be here goes first and does not wait: an
+	// update can take up to a minute with a stalled client.
 	for s, dev := range all {
-		ok := true
-		if e.Allow != nil {
-			now, still := e.Allow.Lookup(dev.Pin)
-			ok = still && now.Name == dev.Name
+		if !e.allowed(dev) {
+			s.Close()
+			delete(all, s)
+			closed++
 		}
+	}
+	e.live.one.Lock()
+	defer e.live.one.Unlock()
+	for s, dev := range all {
+		ok := e.allowed(dev)
 		var p Params
 		if ok {
 			p, ok = e.Params(dev)
@@ -165,6 +194,14 @@ func (e *Endpoint) Refresh() (updated, closed int) {
 		e.Logger().Info("sessions refreshed", "updated", updated, "closed", closed)
 	}
 	return updated, closed
+}
+
+func (e *Endpoint) allowed(dev auth.Device) bool {
+	if e.Allow == nil {
+		return true
+	}
+	now, still := e.Allow.Lookup(dev.Pin)
+	return still && now.Name == dev.Name
 }
 
 // Sessions returns how many sessions the endpoint runs now.

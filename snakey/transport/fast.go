@@ -110,7 +110,7 @@ func quicConfig(mtu int, cc Congestion) *quic.Config {
 		MaxIncomingStreams: maxStreams,
 		// This field exists only in the patched quic-go in
 		// third_party/; see Congestion.
-		CongestionControl: cc.quic(),
+		SnakeyCongestionControl: cc.quic(),
 	}
 }
 

@@ -1,12 +1,13 @@
-# quic-go v0.66.0 with snakey's patches
+# quic-go v0.67.0 with snakey's patches
 
-This is quic-go v0.66.0 (https://github.com/quic-go/quic-go, tag v0.66.0,
-commit d08d86670a1b480bb81a216fb59f6a2b23e8d444, MIT licence, see LICENSE)
+This is quic-go v0.67.0 (https://github.com/quic-go/quic-go, tag v0.67.0,
+commit a5535ff8c5dc8ebbd030f62134720f7cbab85353, MIT licence, see LICENSE)
 with its tests and examples removed and these changes, marked `SNAKEY PATCH`
 in the code:
 
-- `Config.CongestionControl` picks the controller for one connection: `""` or
-  `"reno"` (quic-go's default), `"none"` (no congestion control,
+- `Config.SnakeyCongestionControl` picks the controller for one connection:
+  `""` (what `Config.CongestionControl`, quic-go's own setting since v0.67.0,
+  says), `"none"` (no congestion control,
   `internal/congestion/unlimited.go`) or `"bbr"`. Unknown values are refused.
   Files: `interface.go`, `config.go`, `connection.go`,
   `internal/ackhandler/sent_packet_handler.go`.
@@ -15,14 +16,14 @@ in the code:
   `common/pacer.go`, MIT licence, see `LICENSE-hysteria` there), with imports
   changed to quic-go's internal types (`ccapi/`), `golang.org/x/exp` replaced
   by the standard library, the debug variable renamed `SNAKEY_BBR_DEBUG`, and
-  an adapter (`sender.go`) to quic-go v0.66.0's controller interface. If quic-go
+  an adapter (`sender.go`) to quic-go v0.67.0's controller interface. If quic-go
   lowers the datagram size (the 1200-byte fallback after a failed first
   write), the adapter starts BBR again at the smaller size, because that BBR
   refuses a decrease.
 - `internal/congestion.SendAlgorithmEx`: a controller can get the bytes in
   flight when a packet is sent and every ACK or loss as one batch, which BBR
   needs. Taken from apernet/quic-go (commit 08fa30b2, "custom congestion
-  control interface") and fitted to v0.66.0.
+  control interface") and fitted to v0.67.0.
 - `http3/conn.go`: the error for a datagram whose quarter stream ID is too
   large names that ID. Upstream wraps `err` there with `%w`, but `err` is
   always nil at that point, so the debug log read

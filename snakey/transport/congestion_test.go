@@ -33,7 +33,7 @@ func TestUnknownCongestionSettingIsRefused(t *testing.T) {
 	if _, err := ParseCongestion("cubic"); err == nil {
 		t.Fatal("cubic accepted")
 	}
-	_, err := quic.ListenAddr("127.0.0.1:0", serverTLS(t), &quic.Config{CongestionControl: "cubic"})
+	_, err := quic.ListenAddr("127.0.0.1:0", serverTLS(t), &quic.Config{SnakeyCongestionControl: "cubic"})
 	if err == nil {
 		t.Fatal("quic-go accepted an unknown controller")
 	}
@@ -76,7 +76,7 @@ func congestionWindowAfterSend(t *testing.T, cc string) uint64 {
 	tr := &quic.Transport{Conn: udp}
 	defer tr.Close()
 	c, err := tr.Dial(ctx, ln.Addr(), &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"cc-test"}},
-		&quic.Config{CongestionControl: cc})
+		&quic.Config{SnakeyCongestionControl: cc})
 	if err != nil {
 		t.Fatal(err)
 	}

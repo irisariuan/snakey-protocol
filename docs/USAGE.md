@@ -144,8 +144,8 @@ away.
 
 Versions 0.6 and 0.7 enter 7 icons without colors, which newer ones cannot take.
 A newer device then compares icons with such a server. Such a device still asks
-for 7 icons at a newer server, which says so: stop on the device and connect
-again, and the two compare.
+for 7 icons at a newer server, which says so after 5 seconds: stop on the device then
+and connect again, and the two compare.
 
 The nearby list uses multicast DNS (service `_snakey-pair._tcp`, as Bonjour
 does); the server waits on TCP port 7445. From away, that port must reach the

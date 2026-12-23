@@ -43,6 +43,12 @@ func dialTo(t *testing.T, addr string, enter bool) *Session {
 	return s
 }
 
+func (w *Waiter) open() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.conns)
+}
+
 func result(t *testing.T, w *Waiter) Result {
 	t.Helper()
 	select {
@@ -445,6 +451,19 @@ func TestBeforeColours(t *testing.T) {
 	s = before()
 	if o := olderOf(t, w); s.Entering || o.Icons != s.Icons || w.Again() {
 		t.Errorf("device %+v, server %+v", s, o)
+	}
+	// A newer device at the same address still enters the icons, and
+	// another older one hears that it is too late to compare.
+	entering := dialTo(t, addr, true)
+	if !entering.Entering {
+		t.Error("entering stopped for this address")
+	}
+	entering.Close()
+	for w.open() > 1 { // two at most for one address
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := before().Recv(); err == nil || w.Again() || !w.TurnedAway() {
+		t.Errorf("%v, again %v, turned away %v", err, w.Again(), w.TurnedAway())
 	}
 	s.Send(Message{Type: Match, Device: tv})
 	w.Compare(true)

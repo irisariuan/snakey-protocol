@@ -67,7 +67,7 @@ type WaitOptions struct {
 	Code *Code
 	// Allow says which addresses devices may connect from (nil: any).
 	Allow func(netip.Addr) bool
-	// Changed is called when Older or TurnedAway may have changed (nil:
+	// Changed is called when Older, TurnedAway or Again may have changed (nil:
 	// not needed).
 	Changed func()
 }
@@ -91,7 +91,7 @@ type Waiter struct {
 	turned   bool // an older device was turned away
 	again    bool // an older device can compare when it connects again
 	// plain are the addresses of devices that enter icons, but not these
-	// (from before the colours): they compare from now on.
+	// (from before the colours): their next connection compares.
 	plain    map[netip.Addr]bool
 	agreed   bool // the person at the server said its icons match
 	olderMsg *Message
@@ -256,6 +256,7 @@ func (w *Waiter) serve(conn net.Conn, ip netip.Addr) {
 	shown := false
 	w.mu.Lock()
 	enter := w.o.Code != nil && !w.plain[ip]
+	delete(w.plain, ip) // once: other devices may be behind this address
 	w.mu.Unlock()
 	s, err := w.kind.accept(conn, enter, func() {
 		shown = true
@@ -284,7 +285,11 @@ func (w *Waiter) serve(conn net.Conn, ip netip.Addr) {
 	if err := s.colours(false); err != nil {
 		if errors.Is(err, ErrOlderDevice) {
 			w.mu.Lock()
-			w.again, w.plain[ip] = true, true
+			if w.hadOlder || w.hidden > 0 {
+				w.turned = true // too late to compare in this wait
+			} else {
+				w.again, w.plain[ip] = true, true
+			}
 			w.mu.Unlock()
 			w.changed()
 		}

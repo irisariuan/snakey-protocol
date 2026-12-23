@@ -46,9 +46,11 @@ import (
 // which comes right after its key (tests change it).
 var coloursTime = 5 * time.Second
 
-// ErrOlderServer is returned by DialEnter when the server does not know
-// the colours: Dial it again, without entering.
-var ErrOlderServer = errors.New("pair: the server has an older version")
+// ErrOlderServer is returned by DialEnter when the server closed the link
+// at the first Colours message, as one does that does not know them (a
+// connection cut just then looks the same): Dial it again, without
+// entering.
+var ErrOlderServer = errors.New("pair: the server has an older version, or the connection was cut")
 
 // ErrOlderDevice is returned by AcceptEnter when the device does not know
 // the colours, and asks its person for icons that no server shows.

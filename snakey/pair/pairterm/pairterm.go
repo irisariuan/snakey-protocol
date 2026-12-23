@@ -21,6 +21,7 @@ var iconDots []byte
 const (
 	dotSize  = 24
 	iconCols = dotSize / 2 // a Braille character is 2 x 4 dots
+	cellCols = iconCols + 1
 	iconRows = dotSize / 4
 )
 
@@ -82,14 +83,14 @@ func draw(w io.Writer, icons []int, color func(i int) int, caption func(i int) s
 	for row := range iconRows {
 		var b strings.Builder
 		for i := range art {
-			b.WriteString("  " + paint(i, art[i][row]))
+			b.WriteString("  " + paint(i, art[i][row]) + " ")
 		}
 		fmt.Fprintln(w, b.String())
 	}
 	var b strings.Builder
 	for i := range art {
 		name := []rune(caption(i))
-		pad := max(0, iconCols-len(name))
+		pad := max(0, cellCols-len(name))
 		b.WriteString("  " + strings.Repeat(" ", pad/2) + string(name) + strings.Repeat(" ", pad-pad/2))
 	}
 	fmt.Fprintln(w, strings.TrimRight(b.String(), " "))

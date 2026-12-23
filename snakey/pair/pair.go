@@ -244,6 +244,8 @@ func (k *Kind) Accept(conn net.Conn) (*Session, error) { return k.accept(conn, f
 
 // AcceptEnter is Accept for a server that shows icons to enter; the
 // session's Entering says whether the device can take them.
+// It needs a short deadline on conn: a device from before the colours says
+// nothing until its person has entered icons (ErrOlderDevice).
 func (k *Kind) AcceptEnter(conn net.Conn) (*Session, error) {
 	s, err := k.accept(conn, true, nil)
 	if err == nil && s.Entering {

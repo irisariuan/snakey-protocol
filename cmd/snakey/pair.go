@@ -456,8 +456,8 @@ func pairWithServer(w *wizard, me pair.Device, browse func() []pair.Found) (pair
 		}
 	} else {
 		s.SetDeadline(time.Now().Add(pairConfirm))
-		w.say("Connected. The server has an older version, so there is nothing to enter:")
-		w.say("it shows icons too; check they are the same:")
+		w.say("Connected. One side has an older version, or the connection was cut once, so there is nothing to enter:")
+		w.say("the server shows icons too; check they are the same:")
 		sayIcons(w, s.Icons)
 		ok, err := w.yesNo("Does the server show the same 7 icons, in the same order?", false)
 		if err != nil {

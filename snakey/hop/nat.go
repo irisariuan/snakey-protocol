@@ -234,6 +234,9 @@ func (n *nat) leave(p *packet) bool {
 	f.note(p, false)
 	if p.frag {
 		id := uint16(n.id.Add(1))
+		if f, ok := n.frags[fk]; ok && now.Sub(f.last) <= fragIdle {
+			id = f.id // the first part came twice
+		}
 		n.keepFrag(fk, p.src, fragTo{addr: outer, id: id}, now)
 		p.late = n.release(fk, true, now)
 		if !p.v6 {

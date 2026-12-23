@@ -67,6 +67,9 @@ type nextHop struct {
 	// turn counts what the next server said, and the ends of sessions.
 	turn int
 
+	// ownDNS is set when this server names DNS servers itself.
+	ownDNS bool
+
 	saving sync.Mutex // the state file
 }
 
@@ -90,7 +93,7 @@ func newNextHop(c *serverConfig, dir string, deliver func([]byte), log *slog.Log
 		return nil, fmt.Errorf("next: %w", err)
 	}
 	log = log.With("next", true)
-	h := &nextHop{log: log, addresses: c.Addresses, news: make(chan struct{}, 1), r: &clientRunner{cfg: cc, log: log, configPath: path, mtu: mtu,
+	h := &nextHop{log: log, addresses: c.Addresses, ownDNS: len(c.DNS) > 0, news: make(chan struct{}, 1), r: &clientRunner{cfg: cc, log: log, configPath: path, mtu: mtu,
 		dialer:    &tunnel.Dialer{Identity: id, ServerPin: cc.ServerPin, Shape: cc.Shape.policy(), Log: log},
 		statePath: strings.TrimSuffix(path, filepath.Ext(path)) + ".state.json"}}
 	if h.r.targets, err = h.r.targetsOf(&cc); err != nil {
@@ -157,7 +160,11 @@ func (h *nextHop) told(p tunnel.Params) {
 	}
 	same := slices.Equal(st.DNS, h.known.DNS)
 	h.known = st
+	ownDNS := h.ownDNS
 	h.mu.Unlock()
+	if !same && !ownDNS && len(st.DNS) > 0 && !slices.ContainsFunc(st.DNS, h.next.Rule().Onward) {
+		h.log.Warn("the next server's DNS servers have addresses that are this server's own network, so devices get none from it; name others in dns, or use different tunnel networks", "dns", st.DNS)
+	}
 	h.save(same)
 }
 
@@ -267,9 +274,6 @@ func (h *nextHop) once(ctx context.Context) error {
 		"addresses", p.Addresses, "routes", p.Routes, "dns", p.DNS, "mtu", p.MTU)
 	if r, ok := h.uncarried(p); ok {
 		h.log.Warn("the next server does not carry everything that is passed on to it; the rest is refused. To leave it with the devices, name the networks with snakey next set -routes", "network", r)
-	}
-	if rule := h.next.Rule(); len(p.DNS) > 0 && !slices.ContainsFunc(p.DNS, rule.Onward) {
-		h.log.Warn("the next server's DNS servers have addresses that are this server's own network, so devices get none from it; name others in dns, or use different tunnel networks", "dns", p.DNS)
 	}
 	defer func() {
 		h.mu.Lock()

@@ -129,6 +129,9 @@ func (l *liveServer) reload() error {
 	if l.next != nil {
 		// Its routes; the next server itself only changes at a restart.
 		// So do the server's own addresses.
+		l.next.mu.Lock()
+		l.next.ownDNS = len(c.DNS) > 0
+		l.next.mu.Unlock()
 		rc := c
 		rc.Addresses = l.next.addresses
 		l.next.next.SetRule(hop.Rule{Own: rc.hopRule().Own, Routes: l.next.next.Rule().Routes})

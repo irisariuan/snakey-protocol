@@ -392,7 +392,9 @@ func TestNATFragmentIDs(t *testing.T) {
 	seen := map[uint16]bool{}
 	for _, src := range []string{in4, in4b} {
 		one, two := split(build(protoUDP, src, peer4, udp(5000, 53, "a longer message in two parts"), false), 16)
+		again := slices.Clone(one)
 		mustLeave(t, n, one)
+		mustLeave(t, n, again) // twice
 		mustLeave(t, n, two)
 		check(t, join(one, two))
 		id := binary.BigEndian.Uint16(one[4:])

@@ -256,7 +256,8 @@ func (s *Service) issueOnward(ctx context.Context, dev auth.Device, req Request)
 		}
 		s.mu.Unlock()
 	}()
-	ctx, cancel := context.WithTimeout(ctx, timeFor(hops))
+	// A caller that hangs up must not leave a pass there that nobody counts.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeFor(hops))
 	defer cancel()
 	ask := req
 	ask.Hops, ask.NotHere = hops-1, false

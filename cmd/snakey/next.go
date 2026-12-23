@@ -52,16 +52,25 @@ type nextHop struct {
 	next *hop.Next
 	r    *clientRunner
 	log  *slog.Logger
-	// changed is called when what devices are told changes.
+	// addresses are this server's own, as it started with them.
+	addresses []netip.Prefix
+	// changed is called when what devices are told changes. It may take
+	// long (a stalled device), so it runs beside the session.
 	changed func()
+	news    chan struct{}
 
 	mu sync.Mutex
 	// known is what the next server announced last. It outlives the
-	// session, and the program (r.statePath): devices that were told
-	// fewer routes while there is no session would send the rest over
-	// their own network.
+	// session and the program (r.statePath), so that devices keep their
+	// DNS servers.
 	known clientState
+	// turn counts what the next server said, and the ends of sessions.
+	turn int
 }
+
+// dnsWait is how long the next server may take to name its DNS servers:
+// Viper brings them after the session started.
+var dnsWait = 5 * time.Second
 
 func newNextHop(c *serverConfig, dir string, deliver func([]byte), log *slog.Logger) (*nextHop, error) {
 	path := rel(dir, c.Next.Config)
@@ -79,7 +88,7 @@ func newNextHop(c *serverConfig, dir string, deliver func([]byte), log *slog.Log
 		return nil, fmt.Errorf("next: %w", err)
 	}
 	log = log.With("next", true)
-	h := &nextHop{log: log, r: &clientRunner{cfg: cc, log: log, configPath: path, mtu: mtu,
+	h := &nextHop{log: log, addresses: c.Addresses, news: make(chan struct{}, 1), r: &clientRunner{cfg: cc, log: log, configPath: path, mtu: mtu,
 		dialer:    &tunnel.Dialer{Identity: id, ServerPin: cc.ServerPin, Shape: cc.Shape.policy(), Log: log},
 		statePath: strings.TrimSuffix(path, filepath.Ext(path)) + ".state.json"}}
 	if h.r.targets, err = h.r.targetsOf(&cc); err != nil {
@@ -100,13 +109,17 @@ func newNextHop(c *serverConfig, dir string, deliver func([]byte), log *slog.Log
 }
 
 // params adds what lies behind the next server to what a device is told.
+// The routes are the rule's and never fewer because the next server is
+// unknown, down or carries less: what a device is not told, it sends over
+// its own network.
 func (h *nextHop) params(p tunnel.Params) tunnel.Params {
 	rule := h.next.Rule()
 	h.mu.Lock()
-	routes, dns := h.known.Routes, h.known.DNS
+	dns := h.known.DNS
 	h.mu.Unlock()
-	if len(rule.Routes) > 0 {
-		routes = rule.Routes
+	routes := rule.Routes
+	if len(routes) == 0 {
+		routes = everything
 	}
 	has := func(v6 bool) bool {
 		return slices.ContainsFunc(p.Addresses, func(a netip.Prefix) bool { return a.Addr().Is6() == v6 })
@@ -128,24 +141,92 @@ func (h *nextHop) params(p tunnel.Params) tunnel.Params {
 	return p
 }
 
+var everything = []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0), netip.PrefixFrom(netip.IPv6Unspecified(), 0)}
+
 // told takes what the next server says about the session.
 func (h *nextHop) told(p tunnel.Params) {
 	h.r.takeInvite(p.Invite)
 	st := clientState{Addresses: p.Addresses, Routes: p.Routes, MTU: p.MTU, DNS: p.DNS, Servers: h.r.dialer.Known()}
 	h.mu.Lock()
-	same := slices.Equal(st.Routes, h.known.Routes) && slices.Equal(st.DNS, h.known.DNS)
+	h.turn++
+	if turn := h.turn; len(st.DNS) == 0 && len(h.known.DNS) > 0 {
+		st.DNS = h.known.DNS
+		time.AfterFunc(dnsWait, func() { h.noDNS(turn) })
+	}
+	same := slices.Equal(st.DNS, h.known.DNS)
 	h.known = st
 	h.mu.Unlock()
+	h.save(st, same)
+}
+
+// noDNS believes that the next server has no DNS servers any more, unless
+// it said something else since turn.
+func (h *nextHop) noDNS(turn int) {
+	h.mu.Lock()
+	if h.turn != turn {
+		h.mu.Unlock()
+		return
+	}
+	h.known.DNS = nil
+	st := h.known
+	h.mu.Unlock()
+	h.save(st, false)
+}
+
+func (h *nextHop) save(st clientState, same bool) {
 	if err := writeJSONAtomic(h.r.statePath, st, 0o600); err != nil {
 		h.log.Warn("could not save what the next server announced", "err", err)
 	}
 	if !same {
-		h.changed()
+		select {
+		case h.news <- struct{}{}:
+		default: // already on its way
+		}
 	}
+}
+
+// uncarried returns one of the networks that go on although the next
+// server does not carry all of it.
+func (h *nextHop) uncarried(p tunnel.Params) (netip.Prefix, bool) {
+	within := func(r netip.Prefix) bool {
+		return slices.ContainsFunc(p.Routes, func(o netip.Prefix) bool { return o.Bits() <= r.Bits() && o.Contains(r.Addr()) })
+	}
+	want := h.next.Rule().Routes
+	if len(want) == 0 {
+		want = everything
+	}
+	for _, r := range want {
+		has := slices.ContainsFunc(p.Addresses, func(a netip.Prefix) bool { return a.Addr().Is4() == r.Addr().Is4() })
+		if !has || within(r) {
+			continue
+		}
+		if r.Bits() == 0 {
+			// Written as two halves?
+			low, high := netip.PrefixFrom(r.Addr(), 1), netip.MustParsePrefix("128.0.0.0/1")
+			if r.Addr().Is6() {
+				high = netip.MustParsePrefix("8000::/1")
+			}
+			if within(low) && within(high) {
+				continue
+			}
+		}
+		return r, true
+	}
+	return netip.Prefix{}, false
 }
 
 // run connects to the next server, again and again, until ctx ends.
 func (h *nextHop) run(ctx context.Context) {
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-h.news:
+				h.changed()
+			}
+		}
+	}()
 	backoff := time.Second
 	for ctx.Err() == nil {
 		start := time.Now()
@@ -178,6 +259,14 @@ func (h *nextHop) once(ctx context.Context) error {
 	p := s.Params()
 	h.log.Info("connected to the next server", "protocol", transport.ProtocolName(s.Transport()), "server", s.Peer(),
 		"addresses", p.Addresses, "routes", p.Routes, "dns", p.DNS, "mtu", p.MTU)
+	if r, ok := h.uncarried(p); ok {
+		h.log.Warn("the next server does not carry everything that is passed on to it; the rest is refused. To leave it with the devices, name the networks with snakey next set -routes", "network", r)
+	}
+	defer func() {
+		h.mu.Lock()
+		h.turn++
+		h.mu.Unlock()
+	}()
 	return h.next.Serve(ctx, s, h.told)
 }
 

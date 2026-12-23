@@ -3,6 +3,7 @@ package hop
 import (
 	"math/rand/v2"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 )
@@ -15,7 +16,8 @@ const (
 	tcpEdge  = 4 * time.Minute
 	udpIdle  = 2 * time.Minute // RFC 4787 REQ-5
 	icmpIdle = time.Minute     // RFC 5508 REQ-1
-	fragIdle = 30 * time.Second
+	// The parts of one packet travel together.
+	fragIdle = 5 * time.Second
 
 	sweepEvery = 30 * time.Second
 )
@@ -23,9 +25,15 @@ const (
 // Limits, so that one device cannot use up the memory or the ports of the
 // others.
 const (
-	maxFlows    = 65536
-	maxPerInner = 16384
-	maxFrags    = 1024
+	maxFlows    = 131072
+	maxPerInner = 8192
+	// Packets in parts that one device can have on the way at once, and
+	// parts that wait for the first one: of one sender, and in all.
+	fragsPerInner = 512
+	heldPerSender = 32
+	maxHeld       = 256
+	// lowPort is the first port used outside.
+	lowPort = 1024
 )
 
 // flowKey names a flow by its ends: the inner side (a device) or, in back,
@@ -51,6 +59,11 @@ type portKey struct {
 	proto uint8
 	v6    bool
 	port  uint16
+}
+
+type usedKey struct {
+	proto uint8
+	v6    bool
 }
 
 type socket struct {
@@ -91,6 +104,22 @@ type fragKey struct {
 type fragTo struct {
 	addr netip.Addr
 	last time.Time
+	n    uint64 // which entry of its device this is
+}
+
+// fragLog lists a device's fragKeys in the order they came, so that a new
+// one can take the place of the oldest.
+type fragLog struct {
+	keys []fragKey // key n is at n % fragsPerInner
+	n    uint64
+}
+
+// heldPart is a later part that came before the first one: the lanes of a
+// Cobra session, for example, can overtake each other.
+type heldPart struct {
+	key  fragKey
+	b    []byte
+	last time.Time
 }
 
 // nat gives the packets of many inner addresses one outer address per IP
@@ -106,7 +135,10 @@ type nat struct {
 	sockets map[socketKey]*socket
 	ports   map[portKey]*socket
 	inner   map[netip.Addr]int // flows of each inner address
+	used    map[usedKey]int    // ports taken
 	frags   map[fragKey]fragTo
+	fragsOf map[netip.Addr]*fragLog
+	held    []heldPart // oldest first
 	swept   time.Time
 }
 
@@ -119,7 +151,8 @@ func newNAT() *nat {
 func (n *nat) clear() {
 	n.out, n.back = map[flowKey]*flow{}, map[flowKey]*flow{}
 	n.sockets, n.ports = map[socketKey]*socket{}, map[portKey]*socket{}
-	n.inner, n.frags = map[netip.Addr]int{}, map[fragKey]fragTo{}
+	n.inner, n.used = map[netip.Addr]int{}, map[usedKey]int{}
+	n.frags, n.fragsOf, n.held = map[fragKey]fragTo{}, map[netip.Addr]*fragLog{}, nil
 }
 
 // setOuter sets the outer addresses. Flows go on when they stay the same,
@@ -141,7 +174,8 @@ func (n *nat) outer(v6 bool) netip.Addr {
 }
 
 // leave turns a packet from inside into one from the outer address. It
-// returns false for a packet that cannot be passed on.
+// returns false for a packet that cannot be passed on, or not yet: parts
+// that waited for this one are in p.late afterwards, ready to go too.
 func (n *nat) leave(p *packet) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -157,7 +191,8 @@ func (n *nat) leave(p *packet) bool {
 	if p.frag {
 		fk = fragKey{p.src, p.dst, p.proto, p.id}
 		if !p.first {
-			if _, ok := n.frags[fk]; !ok {
+			if f, ok := n.frags[fk]; !ok || now.Sub(f.last) > fragIdle {
+				n.hold(fk, p.b, now)
 				return false
 			}
 			p.setAddr(true, outer)
@@ -180,8 +215,9 @@ func (n *nat) leave(p *packet) bool {
 	}
 	f.last = now
 	f.note(p, false)
-	if p.frag && !n.keepFrag(fk, outer, now) {
-		return false
+	if p.frag {
+		n.keepFrag(fk, p.src, outer, now)
+		p.late = n.release(fk, true, outer, now)
 	}
 	p.setAddr(true, outer)
 	if p.echo() != 0 {
@@ -209,7 +245,8 @@ func (n *nat) enter(p *packet) bool {
 		fk = fragKey{p.src, p.dst, p.proto, p.id}
 		if !p.first {
 			to, ok := n.frags[fk]
-			if !ok {
+			if !ok || now.Sub(to.last) > fragIdle {
+				n.hold(fk, p.b, now)
 				return false
 			}
 			p.setAddr(false, to.addr)
@@ -226,8 +263,9 @@ func (n *nat) enter(p *packet) bool {
 	}
 	f.last = now
 	f.note(p, true)
-	if p.frag && !n.keepFrag(fk, f.key.addr, now) {
-		return false
+	if p.frag {
+		n.keepFrag(fk, f.key.addr, f.key.addr, now)
+		p.late = n.release(fk, false, f.key.addr, now)
 	}
 	p.setAddr(false, f.key.addr)
 	if p.echo() != 0 {
@@ -238,19 +276,68 @@ func (n *nat) enter(p *packet) bool {
 	return true
 }
 
-func (n *nat) keepFrag(k fragKey, a netip.Addr, now time.Time) bool {
-	if len(n.frags) >= maxFrags {
-		for k, f := range n.frags {
-			if now.Sub(f.last) > fragIdle {
-				delete(n.frags, k)
+// keepFrag remembers what the first part of a packet of the device inner
+// was turned into. n.mu is held, as in the functions below.
+func (n *nat) keepFrag(k fragKey, inner, to netip.Addr, now time.Time) {
+	l := n.fragsOf[inner]
+	if l == nil {
+		l = &fragLog{}
+		n.fragsOf[inner] = l
+	}
+	if at := l.n % fragsPerInner; at < uint64(len(l.keys)) {
+		// The key can have been used again since, by a newer entry.
+		old := l.keys[at]
+		if f, ok := n.frags[old]; ok && f.n == l.n-fragsPerInner {
+			delete(n.frags, old)
+		}
+		l.keys[at] = k
+	} else {
+		l.keys = append(l.keys, k)
+	}
+	n.frags[k] = fragTo{to, now, l.n}
+	l.n++
+}
+
+// hold keeps a copy of a part whose first one has not come yet.
+func (n *nat) hold(k fragKey, b []byte, now time.Time) {
+	same, oldest := 0, -1
+	for i := range n.held {
+		if n.held[i].key.src == k.src {
+			if same++; oldest < 0 {
+				oldest = i
 			}
 		}
-		if len(n.frags) >= maxFrags {
+	}
+	switch {
+	case same >= heldPerSender:
+		n.held = slices.Delete(n.held, oldest, oldest+1)
+	case len(n.held) >= maxHeld:
+		n.held = slices.Delete(n.held, 0, 1)
+	}
+	n.held = append(n.held, heldPart{k, slices.Clone(b), now})
+}
+
+// release returns the parts that waited for the first one, with the
+// address a in place.
+func (n *nat) release(k fragKey, source bool, a netip.Addr, now time.Time) (late [][]byte) {
+	n.dropHeld(func(h *heldPart) bool {
+		if h.key != k {
 			return false
 		}
+		if p, ok := parse(h.b, false); ok && now.Sub(h.last) <= fragIdle {
+			p.setAddr(source, a)
+			late = append(late, p.b)
+		}
+		return true
+	})
+	return late
+}
+
+func (n *nat) dropHeld(drop func(*heldPart) bool) {
+	if len(n.held) == 0 {
+		return
 	}
-	n.frags[k] = fragTo{a, now}
-	return true
+	n.held = slices.DeleteFunc(n.held, func(h heldPart) bool { return drop(&h) })
 }
 
 // enterError passes an ICMP error on to the device whose packet it is
@@ -347,13 +434,15 @@ func (n *nat) open(k flowKey, now time.Time) *flow {
 	sk := socketKey{k.proto, k.port, k.addr}
 	s := n.sockets[sk]
 	if s == nil {
-		port, ok := n.freePort(k.proto, k.addr.Is6(), k.port)
+		used := usedKey{k.proto, k.addr.Is6()}
+		port, ok := n.freePort(used, k.port)
 		if !ok {
 			return nil
 		}
 		s = &socket{key: sk, port: port}
 		n.sockets[sk] = s
 		n.ports[portKey{k.proto, k.addr.Is6(), port}] = s
+		n.used[used]++
 	}
 	s.flows++
 	f := &flow{key: k, sock: s, last: now}
@@ -369,18 +458,19 @@ func (f *flow) outside() flowKey {
 }
 
 // freePort picks a port outside: the one the device uses if it is free.
-func (n *nat) freePort(proto uint8, v6 bool, want uint16) (uint16, bool) {
-	const low = 1024
-	if want >= low && n.ports[portKey{proto, v6, want}] == nil {
+// It tries only so often, because every device waits meanwhile; with nearly
+// all ports taken it may find none.
+func (n *nat) freePort(u usedKey, want uint16) (uint16, bool) {
+	if want >= lowPort && n.ports[portKey{u.proto, u.v6, want}] == nil {
 		return want, true
 	}
-	p := low + rand.IntN(65536-low)
-	for range 65536 - low {
-		if n.ports[portKey{proto, v6, uint16(p)}] == nil {
-			return uint16(p), true
-		}
-		if p++; p > 65535 {
-			p = low
+	if n.used[u] >= 65536-lowPort {
+		return 0, false
+	}
+	for range 128 {
+		p := uint16(lowPort + rand.IntN(65536-lowPort))
+		if n.ports[portKey{u.proto, u.v6, p}] == nil {
+			return p, true
 		}
 	}
 	return 0, false
@@ -401,6 +491,7 @@ func (n *nat) sweep(now time.Time) {
 		if f.sock.flows--; f.sock.flows <= 0 {
 			delete(n.sockets, f.sock.key)
 			delete(n.ports, portKey{k.proto, k.addr.Is6(), f.sock.port})
+			n.used[usedKey{k.proto, k.addr.Is6()}]--
 		}
 	}
 	for k, f := range n.frags {
@@ -408,4 +499,11 @@ func (n *nat) sweep(now time.Time) {
 			delete(n.frags, k)
 		}
 	}
+	for a, l := range n.fragsOf {
+		// Its newest entry is gone, so all are.
+		if f, ok := n.frags[l.keys[(l.n-1)%fragsPerInner]]; !ok || f.n != l.n-1 {
+			delete(n.fragsOf, a)
+		}
+	}
+	n.dropHeld(func(h *heldPart) bool { return now.Sub(h.last) > fragIdle })
 }

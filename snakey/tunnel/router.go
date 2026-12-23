@@ -42,6 +42,7 @@ type Router struct {
 // queued is a session with its send queue.
 type queued struct {
 	s    Session
+	mtu  int // never changes during a session
 	q    chan []byte
 	done chan struct{}
 }
@@ -65,7 +66,7 @@ func (r *Router) Serve(s Session) error {
 	if len(addrs) == 0 {
 		return errors.New("tunnel: session has no addresses")
 	}
-	qs := &queued{s: s, q: make(chan []byte, QueueLen), done: make(chan struct{})}
+	qs := &queued{s: s, mtu: mtuOf(s), q: make(chan []byte, QueueLen), done: make(chan struct{})}
 	var old []Session
 	r.mu.Lock()
 	for _, p := range addrs {
@@ -189,6 +190,17 @@ func (r *Router) Deliver(pkt []byte) {
 	r.queue(buf, copy(buf, pkt))
 }
 
+// MTU is the largest packet the session that owns address a takes, or 0 if
+// there is none.
+func (r *Router) MTU(a netip.Addr) int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if qs := r.sessions[a.Unmap()]; qs != nil {
+		return qs.mtu
+	}
+	return 0
+}
+
 // queue gives the packet in the first n bytes of buf, a buffer of the
 // pool, to the session that owns its destination, or drops it.
 func (r *Router) queue(buf []byte, n int) {
@@ -200,7 +212,7 @@ func (r *Router) queue(buf []byte, n int) {
 	r.mu.RLock()
 	qs := r.sessions[dst.Unmap()]
 	r.mu.RUnlock()
-	if qs == nil || n > mtuOf(qs.s) {
+	if qs == nil || n > qs.mtu {
 		r.bufs.Put(buf)
 		return
 	}

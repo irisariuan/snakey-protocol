@@ -279,6 +279,12 @@ func TestNATLimit(t *testing.T) {
 		t.Error("one device went past its limit")
 	}
 	mustLeave(t, n, build(protoUDP, in4b, peer4, udp(60000, 1, "x"), false))
+
+	// All ports taken: refused at once.
+	n.used[usedKey{protoUDP, false}] = 65536 - lowPort
+	if _, ok := n.freePort(usedKey{protoUDP, false}, 0); ok {
+		t.Error("a port although none is free")
+	}
 }
 
 // split cuts an IPv4 packet into two parts.
@@ -310,18 +316,107 @@ func join(one, two []byte) []byte {
 func TestNATFragments(t *testing.T) {
 	n := testNAT()
 	one, two := split(build(protoUDP, in4, peer4, udp(5000, 53, "a longer message in two parts"), false), 16)
+	// The later part comes first and waits.
 	if leaves(n, slices.Clone(two)) {
 		t.Error("a later part went out before the first one")
 	}
-	mustLeave(t, n, one)
-	mustLeave(t, n, two)
+	late := func(first []byte, pass func(*packet) bool) []byte {
+		t.Helper()
+		p, ok := parse(first, false)
+		if !ok || !pass(&p) || len(p.late) != 1 {
+			t.Fatalf("the part that waited did not follow: %d", len(p.late))
+		}
+		return p.late[0]
+	}
+	two = late(one, n.leave)
+	check(t, one)
+	check(t, two)
 	p := check(t, join(one, two))
 	port, _, _ := p.ports()
 	one, two = split(build(protoUDP, peer4, out4, udp(53, port, "an answer that comes in two parts"), false), 16)
+	again := [][]byte{slices.Clone(one), slices.Clone(two)}
 	mustEnter(t, n, one)
 	mustEnter(t, n, two)
 	if p := check(t, join(one, two)); p.dst != ip(in4) {
 		t.Errorf("came back to %v", p.dst)
+	}
+	n.clear()
+	mustLeave(t, n, build(protoUDP, in4, peer4, udp(port, 53, "x"), false))
+	if enters(n, again[1]) {
+		t.Error("a later part came in before the first one")
+	}
+	two = late(again[0], n.enter)
+	if p := check(t, join(again[0], two)); p.dst != ip(in4) {
+		t.Errorf("came back to %v", p.dst)
+	}
+}
+
+// TestNATManyFragments: a device that sends many packets in parts does not
+// run into a limit, and does not take the place of another one's.
+func TestNATManyFragments(t *testing.T) {
+	n := testNAT()
+	parts := func(src string, id uint16) (one, two []byte) {
+		one, two = split(build(protoUDP, src, peer4, udp(5000, 53, "a longer message in two parts"), false), 16)
+		for _, b := range [][]byte{one, two} {
+			binary.BigEndian.PutUint16(b[4:], id)
+			b[10], b[11] = 0, 0
+			binary.BigEndian.PutUint16(b[10:], ^fold(add(0, b[:20])))
+		}
+		return one, two
+	}
+	b1, b2 := parts(in4b, 9)
+	mustLeave(t, n, b1)
+	for i := range 3 * fragsPerInner {
+		one, two := parts(in4, uint16(i))
+		mustLeave(t, n, one)
+		mustLeave(t, n, two)
+		// Later parts alone pile up.
+		_, lone := parts(in4, uint16(i+10000))
+		leaves(n, lone)
+	}
+	mustLeave(t, n, b2)
+	if len(n.frags) != fragsPerInner+1 || len(n.held) != heldPerSender {
+		t.Errorf("%d packets in parts remembered, %d parts wait", len(n.frags), len(n.held))
+	}
+	now := time.Now().Add(time.Minute)
+	n.sweep(now)
+	if len(n.frags)+len(n.fragsOf)+len(n.held) != 0 {
+		t.Errorf("not forgotten: %d %d %d", len(n.frags), len(n.fragsOf), len(n.held))
+	}
+}
+
+func TestCut(t *testing.T) {
+	whole := build(protoUDP, in4, peer4, udp(5000, 53, string(make([]byte, 3000))), false)
+	// Options: a record route (first part only), then a security option
+	// (every part).
+	opts := []byte{7, 7, 4, 0, 0, 0, 0, 130, 4, 1, 2, 0}
+	whole = append(append(slices.Clone(whole[:20]), opts...), whole[20:]...)
+	whole[0] = 0x48
+	binary.BigEndian.PutUint16(whole[2:], uint16(len(whole)))
+	whole[10], whole[11] = 0, 0
+	binary.BigEndian.PutUint16(whole[10:], ^fold(add(0, whole[:32])))
+	for _, mtu := range []int{576, 1280, 1281} {
+		var data []byte
+		var again [][]byte
+		for _, p := range cut(whole, mtu) {
+			again = append(again, cut(p, 300)...) // a part cut again
+		}
+		for _, parts := range [][][]byte{cut(whole, mtu), again} {
+			data = data[:0]
+			for i, b := range parts {
+				ff := binary.BigEndian.Uint16(b[6:])
+				if len(b) > mtu || fold(add(0, b[:32])) != 0xffff || int(ff&0x1fff)*8 != len(data) || (ff&0x2000 != 0) != (i < len(parts)-1) {
+					t.Fatalf("part %d of %d for %d: %x", i, len(parts), mtu, b[:32])
+				}
+				if want := append(slices.Repeat([]byte{1}, 7), opts[7:]...); i > 0 && !bytes.Equal(b[20:32], want) {
+					t.Fatalf("options of a later part: %x", b[20:32])
+				}
+				data = append(data, b[32:]...)
+			}
+			if !bytes.Equal(data, whole[32:]) {
+				t.Errorf("mtu %d: the data changed", mtu)
+			}
+		}
 	}
 }
 
@@ -446,6 +541,7 @@ func TestNext(t *testing.T) {
 		t.Fatalf("without a session, %d packets stay", len(rest))
 	}
 
+	n.MTU = func(a netip.Addr) int { return 1000 }
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	params := tunnel.Params{Addresses: nets(out4 + "/32"), Routes: nets("1.0.0.0/8"), MTU: 1280}
@@ -485,9 +581,32 @@ func TestNext(t *testing.T) {
 	for q.hopLimit() {
 	}
 	refused(old, 11, 0)
-	big := refused(build(protoUDP, in4, peer4, udp(5000, 53, string(make([]byte, 1300))), false), 3, 4)
+	// Too large: cut without the "don't fragment" bit, refused with it.
+	large := func(src, dst string, l4 []byte, df bool) []byte {
+		b := build(protoUDP, src, dst, l4, false)
+		if df {
+			b[6], b[10], b[11] = 0x40, 0, 0
+			binary.BigEndian.PutUint16(b[10:], ^fold(add(0, b[:20])))
+		}
+		return b
+	}
+	n.Take([][]byte{large(in4, peer4, udp(5000, 53, string(make([]byte, 1300))), false)})
+	one, two := get(t, s.sent), get(t, s.sent)
+	check(t, join(one, two))
+	big := refused(large(in4, peer4, udp(5000, 53, string(make([]byte, 1300))), true), 3, 4)
 	if mtu := binary.BigEndian.Uint16(big.b[26:]); mtu != 1280 {
 		t.Errorf("said MTU %d", mtu)
+	}
+
+	// The same on the way back, where the device takes only 1000 bytes.
+	s.recv <- large(peer4, out4, udp(53, port, string(make([]byte, 1100))), false)
+	one, two = get(t, back), get(t, back)
+	if p := check(t, join(one, two)); p.dst != ip(in4) {
+		t.Errorf("parts to %v", p.dst)
+	}
+	s.recv <- large(peer4, out4, udp(53, port, string(make([]byte, 1100))), true)
+	if p := check(t, get(t, s.sent)); p.src != ip(out4) || p.dst != ip(peer4) || p.b[20] != 3 || p.b[21] != 4 || binary.BigEndian.Uint16(p.b[26:]) != 1000 {
+		t.Errorf("the peer was told %x", p.b)
 	}
 
 	// The next server changes its routes.

@@ -19,6 +19,12 @@ const QueueLen = 2048
 // Serve. While there is no session, the packets that would go on are
 // dropped: they never leave from this server instead.
 type Next struct {
+	// MTU, if set, returns the largest packet the device with this
+	// address can get, or 0 if it is not connected (tunnel.Router.MTU).
+	// Larger ones from the next server are cut or refused, as an
+	// interface would do. Set it before the first Serve.
+	MTU func(netip.Addr) int
+
 	// deliver sends a packet to the device that owns its destination.
 	deliver func(pkt []byte)
 	gateway []netip.Addr
@@ -34,6 +40,8 @@ type link struct {
 	// routes are what the next server carries. Params would copy them
 	// for every packet.
 	routes atomic.Pointer[[]netip.Prefix]
+	// v4 and v6 tell whether this server has such an address there.
+	v4, v6 bool
 	mtu    int
 	q      chan []byte
 	ctx    context.Context
@@ -89,7 +97,7 @@ func (n *Next) pass(l *link, b []byte) {
 	case !l.reaches(p.dst):
 		n.refuse(&p, noRoute, 0)
 		return
-	case len(p.b) > l.mtu:
+	case len(p.b) > l.mtu && !p.mayCut():
 		n.refuse(&p, tooBig, l.mtu)
 		return
 	case !p.hopLimit():
@@ -99,9 +107,28 @@ func (n *Next) pass(l *link, b []byte) {
 	if !n.nat.leave(&p) {
 		return
 	}
+	n.send(l, p.b)
+	for _, b := range p.late {
+		n.send(l, b)
+	}
+}
+
+// send queues a packet that has its address there, in parts if it is too
+// large.
+func (n *Next) send(l *link, b []byte) {
+	if len(b) > l.mtu {
+		for _, part := range cut(b, l.mtu) {
+			n.queue(l, part)
+		}
+		return
+	}
+	n.queue(l, b)
+}
+
+func (n *Next) queue(l *link, b []byte) {
 	buf := n.pool.Get().([]byte)
 	select {
-	case l.q <- buf[:copy(buf, p.b)]:
+	case l.q <- buf[:copy(buf, b)]:
 	default:
 		n.dropped.Add(1)
 		n.pool.Put(buf)
@@ -137,6 +164,9 @@ func (l *link) follow(s tunnel.Session, seen tunnel.Params, told func(tunnel.Par
 
 // reaches reports whether the next server carries packets to dst.
 func (l *link) reaches(dst netip.Addr) bool {
+	if v6 := dst.Unmap().Is6(); v6 && !l.v6 || !v6 && !l.v4 {
+		return false
+	}
 	return longest(*l.routes.Load(), dst.Unmap()) >= 0
 }
 
@@ -155,7 +185,8 @@ func (n *Next) refuse(p *packet, why reason, mtu int) {
 // ends or ctx does. Open connections of the devices go on over the next
 // session if it brings the same tunnel addresses. told, if set, is called
 // with the session's parameters at its start and whenever the server
-// changes them.
+// changes them. It must not wait for the devices: nothing goes on until it
+// returns.
 func (n *Next) Serve(ctx context.Context, s tunnel.Session, told func(tunnel.Params)) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -169,7 +200,7 @@ func (n *Next) Serve(ctx context.Context, s tunnel.Session, told func(tunnel.Par
 		}
 	}
 	n.nat.setOuter(v4, v6)
-	l := &link{mtu: p.MTU, q: make(chan []byte, QueueLen), ctx: ctx}
+	l := &link{v4: v4.IsValid(), v6: v6.IsValid(), mtu: p.MTU, q: make(chan []byte, QueueLen), ctx: ctx}
 	l.routes.Store(&p.Routes)
 	if l.mtu <= 0 {
 		l.mtu = tunnel.DefaultMTU
@@ -229,11 +260,42 @@ func (d *linkDevice) ReadBatch(bufs [][]byte, sizes []int) (int, error) {
 // Write takes a packet from the next server.
 func (d *linkDevice) Write(b []byte) (int, error) {
 	if p, ok := parse(b, false); ok && d.n.nat.enter(&p) {
-		if p.hopLimit() {
-			d.n.deliver(p.b)
+		d.n.arrive(d.l, p)
+		for _, b := range p.late {
+			if p, ok := parse(b, false); ok {
+				d.n.arrive(d.l, p)
+			}
 		}
 	}
 	return len(b), nil
+}
+
+// arrive takes a packet from the next server that has the device's address
+// again.
+func (n *Next) arrive(l *link, p packet) {
+	if !p.hopLimit() {
+		return
+	}
+	mtu := 0
+	if n.MTU != nil {
+		mtu = n.MTU(p.dst)
+	}
+	switch {
+	case mtu <= 0 || len(p.b) <= mtu:
+		n.deliver(p.b)
+	case p.mayCut():
+		for _, part := range cut(p.b, mtu) {
+			n.deliver(part)
+		}
+	default:
+		// In the device's name, so that it leaves like an error from
+		// the device, with this server's address there.
+		if m := p.refuse(p.dst, tooBig, mtu); m != nil {
+			if e, ok := parse(m, false); ok && n.nat.leave(&e) {
+				n.send(l, e.b)
+			}
+		}
+	}
 }
 
 func (d *linkDevice) WriteBatch(pkts [][]byte) error {

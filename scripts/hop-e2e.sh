@@ -187,6 +187,7 @@ echo "   nothing left anywhere else, and the chain came back"
 echo "== A starts again while B is down"
 stop $BPID
 stop $APID
+rm a-client.state.json # as if the next server were new
 start a $A server a.json; APID=$PID
 i=0
 until [ "$(grep -c "tunnel up" dev.log)" -ge 2 ]; do i=$((i + 1)); [ $i -lt 400 ] || fail "the device did not reconnect"; sleep 0.1; done

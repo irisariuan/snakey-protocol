@@ -3,6 +3,7 @@ package hop
 import (
 	"encoding/binary"
 	"net/netip"
+	"slices"
 )
 
 // IP protocol numbers.
@@ -23,6 +24,9 @@ type packet struct {
 	frag     bool   // one part of a packet sent in parts
 	first    bool   // the part with the transport header (true if !frag)
 	id       uint32 // identification, if frag
+	// late are the parts of the same packet that came before this one
+	// (nat.leave, nat.enter).
+	late [][]byte
 }
 
 // parse reads an IP packet. With part, b may end before the packet does,
@@ -278,6 +282,61 @@ func (p *packet) hopLimit() bool {
 	p.b[8]--
 	adjust(p.b[10:12], old[:], p.b[8:10])
 	return true
+}
+
+// mayCut reports whether a packet that is too large may be sent on in
+// parts: IPv4 without the "don't fragment" bit.
+func (p *packet) mayCut() bool { return !p.v6 && p.b[6]&0x40 == 0 }
+
+// cut splits an IPv4 packet into parts of at most mtu bytes (RFC 791,
+// section 3.2). The packet may be a part itself.
+func cut(b []byte, mtu int) (parts [][]byte) {
+	ihl := int(b[0]&15) * 4
+	step := (mtu - ihl) &^ 7
+	if step <= 0 {
+		return nil
+	}
+	ff := binary.BigEndian.Uint16(b[6:])
+	head := slices.Clone(b[:ihl])
+	for at := ihl; at < len(b); at += step {
+		end := min(at+step, len(b))
+		p := append(slices.Clone(head), b[at:end]...)
+		binary.BigEndian.PutUint16(p[2:], uint16(len(p)))
+		f := ff + uint16((at-ihl)/8)
+		if end < len(b) {
+			f |= 0x2000 // more parts follow
+		}
+		binary.BigEndian.PutUint16(p[6:], f)
+		p[10], p[11] = 0, 0
+		binary.BigEndian.PutUint16(p[10:], ^fold(add(0, p[:ihl])))
+		parts = append(parts, p)
+		if at == ihl {
+			firstOnly(head[20:])
+		}
+	}
+	return parts
+}
+
+// firstOnly turns the options that only the first part carries into
+// padding (1, no operation).
+func firstOnly(opts []byte) {
+	for len(opts) > 0 {
+		n := 1
+		if opts[0] > 1 {
+			if len(opts) < 2 || opts[1] < 2 || int(opts[1]) > len(opts) {
+				return
+			}
+			n = int(opts[1])
+		} else if opts[0] == 0 {
+			return
+		}
+		if opts[0]&0x80 == 0 {
+			for i := range n {
+				opts[i] = 1
+			}
+		}
+		opts = opts[n:]
+	}
 }
 
 // reason is why a packet is not passed on.

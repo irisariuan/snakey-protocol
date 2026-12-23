@@ -277,6 +277,7 @@ func server(args []string) error {
 		if live.next, err = newNextHop(&c, dir, router.Deliver, log); err != nil {
 			return err
 		}
+		live.next.next.MTU = router.MTU
 		router.Onward = live.next.next.Take
 	}
 	book, err := c.passBook(now)
@@ -295,7 +296,12 @@ func server(args []string) error {
 			if p, ok := live.lookup(d); ok {
 				return p, true
 			}
-			return book.Params(d)
+			p, ok := book.Params(d)
+			if ok && live.next != nil {
+				// A pass has what was known when it was issued.
+				p = live.next.params(p)
+			}
+			return p, ok
 		},
 		Invite:   live.invite,
 		Gateways: gateways,

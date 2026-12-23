@@ -128,7 +128,10 @@ func (l *liveServer) reload() error {
 	l.cur.Store(st)
 	if l.next != nil {
 		// Its routes; the next server itself only changes at a restart.
-		l.next.next.SetRule(hop.Rule{Own: c.hopRule().Own, Routes: l.next.next.Rule().Routes})
+		// So do the server's own addresses.
+		rc := c
+		rc.Addresses = l.next.addresses
+		l.next.next.SetRule(hop.Rule{Own: rc.hopRule().Own, Routes: l.next.next.Rule().Routes})
 	}
 	up, cut := l.ep.Refresh()
 	l.log.Info("reloaded", "devices", len(c.Devices), "updated", up, "reconnecting", cut)

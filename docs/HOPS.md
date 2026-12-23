@@ -37,15 +37,18 @@ In `server.json` it is
   everything goes on, except A's tunnel network and the networks in A's own
   `routes`. A default route in A's `routes` does not count for that. With
   `routes`, the more specific network wins, and A's own one if they are equal.
-- Devices are told the next server's routes in addition to A's, and its DNS
-  servers if A names none.
+- Devices are told to send what goes on into the tunnel, in addition to A's own
+  routes: `routes`, or everything. That does not depend on what the next server
+  carries. What it does not carry is refused, and A's log says so. If B carries
+  only a few networks, name them in `routes`, and devices keep the rest on
+  their own network.
+- Devices get the next server's DNS servers if A names none.
 - A change of `next` needs a restart of the server.
 
 ## What to expect
 
 - **Next server down.** What belongs there is dropped. It does not leave from
-  A, and devices keep the routes (also after A restarts:
-  `next/client.state.json`), so it does not leave beside the tunnel either.
+  A, and devices keep the routes, so it does not leave beside the tunnel either.
   Open connections go on when the next server is back, as long as A gets the
   same tunnel address there.
 - **Who can read what.** Each `══▶` is encrypted on its own. A and B decrypt
@@ -56,7 +59,7 @@ In `server.json` it is
   and IPv6. Other protocols are dropped. IPv6 needs an IPv6 address for the
   device at A and for A at B; without one it is refused, not sent elsewhere.
 - **Connections from outside to a device** do not work through a next server.
-- **Limits.** 65536 flows, 16384 for one device.
+- **Limits.** 131072 flows, 8192 for one tunnel address of a device.
 
 ## How it works
 

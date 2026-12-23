@@ -115,7 +115,9 @@ stop earlier.
   itself; with `routes`, its IPv6 stays on its own network.
 - **The next server's own tunnel address** takes only DNS and ping from A's
   devices. To B they all are A, so any other service of B there would give them
-  A's rights, for example to passes.
+  A's rights, for example to passes. A server that is too old to say its
+  address gets no connections to port 7444 at any private address instead, so
+  if it has another `pass_port`, update it.
 - **Connections from outside to a device** do not work through a next server.
 - **Limits.** 131072 flows, 8192 for one tunnel address of a device.
 

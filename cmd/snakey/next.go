@@ -168,11 +168,7 @@ var everything = []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0), ne
 func (h *nextHop) told(p tunnel.Params) {
 	h.r.takeInvite(p.Invite)
 	gates := pass.Gateways(p)
-	if len(p.Gateways) > 0 {
-		h.next.SetServers(p.Gateways)
-	} else {
-		h.next.SetServers(gates) // an older server: a guess
-	}
+	h.next.SetServers(p.Gateways, pass.DefaultPort)
 	st := clientState{Addresses: p.Addresses, Routes: p.Routes, MTU: p.MTU, DNS: p.DNS, Servers: h.r.dialer.Known()}
 	h.mu.Lock()
 	h.gate = netip.Addr{}
@@ -320,14 +316,16 @@ func (h *nextHop) once(ctx context.Context) error {
 	}
 	// Connections of an earlier session would wait for their timeout.
 	h.http.CloseIdleConnections()
-	h.up.Store(true)
 	defer h.up.Store(false)
 	defer func() {
 		h.mu.Lock()
 		h.turn++
 		h.mu.Unlock()
 	}()
-	return h.next.Serve(ctx, s, h.told)
+	return h.next.Serve(ctx, s, func(p tunnel.Params) {
+		h.told(p)
+		h.up.Store(true)
+	})
 }
 
 const nextUsage = `usage: snakey next [command] [-dir DIR]

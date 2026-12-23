@@ -40,7 +40,7 @@ type Next struct {
 	dropped atomic.Uint64
 	carries atomic.Pointer[func(netip.Addr) bool]
 	inner   atomic.Pointer[inner]
-	servers atomic.Pointer[[]netip.Addr]
+	servers atomic.Pointer[servers]
 }
 
 // link is one session with the next server.
@@ -77,13 +77,36 @@ func (n *Next) Rule() Rule { return *n.rule.Load() }
 // tells its devices apart by their address: a service of it, like the one
 // for passes, would give any device what only this server may have. Set it
 // from told in Serve, at the latest.
-func (n *Next) SetServers(a []netip.Addr) { n.servers.Store(&a) }
+//
+// An older server does not say them. Then passes, the port its pass service
+// likely has, is closed at every private address instead.
+func (n *Next) SetServers(a []netip.Addr, passes int) {
+	n.servers.Store(&servers{addrs: slices.Clone(a), passes: uint16(passes)})
+}
+
+type servers struct {
+	addrs  []netip.Addr
+	passes uint16 // used when addrs is empty
+}
+
+var cgnat = netip.MustParsePrefix("100.64.0.0/10")
 
 // closed reports whether a device's packet is for a service of the next
 // server that is not for devices.
 func (n *Next) closed(p *packet) bool {
 	s := n.servers.Load()
-	if s == nil || !slices.Contains(*s, p.dst.Unmap()) {
+	if s == nil {
+		return false
+	}
+	dst := p.dst.Unmap()
+	if len(s.addrs) == 0 {
+		if p.proto != protoTCP || !p.first || !dst.IsPrivate() && !cgnat.Contains(dst) {
+			return false
+		}
+		_, port, ok := p.ports()
+		return !ok || port == s.passes
+	}
+	if !slices.Contains(s.addrs, dst) {
 		return false
 	}
 	if p.proto == protoICMP || p.proto == protoICMPv6 || !p.first {
@@ -191,10 +214,10 @@ func (l *link) follow(s tunnel.Session, seen tunnel.Params, told func(tunnel.Par
 			changed = w.Changed()
 		}
 		if p := s.Params(); !tunnel.Equal(p, seen) {
-			l.routes.Store(&p.Routes)
 			if seen = p; told != nil {
 				told(p)
 			}
+			l.routes.Store(&p.Routes) // after told, which may close some of it
 		}
 		select {
 		case <-l.ctx.Done():

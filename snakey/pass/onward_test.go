@@ -303,7 +303,7 @@ func TestPath(t *testing.T) {
 	c.may[2] = false
 	path, err := c.client().Path(t.Context(), MaxHops)
 	want := []PathHop{{Name: "a", Kind: "server", Asker: "dev", Passes: true}, {Name: "b", Kind: "server", Asker: "a", Passes: true}, {Name: "c", Kind: "server", Asker: "b", End: WhyLast}}
-	if err != nil || !slices.Equal(path, want) || Reach(path) != 2 {
+	if err != nil || !slices.Equal(path, want) || Reach(path) != 1 {
 		t.Errorf("%v %+v, reach %d", err, path, Reach(path))
 	}
 	if path, _ := c.client().Path(t.Context(), 1); len(path) != 2 || path[1].End != WhyFar {
@@ -319,5 +319,30 @@ func TestPath(t *testing.T) {
 	c.links[0].from = "10.99.0.77"
 	if _, err := c.client().Path(t.Context(), MaxHops); err == nil {
 		t.Error("answered a stranger")
+	}
+}
+
+// Reach says what a pass request really gets.
+func TestReach(t *testing.T) {
+	for n := range 8 {
+		c := newChain()
+		for i := range c.may {
+			c.may[i] = n>>i&1 == 1
+		}
+		path, err := c.client().Path(t.Context(), MaxHops)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := 0
+		if is, err := c.client().Issue(t.Context(), Request{Name: "phone", Pin: pinN(10), Hops: MaxHops, NotHere: true}); err == nil {
+			tok, err := ParseToken(is.Token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = len(tok.Through)
+		}
+		if Reach(path) != got {
+			t.Errorf("may %v: a pass skips %d servers, Reach says %d", c.may, got, Reach(path))
+		}
 	}
 }

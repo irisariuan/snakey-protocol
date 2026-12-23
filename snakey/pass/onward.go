@@ -130,22 +130,24 @@ type PathHop struct {
 	Name string `json:"name,omitempty"`
 	Kind string `json:"kind,omitempty"`
 	// Asker is what this server calls the device or server before it, and
-	// Passes whether that one may get passes here: without, it cannot go
-	// straight to any server after this one.
+	// Passes whether that one may get passes here: without, nobody can go
+	// straight to this server or, past it, to one after it.
 	Asker  string `json:"asker,omitempty"`
 	Passes bool   `json:"passes"`
 	// End is why the list ends here, on its last entry.
 	End Why `json:"end,omitempty"`
 }
 
-// Reach returns how many servers from the start of path a device can skip
-// at most: the direct session is with path[Reach(path)]. 0: none.
+// Reach returns which server of path a device's direct session can be with
+// at most, by its place there: it skips that many servers. Each server on
+// the way there and that one itself must give passes to the one before it.
+// 0: no server can be skipped.
 func Reach(path []PathHop) int {
 	n := 0
-	for n < len(path)-1 && path[n].Passes {
+	for n < len(path) && path[n].Passes {
 		n++
 	}
-	return n
+	return max(n-1, 0)
 }
 
 // clean makes a server's words fit to show: one short line without control

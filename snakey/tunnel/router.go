@@ -23,6 +23,12 @@ const QueueLen = 512
 // A packet from a session is accepted only if its source address belongs to
 // that session, so one device cannot send as another.
 type Router struct {
+	// Onward, if set, is given each batch of packets from a session
+	// before they go to the device. It keeps those it sends elsewhere
+	// (package hop: to a next server) and returns the others; it may
+	// reuse the slice. Set it before the first Serve.
+	Onward func(pkts [][]byte) [][]byte
+
 	dev Device
 	log *slog.Logger
 
@@ -95,6 +101,7 @@ func (r *Router) Serve(s Session) error {
 		}
 	}
 	buf := make([]byte, MaxMTU+64)
+	one := make([][]byte, 1)
 	for {
 		n, err := s.ReadPacket(buf)
 		if err != nil {
@@ -103,6 +110,12 @@ func (r *Router) Serve(s Session) error {
 		src, _, ok := Addrs(buf[:n])
 		if !ok || !owns(addrs, src) {
 			continue
+		}
+		if r.Onward != nil {
+			one[0] = buf[:n]
+			if len(r.Onward(one)) == 0 {
+				continue
+			}
 		}
 		if _, err := r.dev.Write(buf[:n]); err != nil {
 			return fmt.Errorf("tunnel: device write: %w", err)
@@ -126,6 +139,9 @@ func (r *Router) serveBatches(s BatchSession, dev BatchDevice, addrs []netip.Pre
 			if src, _, ok := Addrs(p); ok && owns(addrs, src) {
 				out = append(out, p)
 			}
+		}
+		if r.Onward != nil && len(out) > 0 {
+			out = r.Onward(out)
 		}
 		if len(out) == 0 {
 			continue
@@ -158,24 +174,41 @@ func (r *Router) Run() error {
 			r.bufs.Put(buf)
 			return fmt.Errorf("tunnel: device read: %w", err)
 		}
-		_, dst, ok := Addrs(buf[:n])
-		if !ok {
-			r.bufs.Put(buf)
-			continue
-		}
-		r.mu.RLock()
-		qs := r.sessions[dst.Unmap()]
-		r.mu.RUnlock()
-		if qs == nil || n > mtuOf(qs.s) {
-			r.bufs.Put(buf)
-			continue
-		}
-		select {
-		case qs.q <- buf[:n]:
-		default:
-			r.dropped.Add(1)
-			r.bufs.Put(buf)
-		}
+		r.queue(buf, n)
+	}
+}
+
+// Deliver queues a copy of a packet for the session that owns its
+// destination, as Run does with packets from the device.
+func (r *Router) Deliver(pkt []byte) {
+	buf := r.bufs.Get().([]byte)
+	if len(pkt) > len(buf) {
+		r.bufs.Put(buf)
+		return
+	}
+	r.queue(buf, copy(buf, pkt))
+}
+
+// queue gives the packet in the first n bytes of buf, a buffer of the
+// pool, to the session that owns its destination, or drops it.
+func (r *Router) queue(buf []byte, n int) {
+	_, dst, ok := Addrs(buf[:n])
+	if !ok {
+		r.bufs.Put(buf)
+		return
+	}
+	r.mu.RLock()
+	qs := r.sessions[dst.Unmap()]
+	r.mu.RUnlock()
+	if qs == nil || n > mtuOf(qs.s) {
+		r.bufs.Put(buf)
+		return
+	}
+	select {
+	case qs.q <- buf[:n]:
+	default:
+		r.dropped.Add(1)
+		r.bufs.Put(buf)
 	}
 }
 

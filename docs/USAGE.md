@@ -320,6 +320,9 @@ sysctl -w net.ipv4.ip_forward=1
 iptables -t nat -A POSTROUTING -s 10.99.0.0/24 -j MASQUERADE
 ```
 
+To send devices' traffic on through another snakey server instead, see
+[HOPS.md](HOPS.md); this server then needs neither line.
+
 ### The two ways to offer the WebSocket path
 
 **Behind a CDN or a Cloudflare Tunnel** (hides the server's address). Keep

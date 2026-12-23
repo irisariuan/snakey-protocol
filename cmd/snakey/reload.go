@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
+	"github.com/irisariuan/snakey-protocol/snakey/hop"
 	"github.com/irisariuan/snakey-protocol/snakey/mamba"
 	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
 )
@@ -29,6 +30,7 @@ type liveServer struct {
 	base  string
 	allow *auth.AllowList
 	ep    *tunnel.Endpoint
+	next  *nextHop // nil: traffic is not passed on
 	log   *slog.Logger
 }
 
@@ -79,7 +81,13 @@ func inviteOf(c *serverConfig, dir string) string {
 func (l *liveServer) state() *serverState { return l.cur.Load() }
 
 // lookup answers for the fixed devices of the current state.
-func (l *liveServer) lookup(d auth.Device) (tunnel.Params, bool) { return l.state().lookup(d) }
+func (l *liveServer) lookup(d auth.Device) (tunnel.Params, bool) {
+	p, ok := l.state().lookup(d)
+	if ok && l.next != nil {
+		p = l.next.params(p)
+	}
+	return p, ok
+}
 
 // mambaDevice finds a fixed device by its Mamba key.
 func (l *liveServer) mambaDevice(pub mamba.Key) (auth.Device, bool) {
@@ -118,6 +126,10 @@ func (l *liveServer) reload() error {
 		return err
 	}
 	l.cur.Store(st)
+	if l.next != nil {
+		// Its routes; the next server itself only changes at a restart.
+		l.next.next.SetRule(hop.Rule{Own: c.hopRule().Own, Routes: l.next.next.Rule().Routes})
+	}
 	up, cut := l.ep.Refresh()
 	l.log.Info("reloaded", "devices", len(c.Devices), "updated", up, "reconnecting", cut)
 	return nil

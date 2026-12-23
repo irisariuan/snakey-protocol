@@ -177,6 +177,9 @@ type serverConfig struct {
 	// the session).
 	PassGrace int `json:"pass_grace,omitempty"`
 
+	// Next is the server this one passes its devices' traffic on to.
+	Next *nextConfig `json:"next,omitempty"`
+
 	Devices []deviceConfig `json:"devices"`
 }
 

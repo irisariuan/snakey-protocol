@@ -145,6 +145,11 @@ func TestOnward(t *testing.T) {
 	if _, err := other.Issue(ctx, req); err == nil {
 		t.Error("another device replaced it")
 	}
+	odd := req
+	odd.Pin, odd.MambaKey = pinN(11), odd.MambaKey+"\n"
+	if _, err := other.Issue(ctx, odd); err == nil {
+		t.Error("another device took its Mamba key")
+	}
 	// A missed round is no end, a missed lease is.
 	c.links[2].cut = true
 	c.now = c.now.Add(time.Minute)
@@ -229,11 +234,31 @@ func TestOnwardRefused(t *testing.T) {
 	} else if tok, err := ParseToken(is.Token); err != nil || tok.WSURL != "wss://b" || len(tok.Through) != 1 {
 		t.Errorf("%v %+v", err, tok)
 	}
-	// The way changes: the pass there ends.
+	// What a serves itself changes: the token is out of date.
 	is, _ := c.client().Issue(ctx, req)
+	before := c.s[0].Next
+	c.s[0].Next = func(d auth.Device) (*Onward, error) {
+		o, err := before(d)
+		o.Rule.Own = append(o.Rule.Own, netip.MustParsePrefix("172.20.0.0/16"))
+		return o, err
+	}
+	if ids, _ := c.client().Renew(ctx, []string{is.ID}); len(ids) != 0 {
+		t.Error("a pass goes on with a token that is out of date")
+	}
+	c.s[0].Next = before
+	// The way changes: the pass there ends.
+	is, _ = c.client().Issue(ctx, req)
 	c.why[0] = WhyLast
 	if ids, _ := c.client().Renew(ctx, []string{is.ID}); len(ids) != 0 {
 		t.Error("the pass outlives the way it is for")
+	}
+}
+
+func TestPathNamesAreClean(t *testing.T) {
+	c := newChain()
+	c.s[2].Name = "c\x1b[2J\n" + string(make([]byte, 100))
+	if path, err := c.client().Path(t.Context(), MaxHops); err != nil || path[2].Name != "c[2J" {
+		t.Errorf("%v %+v", err, path)
 	}
 }
 

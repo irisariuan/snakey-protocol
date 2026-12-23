@@ -33,11 +33,11 @@ func (n *Next) TakeNew(pkts [][]byte) [][]byte {
 	rest := pkts[:0]
 	for _, b := range pkts {
 		if p, ok := parse(b, false); ok {
-			carried := false
-			if c := n.carries.Load(); l != nil && c != nil {
-				carried = p.dst.IsGlobalUnicast() && l.reaches(p.dst) && (*c)(p.dst)
+			fresh := func() bool {
+				c := n.carries.Load()
+				return l != nil && c != nil && p.dst.IsGlobalUnicast() && l.reaches(p.dst) && (*c)(p.dst)
 			}
-			if n.nat.takes(&p, carried) {
+			if n.nat.takes(&p, fresh) {
 				if l != nil {
 					n.pass(l, b)
 				}
@@ -50,8 +50,8 @@ func (n *Next) TakeNew(pkts [][]byte) [][]byte {
 }
 
 // takes reports whether a packet belongs to a flow of this NAT, or begins
-// one, which it may only if fresh.
-func (n *nat) takes(p *packet, fresh bool) bool {
+// one, which it may only if fresh says so.
+func (n *nat) takes(p *packet, fresh func() bool) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	now := n.now()
@@ -77,7 +77,7 @@ func (n *nat) takes(p *packet, fresh bool) bool {
 	}
 	if p.proto == protoTCP {
 		const syn, ack = 2, 0x10
-		return fresh && p.b[p.l4+13]&(syn|ack) == syn
+		return p.b[p.l4+13]&(syn|ack) == syn && fresh()
 	}
 	if p.echo() == echoReply {
 		return false
@@ -88,7 +88,7 @@ func (n *nat) takes(p *packet, fresh bool) bool {
 		n.stay[k] = now
 		return false
 	}
-	if fresh {
+	if fresh() {
 		delete(n.stay, k)
 		return true
 	}

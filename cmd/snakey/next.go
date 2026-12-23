@@ -167,8 +167,18 @@ var everything = []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0), ne
 // told takes what the next server says about the session.
 func (h *nextHop) told(p tunnel.Params) {
 	h.r.takeInvite(p.Invite)
+	gates := pass.Gateways(p)
+	if len(p.Gateways) > 0 {
+		h.next.SetServers(p.Gateways)
+	} else {
+		h.next.SetServers(gates) // an older server: a guess
+	}
 	st := clientState{Addresses: p.Addresses, Routes: p.Routes, MTU: p.MTU, DNS: p.DNS, Servers: h.r.dialer.Known()}
 	h.mu.Lock()
+	h.gate = netip.Addr{}
+	if len(gates) > 0 {
+		h.gate = gates[0]
+	}
 	h.turn++
 	if turn := h.turn; len(st.DNS) == 0 && len(h.known.DNS) > 0 {
 		st.DNS = h.known.DNS
@@ -308,12 +318,6 @@ func (h *nextHop) once(ctx context.Context) error {
 	if r, ok := h.uncarried(p); ok {
 		h.log.Warn("the next server does not carry everything that is passed on to it; the rest is refused. To leave it with the devices, name the networks with snakey next set -routes", "network", r)
 	}
-	h.mu.Lock()
-	h.gate = netip.Addr{}
-	if g := pass.Gateways(p); len(g) > 0 {
-		h.gate = g[0]
-	}
-	h.mu.Unlock()
 	// Connections of an earlier session would wait for their timeout.
 	h.http.CloseIdleConnections()
 	h.up.Store(true)

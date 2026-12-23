@@ -84,6 +84,7 @@ func newFastHop(r *clientRunner, s tunnel.Session, p tunnel.Params, view tunnel.
 	}
 	f := &fastHop{r: r, log: r.log.With("fast_hop", true), main: s,
 		next: hop.NewNext(hop.Rule{}, from, func(b []byte) { view.Write(b) })}
+	f.next.DeliverBatch = func(pkts [][]byte) { bd.WriteBatch(pkts) }
 	f.next.MTU = func(netip.Addr) int { return p.MTU }
 	return f, &hop.TakingDevice{BatchDevice: bd, Next: f.next}
 }
@@ -161,22 +162,29 @@ func (f *fastHop) once(ctx context.Context) (up bool, err error) {
 		return false, err
 	}
 	cc := clientFromToken(t, "", "", k.mamba.String())
-	cc.Passthrough = f.r.cfg.Passthrough
+	f.r.mu.Lock() // a new invite changes cfg
+	cc.Passthrough, cc.Shape = f.r.cfg.Passthrough, f.r.cfg.Shape
+	f.r.mu.Unlock()
 	targets, err := cc.targets(f.r.mtu)
 	if err != nil {
 		return false, err
 	}
-	dialer := &tunnel.Dialer{Identity: k.id, ServerPin: t.ServerPin, Shape: f.r.cfg.Shape.policy(), Log: f.log, Protect: f.r.protect}
+	dialer := &tunnel.Dialer{Identity: k.id, ServerPin: t.ServerPin, Shape: cc.Shape.policy(), Log: f.log, Protect: f.protect}
 	// The direct server's address goes back into the tunnel afterwards.
 	defer f.r.dropPins(f.main.Underlay())
 	defer f.next.Forget()
+	defer func() {
+		if up {
+			f.hops = pass.MaxHops
+		}
+	}()
 	f.next.Direct(t.Carries)
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	go f.renew(ctx, cancel, c, is)
 	// A session that ends can come back with the same pass for a while.
-	grace := time.Duration(t.Grace)*time.Second - 5*time.Second
+	grace := time.Duration(min(t.Grace, 300))*time.Second - 5*time.Second
 	for lost := time.Now(); ; {
 		s, derr := transport.Dial(ctx, targets, dialer, 0)
 		if derr == nil {
@@ -200,7 +208,6 @@ func (f *fastHop) once(ctx context.Context) (up bool, err error) {
 			return false, fmt.Errorf("the server %d further on cannot be reached from here: %w", len(t.Through), err)
 		}
 		if time.Since(lost) > grace {
-			f.hops = pass.MaxHops
 			return true, err
 		}
 		select {
@@ -210,9 +217,20 @@ func (f *fastHop) once(ctx context.Context) (up bool, err error) {
 	}
 }
 
+// protect keeps the direct server's address outside the tunnel, as the
+// ordinary server's. It comes from a server further on, so it may not be
+// one that this device needs in the tunnel or that is no server's.
+func (f *fastHop) protect(a netip.Addr) error {
+	if a = a.Unmap(); !a.IsGlobalUnicast() || f.r.usedForDNS(a) || slices.Contains(f.main.Params().DNS, a) {
+		return fmt.Errorf("%s cannot be a server's address", a)
+	}
+	return f.r.protect(a)
+}
+
 // renew keeps the pass alive.
 func (f *fastHop) renew(ctx context.Context, cancel context.CancelCauseFunc, c *pass.Client, is pass.Issued) {
-	lease := time.Duration(cmp.Or(is.LeaseSeconds, int(pass.DefaultLease/time.Second))) * time.Second
+	// The number comes from a server further on.
+	lease := time.Duration(min(max(is.LeaseSeconds, 30), 600)) * time.Second
 	t := time.NewTicker(lease / 5)
 	defer t.Stop()
 	heard := time.Now()

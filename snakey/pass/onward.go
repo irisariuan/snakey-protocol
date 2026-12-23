@@ -5,11 +5,15 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/irisariuan/snakey-protocol/snakey/auth"
 	"github.com/irisariuan/snakey-protocol/snakey/hop"
+	"github.com/irisariuan/snakey-protocol/snakey/mamba"
 )
 
 // MaxHops is how many servers further on a request can go.
@@ -68,8 +72,9 @@ type Onward struct {
 type onwardPass struct {
 	issuer string
 	pin    string
-	mamba  string
+	mamba  mamba.Key
 	way    string
+	rule   hop.Rule // as the guest was told
 	client *Client
 	// renewed is when the server it is for last confirmed it.
 	renewed time.Time
@@ -134,6 +139,25 @@ func Reach(path []PathHop) int {
 	return n
 }
 
+// clean makes a server's words fit to show: one short line without control
+// characters.
+func (h PathHop) clean() PathHop {
+	line := func(s string) string {
+		s = strings.Map(func(r rune) rune {
+			if !unicode.IsPrint(r) {
+				return -1
+			}
+			return r
+		}, s)
+		if r := []rune(s); len(r) > 64 {
+			s = string(r[:64])
+		}
+		return s
+	}
+	h.Name, h.Kind, h.Asker, h.End = line(h.Name), line(h.Kind), line(h.Asker), Why(line(string(h.End)))
+	return h
+}
+
 type pathBody struct {
 	Hops int `json:"hops"`
 }
@@ -146,7 +170,6 @@ type pathAnswer struct {
 // for it, and the answer is the same.
 type pathSeen struct {
 	mu   sync.Mutex
-	hops int
 	at   time.Time
 	path []PathHop
 	end  Why
@@ -201,12 +224,20 @@ func (s *Service) issueOnward(ctx context.Context, dev auth.Device, req Request)
 	if !auth.ValidPin(req.Pin) {
 		return Issued{}, WhyRefused // the book says what is wrong
 	}
+	var mk mamba.Key
+	if req.MambaKey != "" {
+		k, err := mamba.ParseKey(req.MambaKey)
+		if err != nil {
+			return Issued{}, WhyRefused
+		}
+		mk, req.MambaKey = k, k.String()
+	}
 	hops := min(req.Hops, MaxHops)
 	o, why := s.way(dev)
 	if why != "" {
 		return Issued{}, why
 	}
-	if why := s.mayPass(dev, req); why != "" {
+	if why := s.mayPass(dev, req.Pin, mk); why != "" {
 		return Issued{}, why
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeFor(hops))
@@ -217,6 +248,9 @@ func (s *Service) issueOnward(ctx context.Context, dev auth.Device, req Request)
 	if err != nil {
 		return Issued{}, whyOf(err)
 	}
+	// These come from servers further on.
+	is.LeaseSeconds = min(max(is.LeaseSeconds, 30), 600)
+	is.GraceSeconds = min(max(is.GraceSeconds, 0), 300)
 	t := o.Token
 	if is.Token != "" {
 		if t, err = ParseToken(is.Token); err != nil {
@@ -224,12 +258,12 @@ func (s *Service) issueOnward(ctx context.Context, dev auth.Device, req Request)
 			return Issued{}, WhyUnknown
 		}
 	} else {
-		t.UseBy, t.Grace = is.UseBy.Unix(), is.GraceSeconds
+		t.UseBy = is.UseBy.Unix()
 		if req.MambaKey == "" {
 			t.MambaAddr, t.CobraAddr, t.MambaKey = "", "", ""
 		}
 	}
-	t.ID = is.ID
+	t.ID, t.Grace = is.ID, is.GraceSeconds
 	t.Through = append([]hop.Rule{o.Rule}, t.Through...)
 	is.Token = t.String()
 	if _, err := ParseToken(is.Token); err != nil || len(is.ID) < 16 {
@@ -237,12 +271,12 @@ func (s *Service) issueOnward(ctx context.Context, dev auth.Device, req Request)
 		s.giveBack(o.Client, is.ID)
 		return Issued{}, WhyUnknown
 	}
-	s.keep(dev, req, o, is.ID)
+	s.keep(dev, req.Pin, mk, o, is.ID)
 	return is, ""
 }
 
 // mayPass is what Book.Issue checks, for passes that go on.
-func (s *Service) mayPass(dev auth.Device, req Request) Why {
+func (s *Service) mayPass(dev auth.Device, pin string, mk mamba.Key) Why {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n, now := 0, s.Book.cfg.Now()
@@ -251,10 +285,10 @@ func (s *Service) mayPass(dev auth.Device, req Request) Why {
 		case now.Sub(p.renewed) > s.Book.Lease():
 			delete(s.passes, id)
 		case p.issuer == dev.Name:
-			if p.pin != req.Pin {
+			if p.pin != pin {
 				n++
 			}
-		case p.pin == req.Pin || p.mamba != "" && p.mamba == req.MambaKey:
+		case p.pin == pin || p.mamba != mamba.Key{} && p.mamba == mk:
 			return WhyRefused // another device's guest
 		}
 	}
@@ -266,10 +300,10 @@ func (s *Service) mayPass(dev auth.Device, req Request) Why {
 
 // keep remembers a pass that went on, in place of any other that this
 // guest had.
-func (s *Service) keep(dev auth.Device, req Request, o *Onward, id string) {
+func (s *Service) keep(dev auth.Device, pin string, mk mamba.Key, o *Onward, id string) {
 	s.mu.Lock()
 	for old, p := range s.passes {
-		if p.issuer == dev.Name && p.pin == req.Pin {
+		if p.issuer == dev.Name && p.pin == pin {
 			delete(s.passes, old)
 			if p.way != o.Name {
 				// Its server does not know that it was replaced.
@@ -280,10 +314,10 @@ func (s *Service) keep(dev auth.Device, req Request, o *Onward, id string) {
 	if s.passes == nil {
 		s.passes = map[string]*onwardPass{}
 	}
-	s.passes[id] = &onwardPass{issuer: dev.Name, pin: req.Pin, mamba: req.MambaKey, way: o.Name, client: o.Client, renewed: s.Book.cfg.Now()}
+	s.passes[id] = &onwardPass{issuer: dev.Name, pin: pin, mamba: mk, way: o.Name, rule: o.Rule, client: o.Client, renewed: s.Book.cfg.Now()}
 	s.mu.Unlock()
 	for _, g := range s.Book.List(dev.Name) {
-		if g.Pin != req.Pin {
+		if g.Pin != pin {
 			continue
 		}
 		if g, ok := s.Book.Cancel(dev.Name, g.ID); ok && s.Ended != nil {
@@ -352,6 +386,11 @@ func (s *Service) renewOnward(ctx context.Context, dev auth.Device, ids []string
 			p := s.passes[id]
 			switch {
 			case p == nil:
+			case why == "" && !p.rule.Equal(o.Rule):
+				// What goes past this server changed: the guest needs
+				// a new token.
+				delete(s.passes, id)
+				s.giveBack(b.c, id)
 			case slices.Contains(ok, id):
 				p.renewed = now
 				alive = append(alive, id)
@@ -397,18 +436,20 @@ func (s *Service) pathOnward(ctx context.Context, o *Onward, hops int) ([]PathHo
 	if s.paths == nil {
 		s.paths = map[string]*pathSeen{}
 	}
-	c := s.paths[o.Name]
+	key := o.Name + "\x00" + strconv.Itoa(hops)
+	c := s.paths[key]
 	if c == nil {
 		c = &pathSeen{}
-		s.paths[o.Name] = c
+		s.paths[key] = c
 	}
 	s.mu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.hops == hops && time.Since(c.at) < pathFresh {
+	if time.Since(c.at) < pathFresh {
 		return c.path, c.end
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeFor(hops+1))
+	// Others wait for the answer too, so it does not end with this caller.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeFor(hops+1))
 	defer cancel()
 	path, err := o.Client.Path(ctx, hops)
 	if len(path) > hops+1 {
@@ -418,6 +459,6 @@ func (s *Service) pathOnward(ctx context.Context, o *Onward, hops int) ([]PathHo
 	if err != nil || len(path) == 0 {
 		c.path, c.end = nil, WhyUnknown
 	}
-	c.hops, c.at = hops, time.Now()
+	c.at = time.Now()
 	return c.path, c.end
 }

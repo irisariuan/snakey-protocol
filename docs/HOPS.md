@@ -91,6 +91,13 @@ The device uses fresh keys for each start of the client. A pass is renewed over
 the chain, so when A or B goes away the direct session ends after about two
 minutes, or at once if the device's own session with A ends.
 
+The direct server's address goes past the tunnel for everything on the device,
+as the ordinary server's does, while the session is up or being tried. That
+address comes from B or C, so use fast hop only with servers you trust that far.
+After it had to stop at B, the client tries C again when that session ends. One
+server gives another at most 32 passes, so with more devices than that some
+stop earlier.
+
 ## What to expect
 
 - **Next server down.** What belongs there is dropped. It does not leave from
@@ -106,6 +113,9 @@ minutes, or at once if the device's own session with A ends.
   device at A and for A at B. If A has none at B, it is refused. If the device
   has none at A, a client that sends everything into the tunnel blocks IPv6
   itself; with `routes`, its IPv6 stays on its own network.
+- **The next server's own tunnel address** takes only DNS and ping from A's
+  devices. To B they all are A, so any other service of B there would give them
+  A's rights, for example to passes.
 - **Connections from outside to a device** do not work through a next server.
 - **Limits.** 131072 flows, 8192 for one tunnel address of a device.
 

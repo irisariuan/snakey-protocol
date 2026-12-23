@@ -399,6 +399,9 @@ func (c *Client) Renew(ctx context.Context, ids []string) ([]string, error) {
 func (c *Client) Path(ctx context.Context, hops int) ([]PathHop, error) {
 	var out pathAnswer
 	err := c.do(ctx, PathPath, pathBody{Hops: hops}, &out)
+	for i, h := range out.Path {
+		out.Path[i] = h.clean()
+	}
 	return out.Path, err
 }
 

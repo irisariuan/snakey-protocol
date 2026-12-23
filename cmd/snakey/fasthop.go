@@ -297,7 +297,6 @@ func pathCmd(args []string) error {
 
 func printPath(w io.Writer, path []pass.PathHop) {
 	reach := pass.Reach(path)
-	off := slices.IndexFunc(path, func(h pass.PathHop) bool { return !h.Passes })
 	fmt.Fprintln(w, "this machine")
 	for i, h := range path {
 		var notes []string
@@ -305,10 +304,12 @@ func printPath(w io.Writer, path []pass.PathHop) {
 		case i < reach:
 			notes = append(notes, "can be skipped")
 		case i == reach && reach > 0:
-			notes = append(notes, "fast hop goes straight here")
-		case i == off && i == 0 && len(path) > 1:
+			notes = append(notes, "fast hop can go straight here")
+		case i == 0 && len(path) > 1 && h.Passes:
+			notes = append(notes, "cannot be skipped")
+		case i == 0 && len(path) > 1:
 			notes = append(notes, fmt.Sprintf("cannot be skipped: passes are off here for %q", h.Asker))
-		case i == off && i > 0:
+		case i > 0 && !h.Passes:
 			notes = append(notes, fmt.Sprintf("cannot be reached straight: passes are off here for %q", h.Asker))
 		}
 		if i == len(path)-1 {
@@ -319,6 +320,7 @@ func printPath(w io.Writer, path []pass.PathHop) {
 				notes = append(notes, "last server")
 			}
 		}
-		fmt.Fprintf(w, "%s└▶ %s %s   %s\n", strings.Repeat("   ", i), cmp.Or(h.Kind, "server"), cmp.Or(h.Name, "?"), strings.Join(notes, "; "))
+		line := fmt.Sprintf("%s└▶ %s %s   %s", strings.Repeat("   ", i), cmp.Or(h.Kind, "server"), cmp.Or(h.Name, "?"), strings.Join(notes, "; "))
+		fmt.Fprintln(w, strings.TrimRight(line, " "))
 	}
 }

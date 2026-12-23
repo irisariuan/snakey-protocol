@@ -76,7 +76,7 @@ C cannot be reached from where the device is, it tries B.
 $ snakey path -config client.json
 this machine
 └▶ server a   can be skipped
-   └▶ server b   fast hop goes straight here
+   └▶ server b   fast hop can go straight here
       └▶ server c   cannot be reached straight: passes are off here for "b"; last server
 ```
 

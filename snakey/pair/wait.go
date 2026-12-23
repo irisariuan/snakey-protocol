@@ -89,13 +89,17 @@ type Waiter struct {
 	hadOlder bool // one older device per wait: each is a guess
 	hidden   int  // devices that saw this server's key and did not show theirs
 	turned   bool // an older device was turned away
+	again    bool // an older device can compare when it connects again
+	// plain are the addresses of devices that enter icons, but not these
+	// (from before the colours): they compare from now on.
+	plain    map[netip.Addr]bool
 	agreed   bool // the person at the server said its icons match
 	olderMsg *Message
 }
 
 // Wait waits on ln for one device until ctx ends, and closes ln.
 func (k *Kind) Wait(ctx context.Context, ln net.Listener, o WaitOptions) *Waiter {
-	w := &Waiter{kind: k, o: o, ln: ln, done: make(chan Result, 1), conns: map[net.Conn]netip.Addr{}}
+	w := &Waiter{kind: k, o: o, ln: ln, done: make(chan Result, 1), conns: map[net.Conn]netip.Addr{}, plain: map[netip.Addr]bool{}}
 	w.ctx, w.cancel = context.WithCancel(ctx)
 	context.AfterFunc(w.ctx, func() { w.end(Result{Err: context.Cause(w.ctx)}, nil) })
 	go w.accept()
@@ -120,6 +124,15 @@ func (w *Waiter) TurnedAway() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.turned
+}
+
+// Again says that an older device came that asks its person for icons of
+// the kind it knows, which this server does not show. It can compare icons
+// once the person connects from it a second time.
+func (w *Waiter) Again() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.again
 }
 
 // Compare passes what the person at the server says about the icons of
@@ -189,7 +202,7 @@ func (w *Waiter) accept() {
 		ra, _ := netip.ParseAddrPort(conn.RemoteAddr().String())
 		ip := ra.Addr().Unmap()
 		if w.add(conn, ip) {
-			go w.serve(conn)
+			go w.serve(conn, ip)
 		} else {
 			conn.Close()
 		}
@@ -238,10 +251,13 @@ func (w *Waiter) drop(conn net.Conn) {
 // may be trying again and again until they are those of someone else's
 // screen. hidden counts these, and after one no older device is taken.
 // Entering icons goes on: it does not depend on those keys.
-func (w *Waiter) serve(conn net.Conn) {
+func (w *Waiter) serve(conn net.Conn, ip netip.Addr) {
 	conn.SetDeadline(time.Now().Add(handshakeTime))
 	shown := false
-	s, err := w.kind.accept(conn, w.o.Code != nil, func() {
+	w.mu.Lock()
+	enter := w.o.Code != nil && !w.plain[ip]
+	w.mu.Unlock()
+	s, err := w.kind.accept(conn, enter, func() {
 		shown = true
 		w.mu.Lock()
 		w.hidden++
@@ -264,6 +280,17 @@ func (w *Waiter) serve(conn net.Conn) {
 	w.mu.Lock()
 	w.hidden--
 	w.mu.Unlock()
+	conn.SetDeadline(time.Now().Add(coloursTime))
+	if err := s.colours(false); err != nil {
+		if errors.Is(err, ErrOlderDevice) {
+			w.mu.Lock()
+			w.again, w.plain[ip] = true, true
+			w.mu.Unlock()
+			w.changed()
+		}
+		w.drop(conn)
+		return
+	}
 	conn.SetDeadline(time.Time{}) // the person has as long as the wait
 	err = w.o.Code.Check(s)
 	switch {
@@ -309,6 +336,7 @@ func (w *Waiter) serveOlder(s *Session, conn net.Conn) {
 		return
 	}
 	w.hadOlder = true
+	w.again = false
 	w.older, w.olderS = &Older{Icons: s.Icons, From: conn.RemoteAddr()}, s
 	w.mu.Unlock()
 	w.changed()

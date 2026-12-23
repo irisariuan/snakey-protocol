@@ -32,7 +32,11 @@ func dialTo(t *testing.T, addr string, enter bool) *Session {
 	}
 	t.Cleanup(func() { conn.Close() })
 	conn.SetDeadline(time.Now().Add(10 * time.Second))
-	s, err := Tunnel.dial(conn, enter)
+	agree := Tunnel.Dial
+	if enter {
+		agree = Tunnel.DialEnter
+	}
+	s, err := agree(conn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +75,7 @@ func olderOf(t *testing.T, w *Waiter) *Older {
 	return nil
 }
 
-func wrong(i Icons) Icons { i[3] = (i[3] + 1) % 64; return i }
+func wrong(i Entered) Entered { i[3].Color = (i[3].Color + 1) % 5; return i }
 
 var tv = &Device{Name: "tv", Pin: "p"}
 
@@ -120,7 +124,7 @@ func TestWrongIconsEndTheWait(t *testing.T) {
 
 func TestCodeTakesOneGuess(t *testing.T) {
 	code := NewCode()
-	try := func(icons Icons) (device, server error) {
+	try := func(icons Entered) (device, server error) {
 		a, b := net.Pipe()
 		defer a.Close()
 		ch := make(chan error, 1)
@@ -218,7 +222,7 @@ func TestFalseServer(t *testing.T) {
 		if err != nil {
 			return
 		}
-		p, _ := entrySpake(s, Icons{}, false)
+		p, _ := entrySpake(s, Entered{}, false)
 		m, _ := s.Recv()
 		k, _ := p.finish(m.Proof)
 		s.Send(Message{Type: Entry, Proof: p.share})
@@ -229,7 +233,7 @@ func TestFalseServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Enter(Icons{1, 2, 3, 4, 5, 6, 7}); err != ErrWrongIcons {
+	if err := s.Enter(Entered{{1, 2}, {3, 4}}); err != ErrWrongIcons {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -378,7 +382,121 @@ func TestWaitEndsAndAllows(t *testing.T) {
 	}
 }
 
+// Programs from before the colours enter 7 plain icons. A new device then
+// connects again to compare, and such a device compares when its person
+// connects again.
+func TestBeforeColours(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	server := make(chan *Session, 1)
+	go func() {
+		for _, enter := range []bool{true, true} {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			s, err := Tunnel.accept(conn, enter, nil)
+			if err != nil {
+				return
+			}
+			if !s.Entering {
+				server <- s
+				return
+			}
+			s.recvEntry() // not an Entry
+			conn.Close()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s, err := Tunnel.Connect(ctx, func() (net.Conn, error) { return net.Dial("tcp", ln.Addr().String()) }, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if o := <-server; s.Entering || s.Icons != o.Icons {
+		t.Errorf("device %+v, server %+v", s, o)
+	}
+
+	old := coloursTime
+	coloursTime = 100 * time.Millisecond
+	defer func() { coloursTime = old }()
+	w, addr := waitOn(t, WaitOptions{Code: NewCode()})
+	before := func() *Session {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		s, err := Tunnel.dial(conn, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	if s := before(); !s.Entering {
+		t.Fatal("not entering")
+	} else if _, err := s.Recv(); err == nil || !w.Again() || w.TurnedAway() {
+		t.Fatalf("%v, again %v", err, w.Again())
+	}
+	s = before()
+	if o := olderOf(t, w); s.Entering || o.Icons != s.Icons || w.Again() {
+		t.Errorf("device %+v, server %+v", s, o)
+	}
+	s.Send(Message{Type: Match, Device: tv})
+	w.Compare(true)
+	if r := result(t, w); r.Err != nil {
+		t.Fatal(r.Err)
+	}
+}
+
+// A server that says nothing ends Connect with its context.
+func TestConnectEnds(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	a, b := net.Pipe()
+	defer b.Close()
+	if _, err := Tunnel.Connect(ctx, func() (net.Conn, error) { return a, nil }, true); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestIconGroups(t *testing.T) {
+	seen := map[int]bool{}
+	for _, g := range IconGroups {
+		for _, i := range g.Icons {
+			if seen[i] || i < 0 || i >= len(IconNames) || GroupOf(i) != g.Name {
+				t.Errorf("icon %d in %s", i, g.Name)
+			}
+			seen[i] = true
+		}
+	}
+	if len(seen) != len(IconNames) {
+		t.Errorf("%d icons in groups", len(seen))
+	}
+}
+
 func TestNewCodeIsRandom(t *testing.T) {
+	var icons, colors [64]int
+	for range 2000 {
+		for _, c := range NewCode().Icons() {
+			icons[c.Icon]++
+			colors[c.Color]++
+		}
+	}
+	for i, n := range icons { // 10000 draws: 156 expected each
+		if n < 80 || n > 240 {
+			t.Errorf("icon %d came %d times", i, n)
+		}
+	}
+	for c := range ColorNames { // 2000 expected each
+		if colors[c] < 1700 || colors[c] > 2300 {
+			t.Errorf("colour %d came %d times", c, colors[c])
+		}
+	}
 	if NewCode().Icons() == NewCode().Icons() {
 		t.Fatal("two waits show the same icons")
 	}
@@ -390,12 +508,12 @@ func TestNewCodeIsRandom(t *testing.T) {
 func TestZeroShareTellsNothing(t *testing.T) {
 	code := NewCode()
 	w, addr := waitOn(t, WaitOptions{Code: code})
-	share := func(icons Icons) []byte {
-		secret := make([]byte, IconCount)
-		for i, n := range icons {
-			secret[i] = byte(n)
+	share := func(icons Entered) []byte {
+		var secret []byte
+		for _, c := range icons {
+			secret = append(secret, byte(c.Icon), byte(c.Color))
 		}
-		sw, err := spakeSecret(secret, "snakey-pair icons")
+		sw, err := spakeSecret(secret, "snakey-pair coloured icons")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -405,7 +523,7 @@ func TestZeroShareTellsNothing(t *testing.T) {
 		}
 		return m.Bytes()
 	}
-	for _, icons := range []Icons{wrong(code.Icons()), code.Icons()} {
+	for _, icons := range []Entered{wrong(code.Icons()), code.Icons()} {
 		s := dialTo(t, addr, true)
 		s.Send(Message{Type: Entry, Proof: share(icons)})
 		if m, err := s.Recv(); err != nil || m.Type != Entry || len(m.Proof) != 65 {
@@ -482,7 +600,7 @@ func TestWordsOfTheOtherSide(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Enter(Icons{}); err != errStopped {
+	if err := s.Enter(Entered{}); err != errStopped {
 		t.Fatalf("got %v", err)
 	}
 	if m, _ := s.Recv(); m.Error != "[2Jfull" {

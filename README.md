@@ -74,7 +74,7 @@ Get the program from [releases](https://github.com/irisariuan/snakey-protocol/re
 
 ```
 snakey setup server      # on the server: asks a few questions
-snakey device pair       # on the server: shows 7 icons, waits for a device
+snakey device pair       # on the server: shows 5 colored icons, waits for a device
 snakey setup client      # on the device: press Enter, pick the server, type
                          # the icons it shows: paired
 snakey device add phone          # other way: paste invite and device code by hand

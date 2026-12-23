@@ -31,8 +31,8 @@ const deviceUsage = `usage: snakey device [command] [-dir DIR]
   address NAME IP         change a device's tunnel address
   passes NAME on|off      let a device hand out passes (short-lived access
                           for other devices; off by default)
-  pair [NAME]             show 7 icons, wait for the device they are entered
-                          on and add it (on the device: snakey setup client)
+  pair [NAME]             show 5 colored icons, wait for the device they are
+                          entered on and add it (there: snakey setup client)
   invite                  print the invite devices paste into snakey setup client
 
 -dir is the server's folder. Without it: ./snakey-server, or the folder of the

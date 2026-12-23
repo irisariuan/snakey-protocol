@@ -5,15 +5,21 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"math/big"
+	"os"
 	"sync"
+	"time"
 )
 
-// Entering the server's icons on the device. The server picks 7 random
-// icons and shows them before anyone connects (NewCode). The device runs
-// the key agreement, asks the person for the icons, and the two sides
-// prove to each other that they know the same ones with SPAKE2
-// (spake2.go), over the link and tied to it by th:
+// Entering the server's icons on the device. The server picks 5 random
+// icons, each in one of 5 colours, and shows them before anyone connects
+// (NewCode). The device runs the key agreement, asks the person for the
+// icons, and the two sides prove to each other that they know the same
+// ones with SPAKE2 (spake2.go), over the link and tied to it by th:
 //
+//	device -> server  Colours
+//	server -> device  Colours
+//	(the person enters the icons)
 //	device -> server  Entry pA
 //	server -> device  Entry pB
 //	device -> server  Entry proof A
@@ -25,9 +31,28 @@ import (
 // stops before proof A has learnt nothing: up to there the server has
 // not used its share. Proof A is the one thing that
 // tests a guess at the server, and a Code takes a single one, right or
-// wrong: a stranger's chance per wait is 1 in 2^42, as when the person
-// compares icons. A false server likewise tests one guess for each time
+// wrong: a stranger's chance per wait is 1 in 320^5 (about 3.4 trillion,
+// 2^41.6). A false server likewise tests one guess for each time
 // the person enters the icons.
+//
+// The Colours messages tell apart programs from before the colours, which
+// enter 7 plain icons and set the same bit in their keys. Such a server
+// closes the link when it gets one, and the device then connects again to
+// compare icons (Connect). Such a device sends none, but waits for its
+// person: the server gives up on it after coloursTime, and lets it compare
+// when it connects again (Waiter).
+
+// coloursTime is how long the server waits for the device's Colours,
+// which comes right after its key (tests change it).
+var coloursTime = 5 * time.Second
+
+// ErrOlderServer is returned by DialEnter when the server does not know
+// the colours: Dial it again, without entering.
+var ErrOlderServer = errors.New("pair: the server has an older version")
+
+// ErrOlderDevice is returned by AcceptEnter when the device does not know
+// the colours, and asks its person for icons that no server shows.
+var ErrOlderDevice = errors.New("pair: the device has an older version")
 
 // ErrWrongIcons is returned when the icons entered on the device and those
 // of the server differ: a mistake, or a side that does not know them.
@@ -40,34 +65,62 @@ var errStopped = errors.New("pair: the other side stopped the pairing")
 
 // Code is the icons a server shows for one wait.
 type Code struct {
-	icons Icons
+	icons Entered
 	mu    sync.Mutex
 	used  bool
 }
 
 // NewCode picks icons at random.
 func NewCode() *Code {
-	var b [6]byte
-	rand.Read(b[:])
-	return &Code{icons: IconsFrom(b[:])}
+	c := &Code{}
+	for i := range c.icons {
+		n, _ := rand.Int(rand.Reader, big.NewInt(int64(len(IconNames)*len(ColorNames)))) // never fails
+		c.icons[i] = ColorIcon{Icon: int(n.Int64()) % len(IconNames), Color: int(n.Int64()) / len(IconNames)}
+	}
+	return c
 }
 
 // Icons are the icons to show.
-func (c *Code) Icons() Icons { return c.icons }
+func (c *Code) Icons() Entered { return c.icons }
 
-func entrySpake(s *Session, icons Icons, device bool) (*spake, error) {
-	secret := make([]byte, len(icons))
-	for i, n := range icons {
-		if n < 0 || n >= len(IconNames) {
-			return nil, fmt.Errorf("pair: no icon %d", n)
+func entrySpake(s *Session, icons Entered, device bool) (*spake, error) {
+	secret := make([]byte, 0, 2*len(icons))
+	for _, c := range icons {
+		if c.Icon < 0 || c.Icon >= len(IconNames) || c.Color < 0 || c.Color >= len(ColorNames) {
+			return nil, fmt.Errorf("pair: no icon %d in colour %d", c.Icon, c.Color)
 		}
-		secret[i] = byte(n)
+		secret = append(secret, byte(c.Icon), byte(c.Color))
 	}
-	w, err := spakeSecret(secret, "snakey-pair icons")
+	w, err := spakeSecret(secret, "snakey-pair coloured icons")
 	if err != nil {
 		return nil, err
 	}
 	return newSpake(device, "device", "server", w, s.th)
+}
+
+// colours tells the other side that this one knows the colours, and
+// checks that it does too.
+func (s *Session) colours(device bool) error {
+	if device {
+		if err := s.Send(Message{Type: Colours}); err != nil {
+			return ErrOlderServer
+		}
+	}
+	m, err := s.Recv()
+	late := errors.Is(err, os.ErrDeadlineExceeded)
+	switch {
+	case device && late:
+		return err // an older server closes the link
+	case device && (err != nil || m.Type != Colours):
+		return ErrOlderServer
+	case device:
+		return nil
+	case late || err == nil && m.Type != Colours:
+		return ErrOlderDevice
+	case err != nil:
+		return err
+	}
+	return s.Send(Message{Type: Colours})
 }
 
 func (s *Session) recvEntry() ([]byte, error) {
@@ -85,7 +138,7 @@ func (s *Session) recvEntry() ([]byte, error) {
 // Enter is the device side: it proves that the person entered the icons
 // the server shows, and checks that the server knows them too. Once it
 // returns nil the link is proven, and the device sends its Match.
-func (s *Session) Enter(icons Icons) error {
+func (s *Session) Enter(icons Entered) error {
 	if !s.Entering {
 		return errors.New("pair: this server cannot take icons: compare them")
 	}

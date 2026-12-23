@@ -18,7 +18,7 @@ import (
 	"github.com/irisariuan/snakey-protocol/snakey/pair"
 )
 
-// Pairing by icons: the server waits and shows 7 icons ("snakey device
+// Pairing by icons: the server waits and shows 5 coloured icons ("snakey device
 // pair"), the device finds it (nearby list, address or the snakey-pair:
 // line of the QR code) during "snakey setup client", the person types the
 // icons there, and the invite and the device's keys cross over. With an
@@ -115,8 +115,8 @@ func (d *deviceCmd) pair(name string) error {
 
 	code := pair.NewCode()
 	d.w.say("")
-	d.w.say("Enter these icons on the device, in this order:")
-	sayIcons(d.w, code.Icons())
+	d.w.say("Enter these icons on the device, with their colors, in this order:")
+	sayEntered(d.w, code.Icons())
 
 	ctx, cancel := context.WithTimeout(context.Background(), pairWait)
 	defer cancel()
@@ -182,7 +182,7 @@ func (d *deviceCmd) pairResult(wait *pair.Waiter, changed <-chan struct{}) (pair
 	var (
 		answer           chan reply // of the open question, nil if none
 		asked, comparing *pair.Older
-		turned           bool
+		turned, again    bool
 	)
 	ask := func(question string) {
 		c, left := make(chan reply, 1), make(chan struct{})
@@ -243,6 +243,12 @@ func (d *deviceCmd) pairResult(wait *pair.Waiter, changed <-chan struct{}) (pair
 				d.w.say("If it is not yours, or you are entering the icons on another device, answer n.")
 				asked = o
 				ask("Compare other icons with it instead?")
+			}
+			if now := wait.Again(); now != again {
+				if again = now; again {
+					d.w.say("")
+					d.w.say("(A device with an older version connected, which asks for 7 icons. Update it, or stop there and connect again: then you can compare icons with it.)")
+				}
 			}
 			if wait.TurnedAway() && !turned {
 				turned = true
@@ -400,29 +406,39 @@ func pairWithServer(w *wizard, me pair.Device, browse func() []pair.Found) (pair
 			return res, err
 		}
 	}
-	var conn net.Conn
-	var lastErr error
-	for _, t := range targets {
-		conn, lastErr = net.DialTimeout("tcp", t, pairDialWait)
-		if lastErr == nil {
-			break
+	dial := func() (net.Conn, error) {
+		var lastErr error
+		for _, t := range targets {
+			conn, err := net.DialTimeout("tcp", t, pairDialWait)
+			if err == nil {
+				targets = []string{t} // also if it connects again
+				return conn, nil
+			}
+			lastErr = err
 		}
+		return nil, fmt.Errorf("cannot reach the server (is snakey device pair running there?): %w", lastErr)
 	}
-	if conn == nil {
-		return res, fmt.Errorf("cannot reach the server (is snakey device pair running there?): %w", lastErr)
+	ctx, cancel := context.WithTimeout(context.Background(), pairDialWait*time.Duration(len(targets)+1))
+	defer cancel()
+	s, err := pair.Tunnel.Connect(ctx, dial, true)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return res, errors.New("the server did not answer in time")
 	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(pairDialWait))
-	s, err := pair.Tunnel.DialEnter(conn)
 	if err != nil {
 		return res, err
 	}
+	defer s.Close()
 	w.say("")
 	if s.Entering {
-		conn.SetDeadline(time.Now().Add(pairWait))
-		var icons pair.Icons
-		w.say("Connected. Type the names of the 7 icons the server shows, in order.")
+		s.SetDeadline(time.Now().Add(pairWait))
+		var icons pair.Entered
+		w.say("Connected. Type the %d icons the server shows, in order, each with its color:", pair.EntryCount)
+		w.say("red key, blue router, … (or ? for all icons and their names)")
 		if _, err := w.askValid("The server's icons", "", func(a string) error {
+			if strings.TrimSpace(a) == "?" {
+				sayAllIcons(w)
+				return errors.New("type the icons the server shows, such as red key")
+			}
 			icons, err = pair.ParseIcons(a)
 			return err
 		}); err != nil {
@@ -433,12 +449,12 @@ func pairWithServer(w *wizard, me pair.Device, browse func() []pair.Found) (pair
 		} else if err != nil {
 			return res, fmt.Errorf("the server stopped: %w", err)
 		}
-		conn.SetDeadline(time.Now().Add(pairFinish))
+		s.SetDeadline(time.Now().Add(pairFinish))
 		if err := s.Send(pair.Message{Type: pair.Match, Device: &me}); err != nil {
 			return res, err
 		}
 	} else {
-		conn.SetDeadline(time.Now().Add(pairConfirm))
+		s.SetDeadline(time.Now().Add(pairConfirm))
 		w.say("Connected. The server has an older version, so there is nothing to enter:")
 		w.say("it shows icons too; check they are the same:")
 		sayIcons(w, s.Icons)

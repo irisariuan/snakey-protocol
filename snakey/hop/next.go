@@ -116,13 +116,22 @@ func (n *Next) pass(l *link, b []byte) {
 // send queues a packet that has its address there, in parts if it is too
 // large.
 func (n *Next) send(l *link, b []byte) {
-	if len(b) > l.mtu {
-		for _, part := range cut(b, l.mtu) {
-			n.queue(l, part)
-		}
+	if len(b) <= l.mtu {
+		n.queue(l, b)
 		return
 	}
-	n.queue(l, b)
+	// pass has looked at the size, but a part can have waited in the NAT
+	// for a session with a smaller MTU, and arrive makes errors.
+	p, ok := parse(b, false)
+	if !ok || !p.mayCut() {
+		return
+	}
+	if !p.frag {
+		p.setID(uint16(n.nat.id.Add(1)))
+	}
+	for _, part := range cut(p.b, l.mtu) {
+		n.queue(l, part)
+	}
 }
 
 func (n *Next) queue(l *link, b []byte) {

@@ -42,7 +42,9 @@ In `server.json` it is
   carries. What it does not carry is refused, and A's log says so. If B carries
   only a few networks, name them in `routes`, and devices keep the rest on
   their own network.
-- Devices get the next server's DNS servers if A names none.
+- Devices get the next server's DNS servers if A names none, from the first time
+  it was reached. Set `dns` on A if B's DNS server is `10.99.0.1` and A has the
+  same tunnel network: that address is A for its devices, so B's cannot be used.
 - A change of `next` needs a restart of the server.
 
 ## What to expect
@@ -57,7 +59,9 @@ In `server.json` it is
   addresses. `10.99.0.1` is then A for its devices.
 - **What passes.** TCP, UDP, ping, and the ICMP errors about them, over IPv4
   and IPv6. Other protocols are dropped. IPv6 needs an IPv6 address for the
-  device at A and for A at B; without one it is refused, not sent elsewhere.
+  device at A and for A at B. If A has none at B, it is refused. If the device
+  has none at A, a client that sends everything into the tunnel blocks IPv6
+  itself; with `routes`, its IPv6 stays on its own network.
 - **Connections from outside to a device** do not work through a next server.
 - **Limits.** 131072 flows, 8192 for one tunnel address of a device.
 

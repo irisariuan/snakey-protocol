@@ -157,14 +157,19 @@ func (e *Endpoint) Refresh() (updated, closed int) {
 }
 
 func (e *Endpoint) refresh(all map[Session]auth.Device) (updated, closed int) {
+	// Who lost the right to be here goes first and does not wait: an
+	// update can take up to a minute with a stalled client.
+	for s, dev := range all {
+		if !e.allowed(dev) {
+			s.Close()
+			delete(all, s)
+			closed++
+		}
+	}
 	e.live.one.Lock()
 	defer e.live.one.Unlock()
 	for s, dev := range all {
-		ok := true
-		if e.Allow != nil {
-			now, still := e.Allow.Lookup(dev.Pin)
-			ok = still && now.Name == dev.Name
-		}
+		ok := e.allowed(dev)
 		var p Params
 		if ok {
 			p, ok = e.Params(dev)
@@ -189,6 +194,14 @@ func (e *Endpoint) refresh(all map[Session]auth.Device) (updated, closed int) {
 		e.Logger().Info("sessions refreshed", "updated", updated, "closed", closed)
 	}
 	return updated, closed
+}
+
+func (e *Endpoint) allowed(dev auth.Device) bool {
+	if e.Allow == nil {
+		return true
+	}
+	now, still := e.Allow.Lookup(dev.Pin)
+	return still && now.Name == dev.Name
 }
 
 // Sessions returns how many sessions the endpoint runs now.

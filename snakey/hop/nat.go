@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -97,12 +98,21 @@ func (f *flow) idle() time.Duration {
 // ports, the others follow what was found for it.
 type fragKey struct {
 	src, dst netip.Addr
-	proto    uint8
+	proto    uint8 // IPv4
 	id       uint32
+}
+
+func (p *packet) fragKey() fragKey {
+	k := fragKey{src: p.src, dst: p.dst, id: p.id}
+	if !p.v6 {
+		k.proto = p.proto
+	}
+	return k
 }
 
 type fragTo struct {
 	addr netip.Addr
+	id   uint16 // the packet's new identification (IPv4, leaving)
 	last time.Time
 	n    uint64 // which entry of its device this is
 }
@@ -140,10 +150,15 @@ type nat struct {
 	fragsOf map[netip.Addr]*fragLog
 	held    []heldPart // oldest first
 	swept   time.Time
+
+	// id numbers the IPv4 packets that leave in parts: two devices can
+	// use the same number at once, and outside they have one address.
+	id atomic.Uint32
 }
 
 func newNAT() *nat {
 	n := &nat{now: time.Now}
+	n.id.Store(rand.Uint32())
 	n.clear()
 	return n
 }
@@ -189,11 +204,13 @@ func (n *nat) leave(p *packet) bool {
 	}
 	var fk fragKey
 	if p.frag {
-		fk = fragKey{p.src, p.dst, p.proto, p.id}
+		fk = p.fragKey()
 		if !p.first {
 			if f, ok := n.frags[fk]; !ok || now.Sub(f.last) > fragIdle {
 				n.hold(fk, p.b, now)
 				return false
+			} else if !p.v6 {
+				p.setID(f.id)
 			}
 			p.setAddr(true, outer)
 			return true
@@ -216,8 +233,12 @@ func (n *nat) leave(p *packet) bool {
 	f.last = now
 	f.note(p, false)
 	if p.frag {
-		n.keepFrag(fk, p.src, outer, now)
-		p.late = n.release(fk, true, outer, now)
+		id := uint16(n.id.Add(1))
+		n.keepFrag(fk, p.src, fragTo{addr: outer, id: id}, now)
+		p.late = n.release(fk, true, now)
+		if !p.v6 {
+			p.setID(id)
+		}
 	}
 	p.setAddr(true, outer)
 	if p.echo() != 0 {
@@ -242,7 +263,7 @@ func (n *nat) enter(p *packet) bool {
 	}
 	var fk fragKey
 	if p.frag {
-		fk = fragKey{p.src, p.dst, p.proto, p.id}
+		fk = p.fragKey()
 		if !p.first {
 			to, ok := n.frags[fk]
 			if !ok || now.Sub(to.last) > fragIdle {
@@ -264,8 +285,8 @@ func (n *nat) enter(p *packet) bool {
 	f.last = now
 	f.note(p, true)
 	if p.frag {
-		n.keepFrag(fk, f.key.addr, f.key.addr, now)
-		p.late = n.release(fk, false, f.key.addr, now)
+		n.keepFrag(fk, f.key.addr, fragTo{addr: f.key.addr}, now)
+		p.late = n.release(fk, false, now)
 	}
 	p.setAddr(false, f.key.addr)
 	if p.echo() != 0 {
@@ -278,7 +299,7 @@ func (n *nat) enter(p *packet) bool {
 
 // keepFrag remembers what the first part of a packet of the device inner
 // was turned into. n.mu is held, as in the functions below.
-func (n *nat) keepFrag(k fragKey, inner, to netip.Addr, now time.Time) {
+func (n *nat) keepFrag(k fragKey, inner netip.Addr, to fragTo, now time.Time) {
 	l := n.fragsOf[inner]
 	if l == nil {
 		l = &fragLog{}
@@ -294,7 +315,8 @@ func (n *nat) keepFrag(k fragKey, inner, to netip.Addr, now time.Time) {
 	} else {
 		l.keys = append(l.keys, k)
 	}
-	n.frags[k] = fragTo{to, now, l.n}
+	to.last, to.n = now, l.n
+	n.frags[k] = to
 	l.n++
 }
 
@@ -317,15 +339,19 @@ func (n *nat) hold(k fragKey, b []byte, now time.Time) {
 	n.held = append(n.held, heldPart{k, slices.Clone(b), now})
 }
 
-// release returns the parts that waited for the first one, with the
-// address a in place.
-func (n *nat) release(k fragKey, source bool, a netip.Addr, now time.Time) (late [][]byte) {
+// release returns the parts that waited for the first one, turned into
+// what keepFrag remembers.
+func (n *nat) release(k fragKey, leaving bool, now time.Time) (late [][]byte) {
+	to := n.frags[k]
 	n.dropHeld(func(h *heldPart) bool {
 		if h.key != k {
 			return false
 		}
 		if p, ok := parse(h.b, false); ok && now.Sub(h.last) <= fragIdle {
-			p.setAddr(source, a)
+			if leaving && !p.v6 {
+				p.setID(to.id)
+			}
+			p.setAddr(leaving, to.addr)
 			late = append(late, p.b)
 		}
 		return true

@@ -66,6 +66,8 @@ type nextHop struct {
 	known clientState
 	// turn counts what the next server said, and the ends of sessions.
 	turn int
+
+	saving sync.Mutex // the state file
 }
 
 // dnsWait is how long the next server may take to name its DNS servers:
@@ -156,7 +158,7 @@ func (h *nextHop) told(p tunnel.Params) {
 	same := slices.Equal(st.DNS, h.known.DNS)
 	h.known = st
 	h.mu.Unlock()
-	h.save(st, same)
+	h.save(same)
 }
 
 // noDNS believes that the next server has no DNS servers any more, unless
@@ -168,12 +170,16 @@ func (h *nextHop) noDNS(turn int) {
 		return
 	}
 	h.known.DNS = nil
-	st := h.known
 	h.mu.Unlock()
-	h.save(st, false)
+	h.save(false)
 }
 
-func (h *nextHop) save(st clientState, same bool) {
+func (h *nextHop) save(same bool) {
+	h.saving.Lock()
+	defer h.saving.Unlock()
+	h.mu.Lock()
+	st := h.known
+	h.mu.Unlock()
 	if err := writeJSONAtomic(h.r.statePath, st, 0o600); err != nil {
 		h.log.Warn("could not save what the next server announced", "err", err)
 	}
@@ -261,6 +267,9 @@ func (h *nextHop) once(ctx context.Context) error {
 		"addresses", p.Addresses, "routes", p.Routes, "dns", p.DNS, "mtu", p.MTU)
 	if r, ok := h.uncarried(p); ok {
 		h.log.Warn("the next server does not carry everything that is passed on to it; the rest is refused. To leave it with the devices, name the networks with snakey next set -routes", "network", r)
+	}
+	if rule := h.next.Rule(); len(p.DNS) > 0 && !slices.ContainsFunc(p.DNS, rule.Onward) {
+		h.log.Warn("the next server's DNS servers have addresses that are this server's own network, so devices get none from it; name others in dns, or use different tunnel networks", "dns", p.DNS)
 	}
 	defer func() {
 		h.mu.Lock()

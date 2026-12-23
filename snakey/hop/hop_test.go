@@ -385,6 +385,95 @@ func TestNATManyFragments(t *testing.T) {
 	}
 }
 
+// TestNATFragmentIDs: packets in parts of two devices to one peer with the
+// same number do not mix outside.
+func TestNATFragmentIDs(t *testing.T) {
+	n := testNAT()
+	seen := map[uint16]bool{}
+	for _, src := range []string{in4, in4b} {
+		one, two := split(build(protoUDP, src, peer4, udp(5000, 53, "a longer message in two parts"), false), 16)
+		mustLeave(t, n, one)
+		mustLeave(t, n, two)
+		check(t, join(one, two))
+		id := binary.BigEndian.Uint16(one[4:])
+		if id != binary.BigEndian.Uint16(two[4:]) || seen[id] {
+			t.Errorf("number %d used twice or not by both parts", id)
+		}
+		seen[id] = true
+	}
+}
+
+// split6 cuts an IPv6 packet without extension headers into two parts;
+// next is the header the fragment header names.
+func split6(b []byte, next byte, at int) (one, two []byte) {
+	part := func(data []byte, off uint16) []byte {
+		p := append(slices.Clone(b[:40]), next, 0, byte(off>>8), byte(off), 0, 0, 0, 7)
+		p = append(p, data...)
+		p[6] = 44
+		binary.BigEndian.PutUint16(p[4:], uint16(len(p)-40))
+		return p
+	}
+	return part(b[40:40+at], 1), part(b[40+at:], uint16(at))
+}
+
+// TestNextMTUChanges: what waited in the NAT for a session that took larger
+// packets does no harm in one that takes only smaller ones.
+func TestNextMTUChanges(t *testing.T) {
+	n := NewNext(Rule{}, []netip.Addr{ip("fd99::1")}, func([]byte) {})
+	n.MTU = func(netip.Addr) int { return 1180 }
+	n.nat.setOuter(ip(out4), ip(out6))
+	all := nets("::/0")
+	at := func(mtu int) *link {
+		l := &link{v4: true, v6: true, mtu: mtu, q: make(chan []byte, 16), ctx: t.Context()}
+		l.routes.Store(&all)
+		return l
+	}
+	// The first part has destination options after the fragment header.
+	raw := build(protoUDP, in6, peer6, udp(5000, 53, string(make([]byte, 2560))), true)
+	one, two := split6(raw, 60, 1280)
+	big, small := at(1372), at(1300)
+	n.pass(big, two)
+	if len(n.nat.held) != 1 || len(big.q) != 0 {
+		t.Fatalf("%d held, %d sent", len(n.nat.held), len(big.q))
+	}
+	one, _ = split6(raw, 60, 1200)
+	n.pass(small, one)
+	if len(n.nat.held) != 0 || len(small.q) != 1 {
+		t.Errorf("%d held, %d sent", len(n.nat.held), len(small.q))
+	}
+	// An error to the next server that is larger than it takes.
+	tiny := at(1200)
+	mustLeave(t, n.nat, build(protoUDP, in6, peer6, udp(5001, 53, "x"), false))
+	(&linkDevice{n: n, l: tiny}).Write(build(protoUDP, peer6, out6, udp(53, 5001, string(make([]byte, 1142))), false))
+}
+
+func FuzzNext(f *testing.F) {
+	f.Add(build(protoUDP, in4, peer4, udp(5000, 53, string(make([]byte, 200))), false), build(protoUDP, peer4, out4, udp(53, 5000, string(make([]byte, 300))), false), uint16(100), uint16(150))
+	f.Add(build(protoUDP, in6, peer6, udp(5000, 53, string(make([]byte, 200))), true), build(protoUDP, peer6, out6, udp(53, 5000, string(make([]byte, 300))), false), uint16(100), uint16(150))
+	one, two := split6(build(protoUDP, in6, peer6, udp(5000, 53, string(make([]byte, 200))), true), 60, 80)
+	f.Add(two, one, uint16(300), uint16(90))
+	all := nets("0.0.0.0/0", "::/0")
+	f.Fuzz(func(t *testing.T, a, b []byte, m1, m2 uint16) {
+		n := NewNext(Rule{}, []netip.Addr{ip("10.99.0.1"), ip("fd99::1")}, func([]byte) {})
+		n.MTU = func(netip.Addr) int { return int(m2) }
+		n.nat.setOuter(ip(out4), ip(out6))
+		for _, m := range []uint16{m1, m2} {
+			l := &link{v4: true, v6: true, mtu: int(m), q: make(chan []byte, 64), ctx: t.Context()}
+			l.routes.Store(&all)
+			for _, p := range [][]byte{a, b} {
+				n.Take([][]byte{slices.Clone(p)})
+				n.pass(l, slices.Clone(p))
+				(&linkDevice{n: n, l: l}).Write(slices.Clone(p))
+			}
+			for len(l.q) > 0 {
+				if p := <-l.q; len(p) > int(m) {
+					t.Fatalf("%d bytes for an MTU of %d", len(p), m)
+				}
+			}
+		}
+	})
+}
+
 func TestCut(t *testing.T) {
 	whole := build(protoUDP, in4, peer4, udp(5000, 53, string(make([]byte, 3000))), false)
 	// Options: a record route (first part only), then a security option

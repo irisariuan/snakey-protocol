@@ -204,6 +204,13 @@ func (p *packet) setPort(at int, port uint16) {
 	p.adjustL4(old[:], f)
 }
 
+// setID replaces an IPv4 packet's identification.
+func (p *packet) setID(id uint16) {
+	old := [2]byte(p.b[4:6])
+	binary.BigEndian.PutUint16(p.b[4:], id)
+	adjust(p.b[10:12], old[:], p.b[4:6])
+}
+
 func (p *packet) adjustL4(old, now []byte) {
 	at := p.sumAt()
 	if at < 0 {

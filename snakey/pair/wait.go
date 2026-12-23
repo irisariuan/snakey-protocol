@@ -286,7 +286,7 @@ func (w *Waiter) serve(conn net.Conn, ip netip.Addr) {
 		if errors.Is(err, ErrOlderDevice) {
 			w.mu.Lock()
 			if w.hadOlder || w.hidden > 0 {
-				w.turned = true // too late to compare in this wait
+				w.turned, w.again = true, false // too late to compare in this wait
 			} else {
 				w.again, w.plain[ip] = true, true
 			}
@@ -332,7 +332,7 @@ func (w *Waiter) serveOlder(s *Session, conn net.Conn) {
 	// stranger's, who shows only the one that fits.
 	if w.ended || w.hadOlder || w.hidden > 0 {
 		dead := w.o.Code == nil && !w.hadOlder
-		w.hadOlder, w.turned = true, true
+		w.hadOlder, w.turned, w.again = true, true, false
 		w.mu.Unlock()
 		if dead {
 			w.end(Result{Err: ErrBusy}, nil) // no device can be taken now

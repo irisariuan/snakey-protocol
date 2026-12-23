@@ -240,7 +240,7 @@ func (d *deviceCmd) pairResult(wait *pair.Waiter, changed <-chan struct{}) (pair
 				d.w.say("That device has gone. Press Enter; the icons above can still be entered.")
 			case o != nil && asked == nil && comparing == nil && answer == nil:
 				d.w.say("")
-				d.w.say("A device with an older version connected from %s. It cannot take the icons above.", o.From)
+				d.w.say("A device connected from %s that cannot take the icons above, most likely an older version.", o.From)
 				d.w.say("If it is not yours, or you are entering the icons on another device, answer n.")
 				asked = o
 				ask("Compare other icons with it instead?")

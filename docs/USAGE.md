@@ -131,8 +131,8 @@ device checks the server in the same way. So if you typed the icons right and
 they are still refused, someone may be in between: pair on a network you trust.
 
 **With an older version on one side** the two compare icons, as they did
-before. The device then shows 7 icons of its own and says that the server has
-an older version. On the server, an older device never takes over: the server
+before. The device then shows 7 icons of its own and says why there
+is nothing to enter. On the server, an older device never takes over: the server
 says that one connected and from where, and asks whether to compare icons with
 it. Answer n if you did not expect it. After a y on both sides that the icons
 are the same, the device is added. These icons come from the one-time key, to

@@ -89,6 +89,7 @@ const (
 	WhyRefused Why = "refused" // the next server gives this one no passes
 	WhyUnknown Why = "unknown" // the next server does not say (an older one)
 	WhyMixed   Why = "mixed"   // the device's traffic goes several ways
+	WhyOther   Why = "other"   // the next step is a tunnel of another kind
 	WhyFar     Why = "far"     // more than MaxHops servers
 	WhyFull    Why = "full"    // too many passes, or no free address
 )
@@ -108,6 +109,8 @@ func (w Why) String() string {
 		return "the next server does not answer; it may be an older version"
 	case WhyMixed:
 		return "traffic goes several ways from here"
+	case WhyOther:
+		return "from here on it is a tunnel of another kind"
 	case WhyFar:
 		return "the chain is too long"
 	case WhyFull:

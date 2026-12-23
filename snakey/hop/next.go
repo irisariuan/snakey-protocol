@@ -33,6 +33,8 @@ type Next struct {
 	link    atomic.Pointer[link]
 	pool    sync.Pool
 	dropped atomic.Uint64
+	carries atomic.Pointer[func(netip.Addr) bool]
+	inner   atomic.Pointer[inner]
 }
 
 // link is one session with the next server.
@@ -104,7 +106,12 @@ func (n *Next) pass(l *link, b []byte) {
 		n.refuse(&p, expired, 0)
 		return
 	}
-	if !n.nat.leave(&p) {
+	n.forward(l, &p)
+}
+
+// forward gives a packet its address there and queues it.
+func (n *Next) forward(l *link, p *packet) {
+	if !n.nat.leave(p) {
 		return
 	}
 	n.send(l, p.b)
@@ -282,6 +289,10 @@ func (d *linkDevice) Write(b []byte) (int, error) {
 // arrive takes a packet from the next server that has the device's address
 // again.
 func (n *Next) arrive(l *link, p packet) {
+	if in := n.inner.Load(); in != nil && (p.dst == in.v4 || p.dst == in.v6) {
+		in.recv(p.b)
+		return
+	}
 	if !p.hopLimit() {
 		return
 	}

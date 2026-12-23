@@ -107,6 +107,9 @@ func (k *kraitServerConfig) check() error {
 }
 
 type serverConfig struct {
+	// Name is what devices are told this server is called, where they
+	// show the servers on their way. Empty means the machine's name.
+	Name     string         `json:"name,omitempty"`
 	Identity identityConfig `json:"identity"`
 	// KnockKey is the secret of the fast path's knock (snakey knockkey).
 	KnockKey string `json:"knock_key,omitempty"`
@@ -168,8 +171,8 @@ type serverConfig struct {
 	MTU    int            `json:"mtu,omitempty"`
 	Shape  shapeConfig    `json:"shape,omitzero"`
 	// PassPort is the TCP port of the pass service on the server's
-	// tunnel addresses (0 = 7444). The service runs only when a device
-	// has may_issue.
+	// tunnel addresses (0 = 7444). It also tells devices which servers
+	// their traffic passes.
 	PassPort int `json:"pass_port,omitempty"`
 	// PassGrace is how many seconds a pass stays good after its guest's
 	// session ended, so the guest can connect again after a network
@@ -282,6 +285,11 @@ type clientConfig struct {
 	// keys) has it saved here when it differs, so the device follows the
 	// server's changes.
 	NoInviteUpdates bool `json:"no_invite_updates,omitempty"`
+	// FastHop connects straight to the last server too, when the one
+	// configured here passes traffic on to others and each lets the one
+	// before it hand out passes. New connections then skip the servers
+	// between.
+	FastHop bool `json:"fast_hop,omitempty"`
 }
 
 func loadConfig(path string, v any) (dir string, err error) {

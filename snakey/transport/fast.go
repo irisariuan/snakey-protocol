@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -373,6 +374,23 @@ func maxMTU(ep *tunnel.Endpoint) int {
 	return tunnel.DefaultMTU
 }
 
+func joinAddrs(as []netip.Addr) string {
+	var s []string
+	for _, a := range as {
+		s = append(s, a.String())
+	}
+	return strings.Join(s, ", ")
+}
+
+func splitAddrs(s string) (as []netip.Addr) {
+	for f := range strings.SplitSeq(s, ",") {
+		if a, err := netip.ParseAddr(strings.TrimSpace(f)); err == nil {
+			as = append(as, a)
+		}
+	}
+	return as
+}
+
 type fastHandler struct{ ep *tunnel.Endpoint }
 
 func (h fastHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -410,6 +428,9 @@ func (h fastHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(updatesHeader, "1")
 	if params.Invite != "" {
 		w.Header().Set(inviteHeader, params.Invite)
+	}
+	if len(params.Gateways) > 0 {
+		w.Header().Set(gatewaysHeader, joinAddrs(params.Gateways))
 	}
 	params.Updates = true
 	var proxy connectip.Proxy
@@ -463,6 +484,9 @@ const (
 	updatesHeader = "Snakey-Updates"
 	// inviteHeader in a response carries the server's current invite.
 	inviteHeader = "Snakey-Invite"
+	// gatewaysHeader has the server's own tunnel addresses, separated by
+	// commas.
+	gatewaysHeader = "Snakey-Gateways"
 )
 
 // routePrefixes converts advertised ranges to prefixes.
@@ -661,6 +685,7 @@ func DialFast(ctx context.Context, t FastTarget, d *tunnel.Dialer) (tunnel.Sessi
 	if rsp != nil {
 		p.Updates = rsp.Header.Get(updatesHeader) == "1"
 		p.Invite = rsp.Header.Get(inviteHeader)
+		p.Gateways = splitAddrs(rsp.Header.Get(gatewaysHeader))
 	}
 	for _, a := range assigned {
 		if !a.Rejected() {

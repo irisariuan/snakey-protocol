@@ -7,15 +7,20 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/irisariuan/snakey-protocol/snakey/auth"
 	"github.com/irisariuan/snakey-protocol/snakey/hop"
+	"github.com/irisariuan/snakey-protocol/snakey/hop/inside"
+	"github.com/irisariuan/snakey-protocol/snakey/pass"
 	"github.com/irisariuan/snakey-protocol/snakey/transport"
 	"github.com/irisariuan/snakey-protocol/snakey/tunnel"
 )
@@ -71,6 +76,13 @@ type nextHop struct {
 	ownDNS bool
 
 	saving sync.Mutex // the state file
+
+	// stack reaches the next server's pass service. up is set while
+	// there is a session.
+	stack *inside.Stack
+	up    atomic.Bool
+	http  *http.Client
+	gate  netip.Addr // the next server's address in its tunnel; mu
 }
 
 // dnsWait is how long the next server may take to name its DNS servers:
@@ -95,7 +107,7 @@ func newNextHop(c *serverConfig, dir string, deliver func([]byte), log *slog.Log
 	log = log.With("next", true)
 	h := &nextHop{log: log, addresses: c.Addresses, ownDNS: len(c.DNS) > 0, news: make(chan struct{}, 1), r: &clientRunner{cfg: cc, log: log, configPath: path, mtu: mtu,
 		dialer:    &tunnel.Dialer{Identity: id, ServerPin: cc.ServerPin, Shape: cc.Shape.policy(), Log: log},
-		statePath: strings.TrimSuffix(path, filepath.Ext(path)) + ".state.json"}}
+		statePath: statePathOf(path)}}
 	if h.r.targets, err = h.r.targetsOf(&cc); err != nil {
 		return nil, fmt.Errorf("next: %w", err)
 	}
@@ -110,6 +122,10 @@ func newNextHop(c *serverConfig, dir string, deliver func([]byte), log *slog.Log
 		gateways = append(gateways, a.Addr())
 	}
 	h.next = hop.NewNext(c.hopRule(), gateways, deliver)
+	if h.stack, err = inside.New(h.next); err != nil {
+		return nil, fmt.Errorf("next: %w", err)
+	}
+	h.http = &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DialContext: h.stack.DialContext, IdleConnTimeout: 30 * time.Second}}
 	return h, nil
 }
 
@@ -228,6 +244,23 @@ func (h *nextHop) uncarried(p tunnel.Params) (netip.Prefix, bool) {
 	return netip.Prefix{}, false
 }
 
+// onward is the way to the next server's pass service (pass.Service).
+func (h *nextHop) onward(auth.Device) (*pass.Onward, error) {
+	h.mu.Lock()
+	gate := h.gate
+	h.mu.Unlock()
+	if !h.up.Load() {
+		return nil, pass.WhyDown
+	}
+	if !gate.IsValid() {
+		return nil, pass.WhyUnknown
+	}
+	h.r.mu.Lock()
+	cc := h.r.cfg
+	h.r.mu.Unlock()
+	return &pass.Onward{Name: "next", Client: &pass.Client{Gateway: gate, HTTP: h.http}, Token: tokenFor(&cc, pass.Issued{}, true), Rule: h.next.Rule()}, nil
+}
+
 // run connects to the next server, again and again, until ctx ends.
 func (h *nextHop) run(ctx context.Context) {
 	go func() {
@@ -275,6 +308,16 @@ func (h *nextHop) once(ctx context.Context) error {
 	if r, ok := h.uncarried(p); ok {
 		h.log.Warn("the next server does not carry everything that is passed on to it; the rest is refused. To leave it with the devices, name the networks with snakey next set -routes", "network", r)
 	}
+	h.mu.Lock()
+	h.gate = netip.Addr{}
+	if g := pass.Gateways(p); len(g) > 0 {
+		h.gate = g[0]
+	}
+	h.mu.Unlock()
+	// Connections of an earlier session would wait for their timeout.
+	h.http.CloseIdleConnections()
+	h.up.Store(true)
+	defer h.up.Store(false)
 	defer func() {
 		h.mu.Lock()
 		h.turn++

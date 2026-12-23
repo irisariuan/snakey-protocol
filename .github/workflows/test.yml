@@ -47,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        script: [e2e.sh, pass-e2e.sh, krait-e2e.sh, hop-e2e.sh]
+        script: [e2e.sh, pass-e2e.sh, krait-e2e.sh, hop-e2e.sh, fasthop-e2e.sh]
     runs-on: ubuntu-latest
     timeout-minutes: 7
     steps:
@@ -94,7 +94,7 @@ jobs:
         if: runner.os == 'macOS'
         run: sudo ifconfig lo0 alias 127.0.0.2 up
       - name: Test
-        run: go test ./snakey/mamba/ ./snakey/krait/... ./snakey/tunnel/ ./snakey/hop/ ./snakey/transport/ ./snakey/cdn/ ./snakey/auth/ ./snakey/shape/
+        run: go test ./snakey/mamba/ ./snakey/krait/... ./snakey/tunnel/ ./snakey/hop/... ./snakey/pass/ ./snakey/transport/ ./snakey/cdn/ ./snakey/auth/ ./snakey/shape/
       # The snakey program builds for Linux and macOS only (snakey/tun).
       - name: Test the program
         if: runner.os == 'macOS'

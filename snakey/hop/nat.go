@@ -150,6 +150,9 @@ type nat struct {
 	fragsOf map[netip.Addr]*fragLog
 	held    []heldPart // oldest first
 	swept   time.Time
+	// stay are flows that go another way (takes).
+	stay      map[flowKey]time.Time
+	staySwept time.Time
 
 	// id numbers the IPv4 packets that leave in parts: two devices can
 	// use the same number at once, and outside they have one address.

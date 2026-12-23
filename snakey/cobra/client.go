@@ -147,6 +147,8 @@ func handshake(ctx context.Context, nd *net.Dialer, raddr netip.AddrPort, t Targ
 	} else {
 		conn.SetDeadline(time.Now().Add(handshakeTimeout))
 	}
+	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
+	defer stop()
 	hs, err := noise.NewHandshakeState(noise.Config{
 		CipherSuite:   suite,
 		Pattern:       noise.HandshakeIK,
@@ -197,6 +199,9 @@ func handshake(ctx context.Context, nd *net.Dialer, raddr netip.AddrPort, t Targ
 	}
 	if p.MTU <= 0 {
 		p.MTU = tunnel.DefaultMTU
+	}
+	if !stop() { // or its deadline could come after this one
+		return nil, ctx.Err()
 	}
 	conn.SetDeadline(time.Time{})
 	tuneConn(conn, t.Congestion)

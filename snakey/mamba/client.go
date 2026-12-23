@@ -314,6 +314,8 @@ func (s *clientSession) raw(msg []byte) error {
 func (s *clientSession) handshake(ctx context.Context, early []byte) error {
 	var sent []*noise.HandshakeState
 	buf := make([]byte, maxPacket)
+	stop := context.AfterFunc(ctx, func() { s.conn.SetReadDeadline(time.Now()) })
+	defer stop()
 	for {
 		hs, msg, fits, err := s.newInit(early)
 		if err != nil {
@@ -336,6 +338,9 @@ func (s *clientSession) handshake(ctx context.Context, early []byte) error {
 			deadline = d
 		}
 		s.conn.SetReadDeadline(deadline)
+		if ctx.Err() != nil { // the deadline of stop may have come first
+			return ctx.Err()
+		}
 		for {
 			n, err := s.conn.Read(buf)
 			if err != nil {
@@ -364,6 +369,9 @@ func (s *clientSession) handshake(ctx context.Context, early []byte) error {
 				s.params.Store(p)
 				s.mtu = p.MTU
 				s.ptServer.Store(p.Passthrough)
+				if !stop() { // or its deadline could come after this one
+					return ctx.Err()
+				}
 				s.conn.SetReadDeadline(time.Time{})
 				s.cur.Store(k)
 				now := time.Now().UnixNano()

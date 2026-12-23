@@ -673,7 +673,7 @@ func TestNext(t *testing.T) {
 	}
 	refused(old, 11, 0)
 	// The next server's own services are not for devices, its DNS is.
-	n.SetServers([]netip.Addr{ip("1.0.0.7")}, 7444)
+	n.SetServers([]netip.Addr{ip("1.0.0.7")}, nil, 7444)
 	refused(build(protoTCP, in4, "1.0.0.7", tcp(5000, 7444, 2), false), 3, 0)
 	refused(build(protoUDP, in4, "1.0.0.7", udp(5000, 7444, "x"), false), 3, 0)
 	n.Take([][]byte{pkt("1.0.0.7"), build(protoICMP, in4, "1.0.0.7", echo(8, 1), false)})
@@ -681,8 +681,9 @@ func TestNext(t *testing.T) {
 	get(t, s.sent)
 
 	// One that does not say its address: the port is closed at every private one.
-	n.SetServers(nil, 7444)
+	n.SetServers(nil, []netip.Addr{ip("1.0.0.8")}, 7444)
 	refused(build(protoTCP, in4, "10.50.0.1", tcp(5000, 7444, 2), false), 3, 0)
+	refused(build(protoTCP, in4, "1.0.0.8", tcp(5000, 7444, 2), false), 3, 0)
 	for _, b := range [][]byte{build(protoTCP, in4, "10.50.0.1", tcp(5000, 443, 2), false), build(protoTCP, in4, "1.0.0.7", tcp(5001, 7444, 2), false)} {
 		n.Take([][]byte{b})
 		get(t, s.sent)

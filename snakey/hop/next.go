@@ -79,14 +79,17 @@ func (n *Next) Rule() Rule { return *n.rule.Load() }
 // from told in Serve, at the latest.
 //
 // An older server does not say them. Then passes, the port its pass service
-// likely has, is closed at every private address instead.
-func (n *Next) SetServers(a []netip.Addr, passes int) {
-	n.servers.Store(&servers{addrs: slices.Clone(a), passes: uint16(passes)})
+// likely has, is closed at every private address instead, and at guess, where
+// the server may be.
+func (n *Next) SetServers(a, guess []netip.Addr, passes int) {
+	n.servers.Store(&servers{addrs: slices.Clone(a), guess: slices.Clone(guess), passes: uint16(passes)})
 }
 
 type servers struct {
-	addrs  []netip.Addr
-	passes uint16 // used when addrs is empty
+	addrs []netip.Addr
+	// used when addrs is empty
+	guess  []netip.Addr
+	passes uint16
 }
 
 var cgnat = netip.MustParsePrefix("100.64.0.0/10")
@@ -100,7 +103,7 @@ func (n *Next) closed(p *packet) bool {
 	}
 	dst := p.dst.Unmap()
 	if len(s.addrs) == 0 {
-		if p.proto != protoTCP || !p.first || !dst.IsPrivate() && !cgnat.Contains(dst) {
+		if p.proto != protoTCP || !p.first || !dst.IsPrivate() && !cgnat.Contains(dst) && !slices.Contains(s.guess, dst) {
 			return false
 		}
 		_, port, ok := p.ports()

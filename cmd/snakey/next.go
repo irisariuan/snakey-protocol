@@ -168,7 +168,7 @@ var everything = []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0), ne
 func (h *nextHop) told(p tunnel.Params) {
 	h.r.takeInvite(p.Invite)
 	gates := pass.Gateways(p)
-	h.next.SetServers(p.Gateways, pass.DefaultPort)
+	h.next.SetServers(p.Gateways, gates, pass.DefaultPort)
 	st := clientState{Addresses: p.Addresses, Routes: p.Routes, MTU: p.MTU, DNS: p.DNS, Servers: h.r.dialer.Known()}
 	h.mu.Lock()
 	h.gate = netip.Addr{}

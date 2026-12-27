@@ -33,7 +33,7 @@ sudo snakey service install server  # run it now and at every start
 sudo snakey device pair             # shows 5 colored icons and waits
 
 # on the device
-sudo snakey setup client            # press Enter, pick the server, type the icons
+sudo snakey setup client            # type a name, press Enter, pick the server, type the icons
 sudo snakey service install client  # connect now and at every start
 ```
 
@@ -96,7 +96,8 @@ go test ./...
 ```
 
 The end-to-end tests make real network interfaces in network namespaces. They
-need Linux and root:
+need Linux, root, iproute2 and ping. The Krait test also needs iptables and
+openssl, and the tests of chains need python3:
 
 | Script | Tests |
 |---|---|

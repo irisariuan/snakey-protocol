@@ -61,7 +61,7 @@ needs a restart.
 | `dns` | DNS servers for the devices. Each is reached through the tunnel, also when `routes` does not cover it | none |
 | `name` | What devices see this server called | the machine's name |
 | `mtu` | The largest packet in the tunnel, 576 to 1372. Use the same number on the devices | 1280 |
-| `tun` | The name of the network interface | the system picks |
+| `tun` | The name of the network interface. Set it if you run two on one Linux machine | `snakey0` on Linux, the next free `utunN` on macOS |
 | `next` | Pass the devices' traffic on to another server, see [HOPS.md](HOPS.md). It has `config` (the client config for that server) and `routes` | off |
 
 ### Protocols
@@ -85,7 +85,7 @@ field is off.
 | `ws_path` | The path of the WebSocket, starting with `/`. Make it long and random. Boa needs it | |
 | `ws_tls` | The server does the outer TLS itself, with its own key. Only without a CDN in front | `false` |
 | `passthrough` | Mamba, Cobra and Krait do not encrypt a second time what is already encrypted. Saves CPU, costs [some privacy](COBRA.md#passthrough-opt-in) | `false` |
-| `shape` | Padding at the start of a connection: `off`, or other limits with `packets` (32), `max_chaff` (2) and `max_pad` (512) | on |
+| `shape` | Padding at the start of a connection. An object, such as `"shape": {"off": true}`. `off` turns it off. Its other fields set limits: `packets` (32), `max_chaff` (2) and `max_pad` (512) | on |
 
 ### The two ways to offer Boa
 
@@ -100,6 +100,9 @@ Behind a CDN, point its host name at `http://127.0.0.1:8443`. With a
 [Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/) nothing listens on
 your public address. The CDN sees the path and how much traffic there is. It
 cannot read the tunnel, which has a TLS session of its own inside.
+
+**Boa has not been tested through Cloudflare itself yet**, only on a direct
+connection and through simulated ones.
 
 ### Devices
 
@@ -172,6 +175,8 @@ address.
 | `quic` (Viper) | `addr`, `knock_key`; `server_name`, `congestion` (`none` or `bbr`) |
 | `ws` (Boa) | `url`; `pin_outer` (the server has `ws_tls`; never with a CDN) |
 
+- `server_name` is the TLS name that Viper sends. The default is the host in `addr`.
+- `no_offload` does what `mamba_no_offload` does on the server.
 - `krait` and `cobra` take `server_key` and `key` from the `mamba` block when they
   have none of their own.
 - `congestion` here is for what the device sends (uploads). On the server it is
@@ -182,10 +187,10 @@ address.
 
 | File | Written by | What it is |
 |---|---|---|
-| `snakey-server/endpoints.json` | the server wizard | The addresses that devices dial. The invite is made from it |
+| `snakey-server/endpoints.json` | the server wizard | The addresses that devices dial. The invite is made from it. After a change of a port or address in `server.json`, change it here too |
 | `snakey-server/devices/NAME/` | `device add`, when it makes the key on the server | A finished device folder. Move it to the device, and leave no copy |
 | `snakey-server/next/` | `snakey next set` | This server's config as a device of the next server |
-| `client.state.json` | the client | The last addresses and routes, for the kill switch at the next start |
+| `client.state.json` | the client | The last addresses and routes, for the kill switch at the next start. Not written with `no_kill_switch` or `no_routes` |
 | `client.dns-backup.json` | the client | The DNS settings from before, while the client runs |
 
 ## Make the keys by hand
@@ -205,3 +210,23 @@ snakey knockkey              # for Viper; the same on the server and all devices
 
 Pins and public keys are not secret. The `.key` files, private Mamba keys and
 the knock key are.
+
+Without the wizard there is no `endpoints.json`, and `snakey device invite`,
+`device add` and `device pair` stop with an error. Either list the devices in
+`server.json` yourself, or write the file next to it:
+
+```json
+{
+  "mamba_addr": "vpn.example.com:7443",
+  "cobra_addr": "vpn.example.com:7443",
+  "quic_addr": "vpn.example.com:443",
+  "ws_url": "wss://tunnel.example.com/PATH",
+  "order": ["mamba", "cobra", "quic", "ws"]
+}
+```
+
+Leave out what the server does not offer. `"pin_outer": true` belongs to a server
+with `ws_tls`. `order` becomes the `transports` of the devices.
+
+On a device without an invite, `snakey setup client` asks for the server's
+details one by one when you type `manual` instead of the invite.

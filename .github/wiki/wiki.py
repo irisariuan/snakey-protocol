@@ -17,7 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SKIP = {"CLAUDE.md", "AGENTS.md"}
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-LINK = re.compile(r"(!?)\[((?:[^\[\]`]|`[^`]*`|\[[^\]]*\]\([^)]*\))*)\]\(<?([^)\s>]+)>?((?:\s+\"[^\"]*\")?)\)")
+# Code between backticks (left as it is), or a link.
+LINK = re.compile(r"((?<!`)(`+)(?!`).*?(?<!`)\2(?!`))|(!?)\[((?:[^\[\]`]|`[^`]*`|\[[^\]]*\]\([^)]*\))*)\]\(<?([^)\s>]+)>?((?:\s+\"[^\"]*\")?)\)")
 REFERENCE = re.compile(r"^ {0,3}\[([^\]]+)\]:\s+(\S+)")
 PICTURES = {".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"}
 
@@ -106,7 +107,7 @@ def convert(path, text, names, found, repo, errors):
     lines = []
     for number, (line, code) in enumerate(split_code(text), 1):
         if not code:
-            line = LINK.sub(lambda m: f"{m[1]}[{m[2]}]({target(m[3], m[1], number)}{m[4]})", line)
+            line = LINK.sub(lambda m: m[1] or f"{m[3]}[{m[4]}]({target(m[5], m[3], number)}{m[6]})", line)
             m = REFERENCE.match(line)
             if m and not m[1].startswith("^"):
                 line = line.replace(m[2], target(m[2], "", number), 1)

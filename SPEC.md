@@ -186,11 +186,16 @@ tunnel is a sequence of frames:
  type 0  packet      body = one IP packet
  type 1  padded      body = packet length (2 bytes) | IP packet | padding
  type 2  parameters  body = JSON, server → client, always the first frame:
-                     {"v":1,"addresses":[…],"routes":[…],"dns":[…],"mtu":1280}
+                     {"v":1,"addresses":[…],"routes":[…],"dns":[…],"mtu":1280,
+                      "gateways":[…],"updates":true,"invite":"…"}
  type 3  keepalive   body is ignored
  type 4  update      body = JSON like type 2: the parameters changed (§6.6)
  type 5  updates     client → server: this client takes updates (§6.6)
 ```
+
+`gateways` are the server's own addresses in the tunnel. `updates` says that the
+server can send frame type 4; only then does a client send type 5. `invite` is
+the server's present invite. All three may be missing.
 
 A receiver ignores frame types it does not know. Each side sends a keepalive
 when it has sent nothing for 10 to 20 seconds and gives the session up after 60
@@ -451,7 +456,7 @@ to a device that says it takes them:
 | Krait | as Mamba | as Mamba | as Mamba |
 | Cobra | control `0 'w'` on its lanes | control `0 'u'` rev, len, JSON (TCP, no confirmation) | in the parameters |
 | Boa | frame type 5 | frame type 4 (JSON, like frame type 2) | in the parameters |
-| Viper | request header `Snakey-Updates: 1` | ROUTE_ADVERTISEMENT and DNS capsules (RFC 9484) | response header `Snakey-Invite`; a change ends the session (the gateways are in `Snakey-Gateways`) |
+| Viper | request header `Snakey-Updates: 1` | ROUTE_ADVERTISEMENT and DNS capsules (RFC 9484 and draft-ietf-masque-connect-ip-dns) | response header `Snakey-Invite`; a change ends the session (the gateways are in `Snakey-Gateways`) |
 
 Routes, DNS and the invite change in place. A change of addresses or MTU ends
 the session instead, and the device connects again; so does any change for a

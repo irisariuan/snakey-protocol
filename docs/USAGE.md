@@ -69,14 +69,15 @@ Keep it private. It does not let anyone in by itself.
 
 The wizard ends with a list of what is left to do. Usually that is:
 
-- **Open the ports** it names in the firewall. If the server is behind a router,
+- **Open the ports** it names in the firewall, and also TCP 7443 if you turned
+  Cobra on: the wizard does not list that one. If the server is behind a router,
   forward them. Krait, and Boa behind a Cloudflare Tunnel, need no open port.
 - **Let the server pass traffic on,** if devices should reach more than the
   server itself. On Linux:
 
   ```sh
-  sysctl -w net.ipv4.ip_forward=1
-  iptables -t nat -A POSTROUTING -s 10.99.0.0/24 -j MASQUERADE
+  sudo sysctl -w net.ipv4.ip_forward=1
+  sudo iptables -t nat -A POSTROUTING -s 10.99.0.0/24 -j MASQUERADE
   ```
 
   These two commands last until the next restart of the machine. Make them
@@ -114,6 +115,10 @@ To try it first without a service: `sudo snakey server -config snakey-server/ser
    device added                            config written
 ```
 
+`snakey device pair` also prints a QR code and a line that starts with
+`snakey-pair:`. They tell a device where the server is, for a program that scans
+or takes them. The icons are still needed.
+
 You can shorten names (`b rout`) and use spaces or commas between them. Type `?`
 to list all 64 icons. A wrong entry ends the wait on the server: run
 `snakey device pair` again, and it shows new icons.
@@ -129,7 +134,7 @@ the two. Pair on a network you trust. [Why this is safe](#how-pairing-stays-safe
 ```
  server                                  device
  ──────                                  ──────
- snakey device invite ── the invite ──▶  sudo snakey setup client
+ sudo snakey device invite ─ the invite ▶ sudo snakey setup client
                                            type a name, paste the invite
  sudo snakey device add phone ◀───────     prints a device code
    paste the device code                   (snakey-device:…)
@@ -157,8 +162,8 @@ the DNS settings. [What the client does](CLIENT.md) has the details.
 `sudo snakey device` opens a menu. Each action is also a command:
 
 ```sh
-snakey device list                          # name, address, protocols, pin
-snakey device show phone
+sudo snakey device list                     # name, address, protocols, pin
+sudo snakey device show phone
 sudo snakey device rename phone pixel       # the device keeps its key
 sudo snakey device address pixel 10.99.0.30
 sudo snakey device remove pixel             # its key is refused from then on
@@ -166,7 +171,7 @@ sudo snakey device remove pixel             # its key is refused from then on
 
 After a change, the command offers to **reload** the server service. A reload
 takes effect at once. Connected devices keep their sessions, or connect again by
-themselves when their address changed. If you run the
+themselves when their name or address changed. If you run the
 server without a service, send the process `SIGHUP`.
 
 The commands look for the server in `./snakey-server`, then in the folder that
@@ -180,6 +185,9 @@ own keys for as long as the first one keeps renewing it. This is off by default:
 ```sh
 sudo snakey device passes phone on
 ```
+
+This change needs a **restart** of the server, which the command offers. All
+devices connect again then.
 
 The device asks on TCP port 7444 of the server's tunnel address, so a firewall
 on the server must allow that port from the tunnel. See `snakey pass` in

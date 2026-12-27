@@ -40,7 +40,9 @@ jobs:
           auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.wiki.git"
           export GIT_TERMINAL_PROMPT=0
-          if ! git -c http.extraheader="$auth" clone --depth 1 "$url" "$RUNNER_TEMP/wiki"; then
+          if ! git -c http.extraheader="$auth" clone --depth 1 "$url" "$RUNNER_TEMP/wiki" 2> "$RUNNER_TEMP/error"; then
+            cat "$RUNNER_TEMP/error"
+            grep -qi 'not found' "$RUNNER_TEMP/error" || exit 1
             echo "::notice::There is no wiki yet. Save a first page at $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/wiki, then run this workflow again."
             exit 0
           fi

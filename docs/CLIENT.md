@@ -45,7 +45,8 @@ tunnel. The local network's resolver does not see your lookups.
 - The old settings are saved next to the config, in `client.dns-backup.json`. They
   come back when the client stops, or at its next start if it was killed.
 - While the tunnel is down with the kill switch on, lookups are dropped too.
-- A DNS server that the tunnel does not reach is not used. The log says so.
+- A DNS server on the server's own public address is not used, because that
+  address is reached outside the tunnel. The log says so.
 - An app or browser that does its own DNS over HTTPS or TLS is not affected.
 
 `"no_server_dns": true` leaves the system's DNS alone.
@@ -57,14 +58,16 @@ and up to 30 seconds after several.
 
 | What happened | What the client does |
 |---|---|
-| Less than about 45 s without network | The session usually goes on |
+| A short time without network | The session goes on. The limit is about 6 s for Cobra when its connections broke, 10 s for Krait, 35 s for Mamba, 45 s for Viper and 60 s for Boa |
 | The device slept for more than 30 s | It connects again at once when the device wakes |
 | The server restarted (Mamba) | It notices after 3 s without an answer and makes a new handshake |
 | The server changed its routes or DNS | It takes them during the session |
 | The server changed its address, ports or keys | It saves the new ones in `client.json`, unless `no_invite_updates` is set |
 
 The last row works when the server was set up with the wizard, and the device
-was connected when the server changed or restarted.
+was connected when the server changed or restarted. The addresses and ports come
+from `endpoints.json`, not from `server.json`. If you change a port or an address
+there, change it in [both files](CONFIG.md#other-files), then restart the server.
 
 ## Clocks
 

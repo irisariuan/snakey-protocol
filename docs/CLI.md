@@ -37,7 +37,7 @@ snakey device [COMMAND] [-dir DIR]
 
 | Command | What it does |
 |---|---|
-| (none) | A menu with everything below |
+| (none) | A menu with everything below except `passes` |
 | `list [-json]` | All devices: name, address, protocols, pin |
 | `show NAME` | One device in full |
 | `pair [NAME]` | Shows 5 colored icons and adds the device that they are entered on |
@@ -55,7 +55,10 @@ snakey device [COMMAND] [-dir DIR]
   `devices/NAME/`. Move that folder to the device.
 - Without `-dir` it uses `./snakey-server`, or the folder that the installed
   service uses.
-- After a change it offers to reload the installed service. `-restart` does so
+- `invite`, `pair` and `add` need the file `endpoints.json`, which the wizard
+  writes. [A server set up by hand](CONFIG.md#make-the-keys-by-hand) does not have it.
+- After a change it offers to reload the installed service. `passes` needs a
+  restart, and the command offers that instead. `-restart` does it
   without asking, and `-no-restart` leaves it.
 
 ## `snakey server` and `snakey client`
@@ -102,8 +105,8 @@ snakey path -server ADDR
 ```
 
 Shows the servers on the way, and which of them can be skipped. The client must be
-running. `ADDR` is the server's address in the tunnel, for a server that does not
-say it.
+running. `ADDR` is the server's address in the tunnel. Use it for a server that
+does not say it, and for a client with `no_kill_switch` or `no_routes`.
 
 ## `snakey pass`
 
@@ -164,7 +167,7 @@ snakey upgrade [-check] [-version TAG] [-force] [-no-restart]
 | Flag | Meaning |
 |---|---|
 | `-check` | Only says whether there is a newer release |
-| `-version` | Installs this release, such as `v0.8.0`. This also goes back to an older one |
+| `-version` | Installs this release, such as `v0.8.0`. This also goes back to an older one. A prerelease is only installed when you name it |
 | `-force` | Installs even if this version is already running |
 | `-no-restart` | Does not restart the snakey services afterwards |
 

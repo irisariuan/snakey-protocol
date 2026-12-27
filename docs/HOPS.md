@@ -15,7 +15,7 @@ On A, with the server already running:
 
 ```
 sudo snakey next set        # pair by B's icons, or paste B's invite
-snakey next show
+sudo snakey next show
 sudo snakey next off        # traffic leaves from A again
 ```
 

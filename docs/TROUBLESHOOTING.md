@@ -20,7 +20,7 @@ tail -f /var/log/snakey-server.log      # macOS
 | Check | How |
 |---|---|
 | Is the server running? | `snakey service status server` |
-| Does the server know the device? | `snakey device list` |
+| Does the server know the device? | `sudo snakey device list` |
 | May the device use this protocol? | The column PROTOCOLS of `snakey device list`. Without a Mamba key it cannot use Mamba, Cobra or Krait |
 | Did the server take the change? | `sudo snakey service reload server`, or restart it after a change of anything but devices, routes and DNS |
 | Is the port open? | Mamba 7443 and Viper 443 are UDP. Cobra 7443 and Boa 443 are TCP. Those are the wizard's defaults |
@@ -49,6 +49,11 @@ same on both sides, or another protocol.
 The interface and its routes go away with the program. The DNS settings may stay.
 Start the client again and stop it with Ctrl-C: it puts them back from
 `client.dns-backup.json`.
+
+On Linux, two kinds of routes can also stay: the route to the server, and routes
+that block IPv6 on a machine where the interface cannot carry it.
+`ip -6 route show type blackhole` lists the second kind. Delete them, or restart
+the machine.
 
 ## Krait finds no path
 

@@ -1,0 +1,55 @@
+name: docs
+
+# Checks the links between the documents, and copies the documents of main to
+# the wiki. GitHub makes a wiki only once a person has saved its first page;
+# until then the copy is skipped.
+
+on:
+  push:
+    branches: [main]
+    paths: ["**.md", ".github/wiki/**", ".github/workflows/docs.yml"]
+  pull_request:
+    paths: ["**.md", ".github/wiki/**", ".github/workflows/docs.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  links:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 .github/wiki/wiki.py
+
+  wiki:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: links
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    permissions:
+      contents: write # the wiki is a repository of its own with these rights
+    concurrency: wiki
+    steps:
+      - uses: actions/checkout@v4
+      - name: Copy the documents to the wiki
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.wiki.git"
+          export GIT_TERMINAL_PROMPT=0
+          if ! git -c http.extraheader="$auth" clone --depth 1 "$url" "$RUNNER_TEMP/wiki" 2> "$RUNNER_TEMP/error"; then
+            cat "$RUNNER_TEMP/error"
+            grep -qi 'not found' "$RUNNER_TEMP/error" || exit 1
+            echo "::notice::There is no wiki yet. Save a first page at $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/wiki, then run this workflow again."
+            exit 0
+          fi
+          python3 .github/wiki/wiki.py "$RUNNER_TEMP/wiki" "$GITHUB_REPOSITORY"
+          cd "$RUNNER_TEMP/wiki"
+          git add -A
+          git diff --cached --quiet && exit 0
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -qm "Documents of ${GITHUB_SHA}"
+          git -c http.extraheader="$auth" push

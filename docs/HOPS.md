@@ -15,7 +15,7 @@ On A, with the server already running:
 
 ```
 sudo snakey next set        # pair by B's icons, or paste B's invite
-snakey next show
+sudo snakey next show
 sudo snakey next off        # traffic leaves from A again
 ```
 
@@ -138,5 +138,6 @@ serves itself, so the device knows what not to send past it. A server reaches
 the next one's pass service through the session itself, not the system's
 network, where the next one's tunnel address usually is its own.
 
-`scripts/fasthop-e2e.sh` tests that. `scripts/hop-e2e.sh` runs a chain of three servers with real interfaces and
-checks for leaks while the next server is down.
+`scripts/hop-e2e.sh` runs a chain of three servers with real interfaces and checks
+for leaks while the next server is down. `scripts/fasthop-e2e.sh` tests the direct
+session.

@@ -1,12 +1,12 @@
 # Mamba
 
-Mamba is snakey's plain-UDP protocol. It was asked for with three goals:
-authorization in the first packet (no extra round trip), data in that same
-packet, and asymmetric keys. On top of that, the smallest header we could get.
+Mamba is snakey's plain-UDP protocol, and the fastest of the five. It has four
+goals: authorization in the first packet (no extra round trip), data in that same
+packet, a key pair of its own for every device, and the smallest possible header.
 
-## Does this exist already?
+Config name `mamba`. Code: `snakey/mamba`. To set it up, see [USAGE.md](USAGE.md).
 
-Partly, and that shaped the design:
+## How it compares with what exists
 
 - **WireGuard** authenticates in its first packet with public keys
   (`Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`), but that packet carries no
@@ -15,14 +15,14 @@ Partly, and that shaped the design:
 - **Viper** (snakey's HTTP/3 path) has a knock in the first packet, but the
   knock is a shared secret, and data waits for the TLS handshake and the
   CONNECT-IP request.
-- **The Noise framework** allows exactly what was asked: in a pattern where
+- **The Noise framework** allows exactly this: in a pattern where
   the initiator already knows the responder's static key (`IK`), the first
   message's payload is encrypted ("zero-RTT encryption"; [noise.md
   §7.7](https://noiseprotocol.org/noise.html), payload security properties:
   source 1, destination 2).
 
 So Mamba is Noise `IK` with the first IP packet inside message 1, which no
-deployed protocol we found does.
+deployed protocol that we found does.
 
 ## Handshake
 

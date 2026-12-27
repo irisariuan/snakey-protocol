@@ -5,26 +5,28 @@ First measured 2026-12-12 on emulated links. Raw numbers:
 
 Each dated section below is its own run on a shared machine, and the machine
 moves by a quarter or more between runs: compare numbers only inside one table,
-never across sections. The newest section is the current state.
+never across sections. The newest section comes first and is the current state.
+
+In the tables, `quic` is Viper and `ws` is Boa.
 
 ## Short answer
 
-- On links with delay and loss, snakey's fast path (QUIC) now matches
-  WireGuard and OpenVPN over UDP on speed, and keeps latency under load as
-  low as they do.
-- It did **not** before this change: with stock quic-go it ran at 2.8 Mbit/s
-  where WireGuard ran at 39 (50 Mbit/s link, 60 ms RTT, 1% loss). The cause
-  was quic-go's own congestion control on the tunnel's packets. It is now off
-  (see "The fix" below).
-- snakey's fallback (WebSocket over TCP) is slower on lossy links, as every
+- On links with delay and loss, Mamba and Viper match WireGuard and OpenVPN
+  over UDP on speed, and keep latency under load as low as they do.
+- Viper does so only because snakey turns off quic-go's own congestion
+  control: with it, Viper ran at 2.8 Mbit/s where WireGuard ran at 39
+  (see "Why quic-go is patched" below).
+- Boa (WebSocket over TCP) is slower on lossy links, as every
   TCP tunnel is, OpenVPN over TCP included. It is still faster than OpenVPN
   over TCP there.
 - On a link with no limit, where the CPU is the limit, Mamba, Cobra and Boa
-  now carry more than wireguard-go (WireGuard in user space) on this
+  carry more than wireguard-go (WireGuard in user space) on this
   machine, and Viper 80% of it down and 97% up (it carried a quarter before
   2026-12-17). Kernel WireGuard was not measured. See the next section.
-- Connecting takes one round trip more than WireGuard (the CONNECT-IP request
-  after the QUIC handshake), and is far faster than OpenVPN.
+- Viper takes one round trip more than WireGuard to connect (the CONNECT-IP
+  request after the QUIC handshake). Mamba connects fastest on every link with
+  delay. All are far faster than OpenVPN.
+- Krait was not measured here. Once connected it is Mamba on another path.
 
 ## Viper and Boa in batches (2026-12-17)
 
@@ -148,7 +150,7 @@ A second clean-link check, 5 runs alternating WireGuard and Mamba
 - Speed varies with load on the shared machine by up to 15% between runs at
   different times, so compare columns of one table, not across tables.
 
-## Mamba (second run, same machine)
+## Mamba before batching (2026-12-12)
 
 Mamba, snakey's plain-UDP protocol ([MAMBA.md](MAMBA.md)), measured with
 everything else again, 2 runs per cell (average), iperf3 10 s. Raw numbers:
@@ -174,10 +176,10 @@ other run's figure is shown.
   more round trip sooner.
 - On the unlimited link Mamba carries about twice what Viper does, but half
   of wireguard-go: both ends' CPU is the limit there, and Mamba's code is
-  simple (one reading goroutine per socket, no batching). That is where it
-  can still improve.
+  simple (one reading goroutine per socket, no batching). The batching above
+  changed that.
 
-## Results
+## First results: Viper, Boa, WireGuard and OpenVPN (2026-12-12)
 
 Median of 3 runs per cell. Each throughput test is one TCP stream (iperf3,
 8 s). "Down" means the server sends to the device. "RTT under load" is ping
@@ -223,9 +225,9 @@ Links (one-way delay is half the RTT):
 
 "none" is the same link with no tunnel, the upper limit.
 
-## The fix
+## Why quic-go is patched
 
-Stock quic-go v0.66.0 puts every QUIC DATAGRAM frame under its Reno
+Stock quic-go (v0.66.0 when this was measured) puts every QUIC DATAGRAM frame under its Reno
 congestion controller, which cuts its window to 70% on each lost packet. The
 TCP connection inside the tunnel already does the same thing, so on random
 loss the two controllers stack and the tunnel starves. RFC 9484 Section 10

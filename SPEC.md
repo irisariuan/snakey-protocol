@@ -1,15 +1,29 @@
-# snakey protocol — design specification (draft)
+# snakey specification
 
-Status: **draft, first implementation exists**. This document records the
-agreed design. [§14](#14-implementation-status) says which parts are built and
-tested and which are not. Every external technical claim is backed by a primary
-source, linked inline. Items that are **not yet verified** are listed in
-[§13](#13-open-items-and-unverified-claims) and must not be relied on until
-checked.
+This document describes how snakey works on the wire and why. It is for people
+who review, change or reimplement it. To set up a server, read
+[docs/USAGE.md](docs/USAGE.md).
 
-snakey is a **generic** tunnelling protocol. It is not tied to any other
-project. One motivating use is reaching a home router from a public network,
-but the protocol and this repository stand on their own.
+**Status: experimental, not independently reviewed.** The text describes what
+the code does. What is designed but not built says so. [§13](#13-open-items-and-unverified-claims)
+lists what is not verified, and [§14](#14-implementation-status) what is tested
+and how. Claims about other systems link to their primary source.
+
+**Contents:**
+[1 Goals](#1-goals-and-non-goals) ·
+[2 Threat model](#2-threat-model) ·
+[3 Terms](#3-terminology) ·
+[4 Transport](#4-transport) ·
+[5 Payload](#5-payload-modes) ·
+[6 Cryptography](#6-cryptography-and-authentication) ·
+[7 Traffic shape](#7-traffic-shape-hardening) ·
+[8 Congestion control](#8-congestion-control) ·
+[9 MTU](#9-mtu) ·
+[10 Program and library](#10-program-and-library) ·
+[11 Versions](#11-versions-and-compatibility) ·
+[12 Not built](#12-designed-but-not-built) ·
+[13 Open items](#13-open-items-and-unverified-claims) ·
+[14 Tests](#14-implementation-status)
 
 ---
 
@@ -17,68 +31,55 @@ but the protocol and this repository stand on their own.
 
 ### Goals
 
-1. **Low latency and higher throughput than common VPN protocols**
-   (WireGuard, OpenVPN) on an unfiltered network.
-2. **Privacy**: an observer learns neither the tunnelled content nor the
-   destinations inside the tunnel.
-3. **Reach through network filters** (corporate/school networks that block UDP
-   or inspect TLS) — a **secondary, best-effort** capability. The primary
-   deployment is Japan, where no national filter is expected, so this must never
-   cost the fast path its speed.
-4. **Generic payload**: carry whole IP packets (like a normal VPN) and, later,
-   individual proxied streams.
-5. Ship as a written spec, an importable Go library, and one standalone
-   `snakey` program that runs as either client or server.
+1. **Low latency and high speed** on an unfiltered network, level with or better
+   than WireGuard and OpenVPN.
+2. **Privacy:** an observer learns neither the content nor the destinations
+   inside the tunnel.
+3. **Reach** through networks that block UDP or inspect TLS. This is best effort,
+   and must not slow the fast protocols down.
+4. **Generic:** it carries whole IP packets, as a VPN does, and belongs to no other
+   project.
+5. A specification, a Go library, and one program that is a server or a client.
 
 ### Non-goals
 
-- snakey is **not** marketed as a guaranteed defence against a nation-state
-  censor doing active probing and traffic analysis at scale. Some measures here
-  raise that bar, but that adversary is explicitly out of scope for guarantees.
-- No custom cryptography. All confidentiality and authentication come from
-  TLS 1.3.
+- A guaranteed defence against a national censor that probes and analyses traffic
+  at scale. Some measures here make that harder, but nothing is promised.
+- New cryptography. Encryption and authentication come from TLS 1.3 (Viper, Boa)
+  and the Noise protocol framework (Mamba, Krait, Cobra), through existing
+  libraries.
 
-### The central trade-off (stated plainly)
+### The central trade-off
 
-No single tunnel is both the fastest and the most filter-resistant. snakey
-runs **two paths** and picks the best one available:
+No single tunnel is both the fastest and the hardest to filter. So snakey has
+several protocols, and a client tries them in a chosen order:
 
 ```
- PRIMARY  HTTP/3 over QUIC (UDP 443)      ← fast lane
-   1-RTT start, no head-of-line blocking,
-   connection migration, unreliable datagrams for IP packets
-   → aims to match/beat WireGuard, clearly beat OpenVPN-over-TCP
-
- FALLBACK HTTP/2 or HTTP/1.1 over TLS (TCP 443)  ← reach lane
-   used when UDP/QUIC is blocked (common on the networks above)
-   carries the tunnel inside TCP, so it slows on loss (TCP-over-TCP);
-   this is inherent to every TCP tunnel, not a snakey defect
-
- CDN      WebSocket over TLS (TCP 443)             ← CDN / IP-hiding lane
-   carries the tunnel inside a WebSocket so it can pass through an
-   HTTP CDN (e.g. Cloudflare), which hides the server's real IP;
-   TCP-based, and the CDN terminates the outer TLS (see §6.5)
+ fast, plain UDP            Mamba                     least overhead
+ fast, no open port         Krait                     Mamba on a path found with ICE
+ fast, looks like the web   Viper  HTTP/3 on QUIC     UDP 443
+ UDP is blocked             Cobra  several TCP        does not look like HTTP
+ hide the server's address  Boa    WebSocket on TLS   TCP 443, through a CDN
 ```
 
-Goal 1 (speed) is delivered on the UDP path, which is the normal case at home
-and on most public Wi-Fi. On a heavy filter that blocks UDP, snakey stays
-*working* via the fallback but is no longer the fastest tunnel. This is an
-accepted, documented limit, not a bug.
+A tunnel over TCP slows down on a lossy link, because the TCP connections inside
+it react to the same loss again. That is true of every such tunnel. Cobra limits
+it, and Boa does not.
 
 ---
 
 ## 2. Threat model
 
-**Primary environment: Japan, no national censorship expected.** The design is
-driven by privacy against a passive observer, not by circumvention. The
-enterprise/school filter case below is kept as a **secondary, best-effort**
-capability and must not slow the fast path.
+The design assumes a country without national censorship. It is driven by privacy
+against a passive observer, not by circumvention. Company and school filters are
+a **secondary, best-effort** case.
 
 Adversaries snakey is designed to resist:
 
-- **Passive on-path observer** (ISP, Wi-Fi operator) — *primary*: sees only
-  what looks like an ordinary HTTP/3 or HTTPS session to a web server, and
-  learns neither the content nor the destinations inside the tunnel.
+- **Passive on-path observer** (ISP, Wi-Fi operator) — *primary*: learns neither the
+  content nor the destinations inside the tunnel. With Viper and Boa the session
+  also looks like ordinary HTTP/3 or HTTPS. With Mamba, Krait and Cobra it does
+  not: it is encrypted traffic of an unknown kind.
 - **Enterprise / school filter with TLS inspection** — *secondary / best
   effort*: these deployments
   deliberately block QUIC on UDP 80/443 to force browsers down to TLS they can
@@ -87,7 +88,7 @@ Adversaries snakey is designed to resist:
   separate sessions, client↔firewall and firewall↔server
   ([Palo Alto SSL Forward Proxy][pan-sslfp]). That same document states the
   firewall **cannot decrypt sessions that use client authentication or pinned
-  certificates**. snakey uses exactly those two properties as its defence (see
+  certificates**. Viper and Boa use exactly those two properties as their defence (see
   [§6](#6-cryptography-and-authentication)).
 - **Active prober** that connects to a suspected snakey server to see how it
   answers. The server must give an unauthenticated prober nothing useful
@@ -122,10 +123,9 @@ decrypted and filtered by SNI at the border ([Zohaib et al., USENIX Security
 - **Krait** — Mamba on a direct path found with ICE through a meeting point,
   for a server that cannot be reached (§4.8, [docs/KRAIT.md](docs/KRAIT.md)).
   Config name `krait`.
-- **Fast path** — Viper (older name, still used in this document).
-- **Reach path** — HTTP/2 or HTTP/1.1 over TLS / TCP transport.
-- **IP mode** — whole IP packets are tunnelled (default).
-- **Stream mode** — individual TCP connections (and UDP flows) are proxied.
+- **Fast path** — an older name for Viper, still used in this document and in the
+  code.
+- **CDN path**, **WebSocket path** — older names for Boa.
 
 ---
 
@@ -133,14 +133,14 @@ decrypted and filtered by SNI at the border ([Zohaib et al., USENIX Security
 
 ### 4.1 Standards base
 
-The tunnel uses **MASQUE CONNECT-IP**, the IETF standard for carrying IP packets
+Viper uses **MASQUE CONNECT-IP**, the IETF standard for carrying IP packets
 inside HTTP ([RFC 9484][rfc9484]). This gives snakey a real HTTP session as its
 outer shape — the best available disguise *as* HTTP — and lets tested libraries
 carry the risky parts. The Go implementation is
 [`connect-ip-go`][connectipgo] (v0.8.0, 2026‑11‑24, MIT), built on
 [`quic-go`][quicgo] (v0.67.0, requires Go 1.26).
 
-### 4.2 Fast path — HTTP/3
+### 4.2 Viper — HTTP/3 (the fast path)
 
 - QUIC on UDP port 443, HTTP/3, Extended CONNECT (RFC 9484 §3).
 - IP packets ride in **HTTP Datagrams / QUIC DATAGRAM frames** (unreliable), so
@@ -148,26 +148,13 @@ carry the risky parts. The Go implementation is
   decides. RFC 9484 §10 recommends HTTP/3 precisely so the DATAGRAM frame can be
   used.
 
-### 4.3 Reach path — HTTP/2 / HTTP/1.1 over TLS
+### 4.3 HTTP/2 and HTTP/1.1 over TLS
 
-> **Not built.** `connect-ip-go` v0.8.0 implements CONNECT-IP over HTTP/3 only
-> (its README: "allowing the proxying of IP packets in HTTP/3"), so there is no
-> library to carry this path. The WebSocket transport of §4.4 is the TCP
-> transport that exists: used without a CDN (the server's own TLS on TCP 443) it
-> does the reach path's job when UDP is blocked. This section is kept as design
-> only.
+Not built, see [§12](#12-designed-but-not-built).
 
-- RFC 9484 is defined over HTTP/2 (Extended CONNECT) and HTTP/1.1 (Upgrade)
-  as well as HTTP/3; over HTTP/1.x, opportunistic packet sending is disallowed
-  for request-smuggling reasons (RFC 9484 §11).
-- Over TCP, IP packets travel in HTTP Datagram **capsules** on the request
-  stream (reliable, ordered). This is the TCP-over-TCP path and its performance
-  limit is accepted per [§1](#the-central-trade-off-stated-plainly).
+### 4.4 Boa — WebSocket over TLS (the CDN path)
 
-### 4.4 CDN path — WebSocket over TLS
-
-A third transport lets snakey run **through an HTTP CDN** (the user has
-Cloudflare domains). The tunnel is carried inside a **WebSocket**
+Boa runs **through an HTTP CDN**. The tunnel is carried inside a **WebSocket**
 ([RFC 6455][rfc6455]) over TLS on port 443. A CDN proxies this as ordinary web
 traffic and answers from the CDN's own addresses, so the server's real IP is
 not exposed.
@@ -175,13 +162,13 @@ not exposed.
 - **Supported by Cloudflare on all plans, free included**, proxied "without
   additional configuration" ([Cloudflare WebSockets][cf-ws]). No Spectrum or
   Enterprise plan is needed for this (unlike raw TCP/UDP).
-- **TCP-based**, so this is a reach / IP-hiding lane, not a speed lane. The same
-  TCP-over-TCP limit as the fallback path applies.
+- **TCP-based**, so it is for reach and for hiding the address, not for
+  speed ([§1](#the-central-trade-off)).
 - **MASQUE CONNECT-IP is not used here.** A CDN will not pass Extended CONNECT
   or HTTP Datagrams through to the origin; it connects to the origin over
   HTTP/1.1 or HTTP/2 ([Cloudflare: HTTP/2 to origin][cf-h2]), never HTTP/3. So
-  the WebSocket carries the tunnel payload directly (IP packets, framed, or
-  stream-mode data) rather than CONNECT-IP capsules.
+  the WebSocket carries the tunnel payload directly (framed IP
+  packets) rather than CONNECT-IP capsules.
 - **Keepalive:** the CDN closes idle WebSockets, so this mode sends periodic
   pings ([Cloudflare WebSockets][cf-ws]).
 - **End-to-end security:** because the CDN terminates the outer TLS, this mode
@@ -199,9 +186,16 @@ tunnel is a sequence of frames:
  type 0  packet      body = one IP packet
  type 1  padded      body = packet length (2 bytes) | IP packet | padding
  type 2  parameters  body = JSON, server → client, always the first frame:
-                     {"v":1,"addresses":[…],"routes":[…],"dns":[…],"mtu":1280}
+                     {"v":1,"addresses":[…],"routes":[…],"dns":[…],"mtu":1280,
+                      "gateways":[…],"updates":true,"invite":"…"}
  type 3  keepalive   body is ignored
+ type 4  update      body = JSON like type 2: the parameters changed (§6.6)
+ type 5  updates     client → server: this client takes updates (§6.6)
 ```
+
+`gateways` are the server's own addresses in the tunnel. `updates` says that the
+server can send frame type 4; only then does a client send type 5. `invite` is
+the server's present invite. All three may be missing.
 
 A receiver ignores frame types it does not know. Each side sends a keepalive
 when it has sent nothing for 10 to 20 seconds and gives the session up after 60
@@ -209,15 +203,24 @@ seconds without any frame. The server sends nothing before the inner handshake
 has succeeded. Requests for any other path, and requests that are not a
 WebSocket upgrade, get the plain 404 of an empty web server.
 
-This mode is **optional** and off by default. It is selected explicitly for a
-CDN endpoint; it does not replace the direct fast path, which stays primary for
-everyone not behind a CDN.
+Without a CDN the server does the outer TLS itself, with its own key (`ws_tls`).
+Boa then hides nothing, but still works where UDP is blocked.
+
+### 4.5 Choosing a protocol
+
+The client tries its configured protocols **in order**, one after the other, and
+takes the first that connects. Each try has 5 seconds, and Krait 10. The order when
+none is configured is Mamba, Krait, Cobra, Viper, Boa.
+
+A silent server never says no, so a blocked protocol costs its full time before
+the next one starts. When a device connects again with another protocol, the
+server moves it over and closes the old session.
 
 ### 4.6 Mamba — plain UDP
 
-Added after this spec was agreed, on request: authorization and data in the
-first packet, asymmetric keys, the smallest header. It does not look like
-HTTP; it trades disguise for size and speed.
+Authorization and data in the first packet, a key pair for each device, and the
+smallest header. It does not look like HTTP: it trades disguise for size and
+speed.
 
 - Handshake `Noise_IK_25519_ChaChaPoly_BLAKE2s` (Noise spec, pattern `IK`):
   message 1 already carries the first IP packet, encrypted to the server's
@@ -229,7 +232,7 @@ HTTP; it trades disguise for size and speed.
 - Data: 4-byte truncated counter + ChaCha20-Poly1305, 20 bytes per packet, no
   session index (sessions found by source address, roaming by trial
   decryption).
-- Separate X25519 key pair per device and per server (the person's choice).
+- An X25519 key pair per device and per server, separate from the TLS keys.
 - Goodbye: a client that closes sends a data packet whose plaintext is the
   single byte 0 (never an IP packet, never a keepalive), twice; the server
   ends the session at once instead of after 60 s of silence. Older servers
@@ -240,9 +243,9 @@ HTTP; it trades disguise for size and speed.
 
 ### 4.7 Cobra — plain TCP
 
-Added on request (2026-12-15): a fast protocol over TCP, for networks that
-block UDP. The person's choices: several parallel TCP connections against
-head-of-line blocking, plain encrypted bytes on the wire, and the Mamba keys.
+A fast protocol over TCP, for networks that block UDP. It uses several TCP
+connections at once against head-of-line blocking, sends plain encrypted bytes,
+and takes the Mamba keys.
 
 - Handshake as Mamba (§4.6) on the first TCP connection, prologue
   `snakey-cobra/1`, with a masked length after `e` and mac1 at the end;
@@ -253,14 +256,14 @@ head-of-line blocking, plain encrypted bytes on the wire, and the Mamba keys.
   with the frame number as nonce: 18 bytes per packet.
 - Short queues: `TCP_NOTSENT_LOWAT` 128 KiB, 256 packets per lane, drop
   when full. Optional kernel congestion control (`bbr`).
-- Opt-in passthrough (also on Mamba): payloads already encrypted end to end
+- Opt-in passthrough (also on Mamba and Krait): payloads already encrypted end to end
   get only their headers encrypted (`snakey/passthru`).
 - Details and the comparison with Boa: [docs/COBRA.md](docs/COBRA.md).
 
 ### 4.8 Krait — through routers nobody can change
 
-Added on request (2026-12-22): a protocol based on WebRTC, for a server that
-has no open port and a router that cannot be configured.
+For a server without an open port, behind a router that cannot be configured.
+It finds a direct path the way WebRTC does.
 
 - From WebRTC: ICE checks (RFC 8445) with STUN (RFC 8489), and an offer and
   an answer swapped through a third party. Not DTLS and SCTP: Mamba (§4.6)
@@ -276,7 +279,7 @@ has no open port and a router that cannot be configured.
 
 ### 4.9 Chains of servers
 
-Added on request (2026-12-23): a server can pass its devices' traffic on to a
+A server can pass its devices' traffic on to a
 next server, as an ordinary device of that one.
 
 - No change on the wire: a chain is a row of independent sessions, over any of
@@ -292,39 +295,17 @@ next server, as an ordinary device of that one.
   (`through`); programs that do not know it refuse it and use the chain.
 - Setup, limits and details: [docs/HOPS.md](docs/HOPS.md).
 
-### 4.5 Path selection
-
-On connect, the client attempts the fast path and the reach path and uses the
-first that completes a tunnel (a "happy-eyeballs"-style race; exact timing is an
-implementation detail of the library, to be tuned). If UDP 443 is blocked, the
-fast path simply fails and the reach path is used. Re-probe for the fast path
-periodically so a device that moved to a better network upgrades itself.
-
-As built today: the client tries its configured transports **in order**, one
-after the other, with a 5 second limit each (10 for Krait), and takes the first that works. A
-silent server never says no, so a blocked fast path costs the full 5 seconds
-before the fallback starts. Racing and periodic re-probing are not built. When
-a device connects again on another transport the server moves it over and
-closes the old session.
-
 ---
 
 ## 5. Payload modes
 
-| Mode | What it carries | How | Status |
-|------|-----------------|-----|--------|
-| **IP mode** (default) | whole IP packets via a virtual interface (TUN) | CONNECT-IP + HTTP Datagrams | v1 |
-| **Stream mode** | one TCP connection per stream; UDP flows separately | CONNECT / CONNECT-UDP ([RFC 9298][rfc9298]) | later |
+snakey carries **whole IP packets**, through a virtual network interface (TUN) in
+the `snakey` program, or through the packet source of a program that uses the
+library. A plain network interface is the most useful form of a generic tunnel,
+because every protocol works over it. Carrying single connections as streams is
+not built ([§12](#12-designed-but-not-built)).
 
-On the direct fast and reach paths these ride MASQUE CONNECT-IP. On the
-[CDN path](#44-cdn-path--websocket-over-tls) the same IP-mode or stream-mode
-payload is carried directly inside the WebSocket instead (no CONNECT-IP).
-
-IP mode is chosen as the default because a generic tunnel is most useful as a
-plain network interface that every protocol works over. Stream mode is additive
-and does not change IP mode.
-
-Address assignment and route advertisement use the CONNECT-IP capsules already
+On Viper, address assignment and route advertisement use the CONNECT-IP capsules already
 implemented in `connect-ip-go` (ADDRESS_ASSIGN, ADDRESS_REQUEST,
 ROUTE_ADVERTISEMENT; also DNS/PREF64 from draft-ietf-masque-connect-ip-dns).
 
@@ -334,14 +315,18 @@ ROUTE_ADVERTISEMENT; also DNS/PREF64 from draft-ietf-masque-connect-ip-dns).
 
 ### 6.1 Encryption
 
-- **TLS 1.3 only**, as provided by Go's `crypto/tls`. No second hand-rolled
-  layer. Go 1.24+ enables the post-quantum hybrid key exchange
+Mamba, Krait and Cobra use Noise IK (X25519, ChaCha20-Poly1305, BLAKE2s), see
+[§4.6](#46-mamba--plain-udp) to [§4.8](#48-krait--through-routers-nobody-can-change).
+Their key exchange is not post-quantum. The rest of this section is about Viper and
+Boa.
+
+- **TLS 1.3 only**, as provided by Go's `crypto/tls`. Go 1.24+ enables the post-quantum hybrid key exchange
   **X25519MLKEM768** by default ([Go 1.24 release notes][go124]), so the key
   exchange is already post-quantum without extra work.
 
 ### 6.2 Device identity — mutual TLS
 
-- **One key pair per device** (the client's answer). Each device holds its own
+- **One key pair per device.** Each device holds its own
   certificate/key; the server keeps a list of allowed client certificates.
 - Authentication is **mutual TLS**: the server requests a client certificate in
   the TLS handshake and refuses any peer without a valid one. The credential
@@ -357,9 +342,9 @@ ROUTE_ADVERTISEMENT; also DNS/PREF64 from draft-ietf-masque-connect-ip-dns).
 
 ### 6.4 Behaviour toward unauthenticated peers
 
-The user asked for a server that reveals nothing to strangers ("stay silent").
-Combined with mutual TLS, the intent is: a peer that cannot present a valid
-client certificate learns nothing and gets no tunnel.
+A peer without a key that the server accepts learns nothing and gets no tunnel.
+Mamba, Krait and Cobra answer only messages that check out. Viper needs the knock
+below for that.
 
 #### The knock (fast path)
 
@@ -410,8 +395,8 @@ only decides whether the server answers at all.
 - **A 20-byte connection ID** is allowed by QUIC v1 but is longer than most
   clients use, so it is one more thing that makes the client's packets
   recognisable as snakey to someone who knows snakey.
-- On the WebSocket path the listening TCP port still accepts connections; the
-  server there answers like an empty web server ([§4.4](#44-cdn-path--websocket-over-tls)).
+- On the WebSocket path the listening TCP port accepts connections; the
+  server there answers like an empty web server ([§4.4](#44-boa--websocket-over-tls-the-cdn-path)).
   Behind a Cloudflare Tunnel there is no listening port on the public address
   at all.
 
@@ -427,7 +412,7 @@ only decides whether the server answers at all.
 
 ### 6.5 CDN mode inner layer
 
-This applies only to the [CDN path](#44-cdn-path--websocket-over-tls). A CDN
+This applies only to the [CDN path](#44-boa--websocket-over-tls-the-cdn-path). A CDN
 such as Cloudflare terminates the outer TLS — it holds the certificate for the
 domain and decrypts the traffic to proxy it. Two consequences:
 
@@ -443,7 +428,7 @@ middlebox genuinely sits in the path. The inner channel carries the real device
 authentication (per-device keys) and encryption, so the CDN relays ciphertext it
 cannot read.
 
-**Decided (2026-12-12): the inner channel is a second TLS 1.3 session**, Go's
+**The inner channel is a second TLS 1.3 session**, Go's
 `crypto/tls` again, with ALPN `snakey-ws/1`. It uses the same device keys, the
 same allow-list and the same pinned server key as the fast path, so a device
 needs one key pair for both transports and nothing new is invented. The cost is
@@ -453,9 +438,9 @@ padding ([§7](#7-traffic-shape-hardening)) is applied to it.
 
 ### 6.6 Session setup
 
-- **0-RTT is off** at first. Every connect waits one round trip before data
-  flows, which removes 0-RTT replay risk; a tunnel lives for hours, so one saved
-  RTT matters little. QUIC connection migration keeps a session alive across
+- **0-RTT is off** on Viper and Boa. Every connect waits before data flows, which
+  removes the replay risk of 0-RTT; a tunnel lives for hours, so one saved round
+  trip matters little. (Mamba and Cobra have data in their first message, §4.6.) QUIC connection migration keeps a session alive across
   network changes without a new handshake.
 
 #### Server changes during a session
@@ -471,7 +456,7 @@ to a device that says it takes them:
 | Krait | as Mamba | as Mamba | as Mamba |
 | Cobra | control `0 'w'` on its lanes | control `0 'u'` rev, len, JSON (TCP, no confirmation) | in the parameters |
 | Boa | frame type 5 | frame type 4 (JSON, like frame type 2) | in the parameters |
-| Viper | request header `Snakey-Updates: 1` | ROUTE_ADVERTISEMENT and DNS capsules (RFC 9484) | response header `Snakey-Invite`; a change ends the session (the gateways are in `Snakey-Gateways`) |
+| Viper | request header `Snakey-Updates: 1` | ROUTE_ADVERTISEMENT and DNS capsules (RFC 9484 and draft-ietf-masque-connect-ip-dns) | response header `Snakey-Invite`; a change ends the session (the gateways are in `Snakey-Gateways`) |
 
 Routes, DNS and the invite change in place. A change of addresses or MTU ends
 the session instead, and the device connects again; so does any change for a
@@ -515,8 +500,8 @@ key. Package `snakey/pass`.
    server knows the caller by the request's source address, which inside the
    tunnel is the caller's own tunnel address: the router drops packets whose
    source does not belong to the session (§ `tunnel.Router`). The service is
-   bound to the tunnel addresses only. Mamba and Boa now tell clients the
-   server's tunnel addresses (`gateways` in the session parameters; older
+   bound to the tunnel addresses only. Servers tell clients their
+   tunnel addresses (`gateways` in the session parameters; older
    clients ignore it; Viper does in a response
    header). For older servers `pass.Gateways` guesses from the announced DNS
    and routes.
@@ -557,7 +542,7 @@ service must never be reachable from outside the tunnel.
   everywhere is not worth the speed loss for this threat model).
 - **How it is applied.** The first 32 packets in each direction are shaped.
   On the WebSocket path each of those frames gets 0 to 512 random bytes of
-  padding (frame type 1, [§4.4](#44-cdn-path--websocket-over-tls)). On the fast
+  padding (frame type 1, [§4.4](#44-boa--websocket-over-tls-the-cdn-path)). On the fast
   path IP packets travel as QUIC datagrams in the standard CONNECT-IP format,
   which has no padding field, so 0 to 2 dummy packets of random size ("chaff")
   are sent next to each of those packets instead. A chaff packet is a
@@ -568,8 +553,8 @@ service must never be reachable from outside the tunnel.
   products; chaff never leaves the two tunnel endpoints, but a registered
   CONNECT-IP way to pad would be the cleaner fix. The QUIC handshake itself is not touched: QUIC already pads a
   client's first packets to 1200 bytes ([RFC 9000 §14.1][rfc9000]).
-- **Connection fingerprint:** v1 uses the Go TLS/QUIC stack as-is ("plain Go
-  everywhere"). Note for review: against enterprise DPI that flags unknown TLS
+- **Connection fingerprint:** Viper and Boa use the Go TLS and QUIC code as it is.
+  Against enterprise DPI that flags unknown TLS
   clients this is a weakness; browser-mimicking libraries exist
   ([uTLS][utls] for TLS; [uquic][uquic] for QUIC) but uquic's last release is
   May 2024 and is treated as stale. Revisit only if measurements show the plain
@@ -582,7 +567,7 @@ service must never be reachable from outside the tunnel.
 
 ## 8. Congestion control
 
-- **Decision so far: no congestion control on the outer QUIC connection.**
+- **No congestion control on Viper's outer QUIC connection by default.**
   The IP packets in the tunnel belong to connections (TCP, QUIC, games, calls)
   that already run their own congestion control. RFC 9484 §10 says proxied
   traffic meets at least two controllers and that the outer connection **MAY
@@ -620,9 +605,7 @@ service must never be reachable from outside the tunnel.
   `apernet/quic-go`: every ACK and loss is handed to it as one batch
   (`OnCongestionEventEx`) and it sees the bytes in flight when a packet is
   sent. Measured: downloads match the default; uploads on lossy links were
-  sometimes far slower ([docs/BENCHMARK.md](docs/BENCHMARK.md)). It would
-  matter most for stream mode (§5), where snakey itself carries TCP data in
-  QUIC streams. Why not the fork itself: the tag
+  sometimes far slower ([docs/BENCHMARK.md](docs/BENCHMARK.md)). Why not the fork itself: the tag
   `v0.65.0` that the Go module proxy serves for [`apernet/quic-go`][apernet]
   has no congestion-control hook in its public API; the Hysteria project pins
   an untagged commit of that fork (`v0.65.1-0.20261109005002-2895f039137a`)
@@ -654,66 +637,47 @@ service must never be reachable from outside the tunnel.
 
 ---
 
-## 10. Deliverables and repository layout
+## 10. Program and library
 
-The repo delivers a spec, a library, and one program (the client's answer).
-Proposed layout (no other project's code is imported):
+The module `github.com/irisariuan/snakey-protocol` holds the library (`snakey/…`)
+and the program (`cmd/snakey`). The [README](README.md#layout) lists the packages.
+The program is described in [docs/USAGE.md](docs/USAGE.md),
+[docs/CLI.md](docs/CLI.md) and [docs/CONFIG.md](docs/CONFIG.md).
 
-```
-snakey-protocol/
-  SPEC.md                 ← this document
-  go.mod                  ← module github.com/irisariuan/snakey-protocol
-  snakey/                 ← library packages (importable)
-    transport/            ← fast-path + reach-path + CDN(WebSocket) dialing, racing
-    tunnel/               ← CONNECT-IP wiring over connect-ip-go
-    cdn/                  ← WebSocket-over-TLS transport + inner channel (CDN mode)
-    auth/                 ← mutual-TLS config, client allow-list, pinning
-    shape/                ← start-of-connection padding
-  cmd/snakey/             ← standalone client/server binary
-  docs/                   ← diagrams, test notes
-```
-
-First real test targets (the client's answer: **both**):
-
-1. Device → home router (router runs the server).
-2. Router → rented cloud server (router is the client).
-
-The protocol is identical in both directions; only the test setup differs.
-
-### Deployment modes (kept, user selects per situation)
-
-Both transports ship and the operator chooses per situation; neither is removed:
-
-- **Fast UDP** — direct HTTP/3 / QUIC to the server. Lowest latency and highest
-  throughput. Exposes the server's IP and needs an open port 443. Use on trusted
-  networks and when speed matters most.
-- **Slower WS** — WebSocket over TLS behind a CDN (Cloudflare), ideally via
-  Cloudflare Tunnel so no inbound port is open and the server's IP is never
-  exposed. TCP-speed, with the inner encrypted channel ([§6.5](#65-cdn-mode-inner-layer))
-  so the CDN cannot read the tunnel. Use when the home IP must stay off the
-  public radar.
-
-The client can be configured with both endpoints and pick, or prefer one.
+A program that uses the library gives it packets through `tunnel.Device` and calls
+`transport.Dial` and `tunnel.Pump`. No code of another project is in this
+repository, and nothing here depends on one.
 
 ---
 
-## 11. Compatibility with existing tools
+## 11. Versions and compatibility
 
-snakey is standalone. Any project (including a router daemon or a client app)
-can later import the `snakey` library or run the `snakey` binary. No assumption
-is made about those projects here, and none of their code lives in this repo.
+Older and newer versions are meant to work together. Each new ability is announced by the side
+that has it, and is used only when both do:
+
+| Ability | How it is announced |
+|---|---|
+| Changes during a session | `Updates` in the session parameters, and the device's answer (§6.6) |
+| Passthrough on Mamba | `Passthrough` in the session parameters, and the client's control message |
+| Tokens for a server further on | token version 2, which older programs refuse (§4.9) |
+| Pairing with colored icons | a bit in the first keys; otherwise both sides compare 7 icons |
+
+An invite, a device code and a pass token each carry a version number. A program
+refuses a version that it does not know.
 
 ---
 
-## 12. Build order (proposed, for after this spec is approved)
+## 12. Designed, but not built
 
-1. Module skeleton + `transport` (fast path, then reach path, then racing).
-2. `tunnel` — CONNECT-IP in IP mode over a TUN device.
-3. `auth` — mutual TLS, client allow-list, server pinning.
-4. `shape` — start-of-connection padding.
-5. BBR fork/patch evaluation and wiring (measure Reno first, as a baseline).
-6. `cmd/snakey` client/server, then the two test setups.
-7. Stream mode (CONNECT / CONNECT-UDP) as a later addition.
+- **CONNECT-IP over HTTP/2 and HTTP/1.1.** RFC 9484 defines both, but
+  `connect-ip-go` v0.8.0 has only HTTP/3. Cobra and Boa do the job where UDP is
+  blocked.
+- **Trying protocols at the same time,** and going back to a faster one later
+  without a new connection.
+- **Streams instead of packets** (CONNECT, and CONNECT-UDP of [RFC 9298][rfc9298]).
+- **0-RTT on Viper** (§6.6).
+- **A relay (TURN) for Krait** (§4.8).
+- **Sessions inside sessions** along a chain of servers (§4.9).
 
 ---
 
@@ -730,24 +694,21 @@ These are **not** relied on anywhere above as settled fact:
 3. **BBR for quic-go** — *built as an option (§8), off by default.* Open: why
    BBR's uploads on lossy links sometimes stay slow after a period of
    ACK-only traffic; no BBR version 2 or 3.
-4. **Stream mode** — not built. CONNECT-UDP (RFC 9298) support in the chosen
-   libraries not yet checked (§5).
+4. **Krait, Cobra and Mamba against analysis** — how easily an observer can
+   recognise them by size and timing has not been measured.
 5. **0-RTT replay specifics** — RFC 9001 §9.2 wording not yet read in full
    (source page was truncated); not needed while 0-RTT is off, but required
    before it is ever enabled.
-6. **Router reachability** — a home server needs inbound UDP+TCP 443; whether
-   the router has a public IP (vs CGNAT) and whether 443 is free (router web UI
-   / remote-access features may hold it) is unknown pending the user's answers.
+6. **Home servers** — every protocol but Krait, and Boa behind a tunnel, needs an
+   open port, so a public address. A router may already use port 443 itself.
 7. **CDN mode inner channel** — *resolved: inner TLS 1.3, framing in §4.4.*
    Not checked: the transport has **not been run through Cloudflare** yet, only
    directly and through a local stand-in for the CDN.
 8. **CDN terms / performance** — Cloudflare's idle-timeout value (keepalive
    interval) and whether the intended traffic volume fits Cloudflare's terms of
    service for the free proxy are unconfirmed (§4.4).
-9. **Router CPU crypto** — whether the user's router CPU has hardware AES
-   (affects whether AES-GCM or ChaCha20-Poly1305 is the faster cipher) is
-   unknown pending the router model. Go has arm64 AES assembly but no 32-bit ARM
-   AES assembly.
+9. **Speed on routers** — not measured. Go has AES in assembly for arm64, but not
+   for 32-bit Arm.
 
 10. **Speed against WireGuard and OpenVPN** — *measured on emulated links on
     one machine ([docs/BENCHMARK.md](docs/BENCHMARK.md)).* Not measured: real
@@ -756,10 +717,12 @@ These are **not** relied on anywhere above as settled fact:
 11. **Outer congestion control for datagrams** — *built: off, through a patched
     copy of quic-go (§8).* The patch must be carried to each new quic-go
     release by hand until quic-go offers such a switch itself.
-12. **Platforms** — built and run on Linux x86-64 only. It cross-compiles for
-    Linux arm64 and macOS; the macOS interface setup has never been run. No
-    Windows, iOS or Android packet interface exists (an app supplies its own
-    through the `tunnel.Device` interface).
+12. **Platforms** — the end-to-end tests run on Linux x86-64. On macOS, CI runs the
+    unit tests of most packages, sets up a real `utun` interface with its routes,
+    and starts a server as a service, but no tunnel between two machines. On
+    Windows, CI runs the unit tests of most of the library, not of Cobra; there is no
+    `snakey` program. An app brings its own packet interface through
+    `tunnel.Device`, as the Snake Apps do.
 13. **IPv6 inside the tunnel** — the code handles both IP versions, but the
     test machine's kernel has no IPv6, so only IPv4 has been run.
 14. **DNS on the client** — *built:* the `snakey` client points the system at
@@ -792,8 +755,7 @@ These are **not** relied on anywhere above as settled fact:
     (§4.6). No cookie mechanism under load (WireGuard's mac2). The early packet
     is only used by the `snakey` client, which takes the newest packet waiting
     in its interface; with `no_kill_switch` there is no interface before the
-    first connection, so no early packet. IPv6 underneath, macOS and routers
-    not tested.
+    first connection, so no early packet. IPv6 underneath is not tested.
 
 19. **Krait** — not run between real homes, on mobile networks, over IPv6, or
     with its meeting point deployed on Cloudflare; no relay; no security
@@ -804,8 +766,9 @@ These are **not** relied on anywhere above as settled fact:
 
 ## 14. Implementation status
 
-Built in this repository (Go 1.26, `quic-go` v0.67.0, `connect-ip-go` v0.8.0,
-`coder/websocket` v1.8.17, `golang.zx2c4.com/wireguard/tun`):
+Dependencies: Go 1.26.12, `quic-go` v0.67.0 and `connect-ip-go` v0.8.0 (both
+patched, in `third_party`), `coder/websocket` v1.8.17, `flynn/noise` v1.1.0,
+`golang.zx2c4.com/wireguard/tun`.
 
 | Part | Where | Tested how |
 |------|-------|------------|
@@ -823,18 +786,10 @@ Built in this repository (Go 1.26, `quic-go` v0.67.0, `connect-ip-go` v0.8.0,
 | Mamba (Noise IK over UDP, data in the first packet), `snakey mambakey`; batched send/receive (sendmmsg/recvmmsg), encryption on several cores, UDP GSO/GRO (`mamba_no_offload` / `no_offload` to turn off), new handshake after 3 s unanswered | `snakey/mamba`, `snakey/tunnel/batch.go`, `cmd/snakey` | unit tests: both directions, first packet in the handshake, silence to garbage / unknown keys / wrong server key, replayed message 1, stale timestamp, rekey, roaming, spoofed source, counter rebuilding, replay window (also with one session's packets on two server sockets at once), batches keep order with offload on and off, recovery from a server restart, padded batches do not shrink the router's buffers; `scripts/e2e.sh` (ping, full MTU, iperf3, wizard files, random probes get no answer); `bench/run.sh` (`mamba`) |
 | Cobra (Noise IK over TCP, parallel lanes, data in message 1), `cobra_listen` / `cobra` block, invite `cobra_addr`, wizards | `snakey/cobra`, `cmd/snakey` | unit tests: both directions on all lanes, flow hash symmetric and spread, first packet in the handshake, frames reject any flipped bit and other lanes' keys, silence to strangers and junk, broken lanes rejoin with a new generation, join tokens single use, server restart noticed, goodbye, a second handshake replaces the session, lane limit; `scripts/e2e.sh`; `bench/run.sh` (`cobra`, `cobra_bbr`, `STREAMS`) |
 | Krait (ICE checks, sealed offer and answer, Mamba on the path), `krait` block on both sides, invite `krait_meet`/`krait_room`/`krait_stun`, wizards, `snakey meet` (with `-stun`) | `snakey/krait`, `snakey/krait/meet`, `cmd/snakey` | unit tests: STUN against the RFC 5769 samples and by fuzzing, replayed and foreign offers ignored, server and meeting point restarts, only the owner of a room can wait in it; the meeting point's tests also run against the Workers version in Cloudflare's runtime (`worker/test.sh`); `scripts/krait-e2e.sh`: two NAT routers |
-| Passthrough, opt-in (`passthrough`): header-only encryption of TLS-after-handshake and QUIC short-header packets, Mamba and Cobra | `snakey/passthru`, `snakey/mamba`, `snakey/cobra` | unit tests: TLS state per connection (ClientHello never passes, earlier sequence numbers never pass, SYN resets, wrap), QUIC long headers / other ports / fragments / IPv6 extension headers stay whole; header and split authenticated; both protocols end to end with packets counted on the wire |
+| Passthrough, opt-in (`passthrough`): header-only encryption of TLS-after-handshake and QUIC short-header packets, on Mamba, Krait and Cobra | `snakey/passthru`, `snakey/mamba`, `snakey/cobra` | unit tests: TLS state per connection (ClientHello never passes, earlier sequence numbers never pass, SYN resets, wrap), QUIC long headers / other ports / fragments / IPv6 extension headers stay whole; header and split authenticated; both protocols end to end with packets counted on the wire |
 | Passes: short-lived access issued by an allowed device (`may_issue`, `pass_port`, `snakey pass issue|client`) | `snakey/pass`, `cmd/snakey` | unit tests (address pool, use window, lease, renew, cancel, keys of fixed devices, HTTP service); `scripts/pass-e2e.sh`: three namespaces, refused without `may_issue`, guest connects on each transport with a token, the guest reconnects with the same token inside the grace time, the token is dead once the guest is gone for longer, cancel cuts it off, another key with the same token is refused |
+| Chains of servers (`next`, `snakey next`), fast hop (`fast_hop`), `snakey path` | `snakey/hop`, `snakey/pass`, `cmd/snakey` | unit tests: address translation, limits, rules; `scripts/hop-e2e.sh`: three servers, no leak while the next one is down; `scripts/fasthop-e2e.sh`: the direct session, and back to the chain without it |
 | Pairing by icons: the server shows 5 random icons out of 64, each in one of 5 colours (320^5, 41.6 bits), the person enters them on the device, SPAKE2 (RFC 9382, P-256) proves them over a hash-committed X25519 link and is tied to it, one guess per wait; then the device's keys and the invite cross over ChaCha20-Poly1305; with an older version on one side (told by the top bit of the X25519 keys, and by a first `colours` message each way where both set it) both show 7 icons from the link's key to compare (ZRTP/Matrix style), at the server only once the person chooses it; nearby list by mDNS (`_snakey-pair._tcp`, legacy unicast answers), QR line `snakey-pair:`; a second kind (`pair.Control`, `_snake-control._tcp`) that pairs a device to manage a computer and never meets the first; `snakey device pair`, `setup client` (Enter) | `snakey/pair`, `cmd/snakey/pair.go` | unit tests: the RFC's P-256 vectors, right and wrong icons, one guess per wait, proofs passed on by a relay or made by a false server are refused, old and new versions; same icons both sides, fresh icons each time, a relay in the middle gets different icons, a key that breaks its commitment is refused, a replayed or changed message is refused, the bit layout; mDNS answers (legacy id/question/TTL, QU, other services ignored) and a live announce/browse; CLI tests pair a wizard device end to end and refuse wrong icons or a no |
-
-Not built: the HTTP/2 reach path (§4.3), racing and re-probing (§4.5), stream
-mode (§5), 0-RTT on Viper (off by design, §6.6; Mamba has its own zero-RTT
-first packet, §4.6).
-
-The package layout differs a little from the proposal in §10: `transport` holds
-the fast path and the fallback dialer, `tunnel` holds what both transports
-share (session, device, router) rather than the CONNECT-IP wiring, and `tun` is
-added for the operating system's interface.
 
 Speed against WireGuard and OpenVPN on emulated links (delay, loss, speed
 cap) is in [docs/BENCHMARK.md](docs/BENCHMARK.md), with how to repeat it.

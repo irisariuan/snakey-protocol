@@ -5,7 +5,8 @@ keeps what makes Mamba fast (one handshake round trip, data in the first
 message, one thin encryption layer) and works around the main weakness of a
 tunnel over TCP, head-of-line blocking, with several TCP connections at once.
 
-Config name `cobra`. Code: `snakey/cobra`.
+Config name `cobra`. Code: `snakey/cobra`. To set it up, see
+[USAGE.md](USAGE.md).
 
 ## Compared with Boa, the other TCP protocol
 
@@ -127,9 +128,8 @@ packet, x86): full 772 ns; 52 header bytes sealed with the rest as
 additional data 601 ns; 52 header bytes only (what passthrough does)
 186 ns.
 
-## Not done
+## Limits
 
-- Passes (`snakey pass`) do not carry Cobra yet.
-- Not run on a router, macOS, Windows, iOS or Android.
+- The automatic tests of Cobra run on Linux only.
 - No end-to-end measurement of passthrough (iperf3's payload is not TLS).
 - No security review.

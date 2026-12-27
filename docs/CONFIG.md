@@ -102,7 +102,7 @@ your public address. The CDN sees the path and how much traffic there is. It
 cannot read the tunnel, which has a TLS session of its own inside.
 
 **Boa has not been tested through Cloudflare itself yet**, only on a direct
-connection and through simulated ones.
+connection and through a local stand-in for a CDN.
 
 ### Devices
 
@@ -226,7 +226,10 @@ Without the wizard there is no `endpoints.json`, and `snakey device invite`,
 ```
 
 Leave out what the server does not offer. `"pin_outer": true` belongs to a server
-with `ws_tls`. `order` becomes the `transports` of the devices.
+with `ws_tls`. `order` becomes the `transports` of a device whose key is made
+on the server. `snakey setup client` asks the person instead.
 
 On a device without an invite, `snakey setup client` asks for the server's
-details one by one when you type `manual` instead of the invite.
+details one by one when you type `manual` instead of the invite. It knows only
+Viper and Boa then. For Mamba, Cobra or Krait, use an invite or write
+`client.json` yourself.

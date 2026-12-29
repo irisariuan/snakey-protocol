@@ -38,6 +38,7 @@
 // into the other kind. A Sync pairing ("SNKS", "snake-sync-v1") only lets a
 // device leave and fetch what a person's devices share, and a SyncKey pairing
 // ("SNKK", "snake-sync-key-v1") hands it the key to that from another device.
+// In these two the icons are always entered, never compared.
 package pair
 
 import (
@@ -93,6 +94,9 @@ type Kind struct {
 	magic   [5]byte
 	label   string
 	service string // its DNS-SD service type
+	// enterOnly: icons are always entered, never compared. There is no older
+	// version that could not, so who says so is someone in the middle.
+	enterOnly bool
 }
 
 var (
@@ -103,18 +107,22 @@ var (
 	Control = &Kind{magic: [5]byte{'S', 'N', 'K', 'C', 1}, label: "snake-control-v1", service: "_snake-control._tcp.local."}
 	// Sync pairs a device with a computer or router that keeps what a
 	// person's devices share. It gives no right to manage it.
-	Sync = &Kind{magic: [5]byte{'S', 'N', 'K', 'S', 1}, label: "snake-sync-v1", service: "_snake-sync._tcp.local."}
+	Sync = &Kind{magic: [5]byte{'S', 'N', 'K', 'S', 1}, label: "snake-sync-v1", service: "_snake-sync._tcp.local.", enterOnly: true}
 	// SyncKey pairs two devices that share: the one with the key to it hands
 	// it to the other. The link may lead through the computer or router that
-	// keeps what they share: it learns nothing, and cannot take the place of
-	// one of them, as it does not see the icons.
-	SyncKey = &Kind{magic: [5]byte{'S', 'N', 'K', 'K', 1}, label: "snake-sync-key-v1", service: "_snake-sync-key._tcp.local."}
+	// keeps what they share: it sees that they pair, but cannot read what they
+	// send, nor take the place of one of them, as it does not see the icons.
+	SyncKey = &Kind{magic: [5]byte{'S', 'N', 'K', 'K', 1}, label: "snake-sync-key-v1", service: "_snake-sync-key._tcp.local.", enterOnly: true}
 
 	kinds = []*Kind{Tunnel, Control, Sync, SyncKey}
 )
 
 // ErrKind is returned when the other side pairs for something else.
 var ErrKind = errors.New("pair: the other side is pairing for something else")
+
+// ErrEnterOnly is returned when a side wants to compare icons in a pairing
+// where they are always entered.
+var ErrEnterOnly = errors.New("pair: in this pairing the icons are entered, not compared")
 
 // ErrMismatch is returned when the device's key does not match what it
 // committed to: someone changed the messages on the way.
@@ -190,7 +198,8 @@ func (k *Kind) DialEnter(conn net.Conn) (*Session, error) {
 // Connect connects to a server with dial and runs the key agreement until
 // ctx ends. enter says that the person can enter the server's icons; when
 // the server is too old for that it connects a second time, to compare.
-// The caller sets deadlines on the session if it wants them.
+// The caller sets deadlines on the session if it wants them. Where icons are
+// always entered it connects once (ErrOlderServer: the link was cut).
 func (k *Kind) Connect(ctx context.Context, dial func() (net.Conn, error), enter bool) (*Session, error) {
 	conn, err := dial()
 	if err != nil {
@@ -208,7 +217,7 @@ func (k *Kind) Connect(ctx context.Context, dial func() (net.Conn, error), enter
 	}
 	if err != nil {
 		conn.Close()
-		if errors.Is(err, ErrOlderServer) {
+		if errors.Is(err, ErrOlderServer) && !k.enterOnly {
 			return k.Connect(ctx, dial, false)
 		}
 		return nil, err
@@ -228,6 +237,9 @@ func publicKey(priv *ecdh.PrivateKey, enter bool) []byte {
 }
 
 func (k *Kind) dial(conn net.Conn, enter bool) (*Session, error) {
+	if k.enterOnly && !enter {
+		return nil, ErrEnterOnly
+	}
 	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, err
@@ -273,6 +285,9 @@ func (k *Kind) AcceptEnter(conn net.Conn) (*Session, error) {
 // on the device can work out the icons to compare, before it has shown its
 // own key: one that leaves there has had a guess at them.
 func (k *Kind) accept(conn net.Conn, enter bool, showing func()) (*Session, error) {
+	if k.enterOnly && !enter {
+		return nil, ErrEnterOnly
+	}
 	buf := make([]byte, len(k.magic)+32)
 	if _, err := io.ReadFull(conn, buf); err != nil {
 		return nil, fmt.Errorf("pair: no hello from the device: %w", err)
@@ -336,6 +351,9 @@ func (k *Kind) finish(conn net.Conn, priv *ecdh.PrivateKey, peer, commit, server
 		Entering: serverPub[31]&enterBit != 0 && devicePub[31]&enterBit != 0,
 		conn:     conn,
 		th:       sum,
+	}
+	if k.enterOnly && !s.Entering {
+		return nil, ErrEnterOnly
 	}
 	toServer, toDevice := okm[6:38], okm[38:70]
 	if server {

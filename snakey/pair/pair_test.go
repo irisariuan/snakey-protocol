@@ -160,10 +160,18 @@ func TestKinds(t *testing.T) {
 		done := make(chan end, 1)
 		go func() {
 			defer b.Close() // net.Pipe: a waiting other side must not hang
-			ss, err := server.Accept(b)
+			accept := server.Accept
+			if server.enterOnly {
+				accept = server.AcceptEnter
+			}
+			ss, err := accept(b)
 			done <- end{ss, err}
 		}()
-		ds, err := device.Dial(a)
+		dial := device.Dial
+		if device.enterOnly {
+			dial = device.DialEnter
+		}
+		ds, err := dial(a)
 		a.Close()
 		return end{ds, err}, <-done
 	}

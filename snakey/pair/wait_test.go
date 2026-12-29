@@ -666,3 +666,73 @@ func TestConnLimits(t *testing.T) {
 		t.Error("per IPv6 network")
 	}
 }
+
+// Where icons are always entered, nobody in the middle can make the two sides
+// compare them instead.
+func TestEnterOnly(t *testing.T) {
+	meet := func(device, server func(net.Conn) (*Session, error)) (d, s error) {
+		a, b := net.Pipe()
+		done := make(chan error, 1)
+		go func() {
+			defer b.Close()
+			_, err := server(b)
+			done <- err
+		}()
+		_, d = device(a)
+		a.Close()
+		return d, <-done
+	}
+	// The other side speaks the same kind, but says that it can only compare.
+	plain := *Sync
+	plain.enterOnly = false
+	if d, _ := meet(Sync.DialEnter, plain.Accept); !errors.Is(d, ErrEnterOnly) {
+		t.Error(d)
+	}
+	if _, s := meet(plain.Dial, Sync.AcceptEnter); !errors.Is(s, ErrEnterOnly) {
+		t.Error(s)
+	}
+	if d, s := meet(Sync.Dial, Sync.Accept); !errors.Is(d, ErrEnterOnly) || !errors.Is(s, ErrEnterOnly) {
+		t.Error(d, s)
+	}
+
+	// Cut where the entering begins: no second connection.
+	dials := 0
+	_, err := Sync.Connect(t.Context(), func() (net.Conn, error) {
+		dials++
+		a, b := net.Pipe()
+		go func() {
+			plain.accept(b, true, nil)
+			b.Close()
+		}()
+		return a, nil
+	}, true)
+	if err == nil || dials != 1 {
+		t.Errorf("%d connections, %v", dials, err)
+	}
+
+	wait := func(o WaitOptions) (*Waiter, string) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Sync.Wait(t.Context(), ln, o), ln.Addr().String()
+	}
+	if w, _ := wait(WaitOptions{}); !errors.Is(result(t, w).Err, ErrEnterOnly) {
+		t.Error("it waits without icons to enter")
+	}
+	w, addr := wait(WaitOptions{Code: NewCode()})
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := plain.Dial(conn); err != nil {
+		t.Fatal(err)
+	}
+	io.ReadFull(conn, make([]byte, 1)) // until it hangs up
+	if w.Older() != nil || w.Again() || w.TurnedAway() {
+		t.Error("it takes a device that compares")
+	}
+	stillWaits(t, w)
+}

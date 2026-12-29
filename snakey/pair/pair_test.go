@@ -146,7 +146,7 @@ func TestEveryIconHasAPicture(t *testing.T) {
 }
 
 // The wire and the key labels of a tunnel pairing are what the devices
-// and servers out there use; a control pairing shares none of them.
+// and servers out there use; the other kinds share none of them.
 func TestKinds(t *testing.T) {
 	if Tunnel.magic != [5]byte{'S', 'N', 'K', 'P', 1} || Tunnel.label != "snakey-pair-v1" || Tunnel.service != "_snakey-pair._tcp.local." {
 		t.Errorf("the tunnel kind changed: %+v", Tunnel)
@@ -160,19 +160,35 @@ func TestKinds(t *testing.T) {
 		done := make(chan end, 1)
 		go func() {
 			defer b.Close() // net.Pipe: a waiting other side must not hang
-			ss, err := server.Accept(b)
+			accept := server.Accept
+			if server.enterOnly {
+				accept = server.AcceptEnter
+			}
+			ss, err := accept(b)
 			done <- end{ss, err}
 		}()
-		ds, err := device.Dial(a)
+		dial := device.Dial
+		if device.enterOnly {
+			dial = device.DialEnter
+		}
+		ds, err := dial(a)
 		a.Close()
 		return end{ds, err}, <-done
 	}
-	if d, s := meet(Control, Control); d.err != nil || s.err != nil || d.s.Icons != s.s.Icons {
-		t.Errorf("control: %v, %v", d.err, s.err)
-	}
-	for _, k := range [][2]*Kind{{Tunnel, Control}, {Control, Tunnel}} {
-		if d, s := meet(k[0], k[1]); !errors.Is(d.err, ErrKind) || !errors.Is(s.err, ErrKind) {
-			t.Errorf("%s with %s: %v, %v", k[0].label, k[1].label, d.err, s.err)
+	for i, k := range kinds {
+		if len(strings.Split(k.service, ".")[0]) > 16 { // RFC 6763: 15 and the _
+			t.Errorf("the name %s is too long", k.service)
+		}
+		for j, o := range kinds {
+			d, s := meet(k, o)
+			switch {
+			case i == j && (d.err != nil || s.err != nil || d.s.Icons != s.s.Icons):
+				t.Errorf("%s: %v, %v", k.label, d.err, s.err)
+			case i != j && (!errors.Is(d.err, ErrKind) || !errors.Is(s.err, ErrKind)):
+				t.Errorf("%s with %s: %v, %v", k.label, o.label, d.err, s.err)
+			case i != j && (k.label == o.label || k.service == o.service):
+				t.Errorf("%+v and %+v share a name", k, o)
+			}
 		}
 	}
 }

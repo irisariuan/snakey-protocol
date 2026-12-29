@@ -63,7 +63,8 @@ type Result struct {
 type WaitOptions struct {
 	// Code is the icons the server shows for the person to enter on the
 	// device. nil: the person at the server cannot see such icons, so
-	// every device compares them, as with an older server.
+	// every device compares them, as with an older server. Sync and SyncKey
+	// need it (ErrEnterOnly).
 	Code *Code
 	// Allow says which addresses devices may connect from (nil: any).
 	Allow func(netip.Addr) bool
@@ -102,6 +103,10 @@ func (k *Kind) Wait(ctx context.Context, ln net.Listener, o WaitOptions) *Waiter
 	w := &Waiter{kind: k, o: o, ln: ln, done: make(chan Result, 1), conns: map[net.Conn]netip.Addr{}, plain: map[netip.Addr]bool{}}
 	w.ctx, w.cancel = context.WithCancel(ctx)
 	context.AfterFunc(w.ctx, func() { w.end(Result{Err: context.Cause(w.ctx)}, nil) })
+	if k.enterOnly && o.Code == nil {
+		w.end(Result{Err: ErrEnterOnly}, nil)
+		return w
+	}
 	go w.accept()
 	return w
 }
@@ -283,7 +288,7 @@ func (w *Waiter) serve(conn net.Conn, ip netip.Addr) {
 	w.mu.Unlock()
 	conn.SetDeadline(time.Now().Add(coloursTime))
 	if err := s.colours(false); err != nil {
-		if errors.Is(err, ErrOlderDevice) {
+		if errors.Is(err, ErrOlderDevice) && !w.kind.enterOnly {
 			w.mu.Lock()
 			if w.hadOlder || w.hidden > 0 {
 				w.turned, w.again = true, false // too late to compare in this wait

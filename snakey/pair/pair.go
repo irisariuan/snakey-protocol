@@ -35,7 +35,9 @@
 // That is a Tunnel pairing. A Control pairing, which lets a device manage
 // a computer instead, is the same with "SNKC" for "SNKP" and
 // "snake-control-v1" for "snakey-pair-v1", so neither side can be led
-// into the other kind.
+// into the other kind. A Sync pairing ("SNKS", "snake-sync-v1") only lets a
+// device leave and fetch what a person's devices share, and a SyncKey pairing
+// ("SNKK", "snake-sync-key-v1") hands it the key to that from another device.
 package pair
 
 import (
@@ -99,6 +101,16 @@ var (
 	Tunnel = &Kind{magic: [5]byte{'S', 'N', 'K', 'P', 1}, label: "snakey-pair-v1", service: ServiceType}
 	// Control pairs a device with a computer that it may manage.
 	Control = &Kind{magic: [5]byte{'S', 'N', 'K', 'C', 1}, label: "snake-control-v1", service: "_snake-control._tcp.local."}
+	// Sync pairs a device with a computer or router that keeps what a
+	// person's devices share. It gives no right to manage it.
+	Sync = &Kind{magic: [5]byte{'S', 'N', 'K', 'S', 1}, label: "snake-sync-v1", service: "_snake-sync._tcp.local."}
+	// SyncKey pairs two devices that share: the one with the key to it hands
+	// it to the other. The link may lead through the computer or router that
+	// keeps what they share: it learns nothing, and cannot take the place of
+	// one of them, as it does not see the icons.
+	SyncKey = &Kind{magic: [5]byte{'S', 'N', 'K', 'K', 1}, label: "snake-sync-key-v1", service: "_snake-sync-key._tcp.local."}
+
+	kinds = []*Kind{Tunnel, Control, Sync, SyncKey}
 )
 
 // ErrKind is returned when the other side pairs for something else.
@@ -150,7 +162,7 @@ func (k *Kind) checkMagic(b []byte, wrong string) error {
 	if bytes.Equal(b, k.magic[:]) {
 		return nil
 	}
-	for _, o := range []*Kind{Tunnel, Control} {
+	for _, o := range kinds {
 		if bytes.Equal(b, o.magic[:]) {
 			return ErrKind
 		}

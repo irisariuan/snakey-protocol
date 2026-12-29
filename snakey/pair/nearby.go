@@ -15,7 +15,7 @@ import (
 
 // Nearby discovery uses Multicast DNS service discovery (RFC 6762/6763), so
 // Apple's Bonjour browser finds servers too. The service type is
-// _snakey-pair._tcp (_snake-control._tcp for the Control kind); it is only announced while a server waits for a
+// _snakey-pair._tcp (another for each other Kind); it is only announced while a server waits for a
 // device.
 //
 // Browse sends one-shot queries from a random port (RFC 6762 section

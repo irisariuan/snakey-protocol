@@ -98,8 +98,8 @@ counter (4) | ChaCha20-Poly1305( IP packet [+ padding] ) | tag (16)
 - Keys are renewed every 120 s (WireGuard's Rekey-After-Time). The server
   keeps sending on the old keys until the client proves it has the new ones,
   so a lost message 2 does not cut the tunnel.
-- Either side sends an empty packet (20 bytes) after 10 s of silence. A
-  server also answers any packet with an empty one when it has sent nothing
+- A client sends an empty packet (20 bytes) after 25 s of silence, over
+  Krait after 10 s. A server answers any packet with an empty one when it has sent nothing
   for 1 s, so a device that only uploads still hears from it.
 - A client that has sent for 3 s without hearing anything back runs a new
   handshake on the same socket: the server restarted or lost the session (a

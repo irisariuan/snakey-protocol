@@ -321,8 +321,16 @@ func (c *core) send(b []byte) error {
 
 // keepalives sends an empty frame on each lane that has been quiet for
 // KeepaliveAfter and closes lanes that have heard nothing for
-// LaneDeadAfter.
+// LaneDeadAfter. Once one lane is due, those quiet for half that long send
+// theirs too: a phone's radio then wakes once for all of them.
 func (c *core) keepalives(now time.Time) {
+	quiet := KeepaliveAfter
+	for i := range c.lanes {
+		if l := c.lanes[i].Load(); l != nil && l.up.Load() && now.Sub(time.Unix(0, l.lastSend.Load())) > KeepaliveAfter {
+			quiet = KeepaliveAfter / 2
+			break
+		}
+	}
 	for i := range c.lanes {
 		l := c.lanes[i].Load()
 		if l == nil || !l.up.Load() {
@@ -332,7 +340,7 @@ func (c *core) keepalives(now time.Time) {
 			l.close()
 			continue
 		}
-		if now.Sub(time.Unix(0, l.lastSend.Load())) > KeepaliveAfter {
+		if now.Sub(time.Unix(0, l.lastSend.Load())) > quiet {
 			bp := bufs.Get().(*[]byte)
 			*bp = (*bp)[:0]
 			l.enqueue(bp)

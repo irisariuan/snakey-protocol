@@ -23,15 +23,21 @@ import (
 
 // Timers. They follow WireGuard's where WireGuard has one
 // (wireguard.com/papers/wireguard.pdf §6.1: Rekey-After-Time 120 s,
-// Keepalive-Timeout 10 s, Rekey-Timeout 5 s).
+// Rekey-Timeout 5 s; wg(8): a client behind a NAT "might benefit from
+// having a persistent keepalive interval of 25 seconds").
 const (
 	// RekeyAfter is how old a session's keys get before the client runs
 	// a new handshake.
 	RekeyAfter = 120 * time.Second
-	// KeepaliveAfter is how long a side stays silent before it sends an
-	// empty packet, so NAT mappings stay open and the peer can tell the
-	// tunnel is alive.
-	KeepaliveAfter = 10 * time.Second
+	// KeepaliveAfter is how long a client stays silent before it sends an
+	// empty packet, so NAT mappings stay open and the server can tell the
+	// client is there. The server answers it. Each one wakes a phone's
+	// radio, so they are as rare as DeadAfter and the server's IdleAfter
+	// allow: one that is lost must still be noticed in time.
+	KeepaliveAfter = 25 * time.Second
+	// holeKeepaliveAfter is the same on a path a new handshake cannot
+	// bring back (Path.GiveUp): a hole in a NAT that must not close.
+	holeKeepaliveAfter = 10 * time.Second
 	// DeadAfter is how long a client waits without hearing from the
 	// server before it gives the session up.
 	DeadAfter = 35 * time.Second
@@ -61,6 +67,7 @@ const (
 var (
 	rekeyAfter      = RekeyAfter
 	unansweredAfter = UnansweredAfter
+	keepaliveAfter  = KeepaliveAfter
 	freshFor        = FreshFor
 )
 
@@ -112,6 +119,9 @@ func DialPath(ctx context.Context, p Path, t Target, d *tunnel.Dialer) (tunnel.S
 	}
 	s := newClientSession(p.Conn, p.To, t, me, d)
 	s.transport, s.peer, s.giveUp = p.Transport, p.Peer, p.GiveUp
+	if p.GiveUp > 0 {
+		s.quiet = min(s.quiet, holeKeepaliveAfter)
+	}
 	if err := s.connect(ctx, d); err != nil {
 		return nil, fmt.Errorf("%s: %w", p.Transport, err)
 	}
@@ -134,6 +144,7 @@ func newClientSession(conn *net.UDPConn, to netip.AddrPort, t Target, me noise.D
 		peer:       t.Addr,
 		rekey:      rekeyAfter,
 		unanswered: unansweredAfter,
+		quiet:      keepaliveAfter,
 		under:      to.Addr(),
 		in:         make(chan *[]byte, queueLen),
 		done:       make(chan struct{}),
@@ -238,6 +249,7 @@ type clientSession struct {
 	waitSince  atomic.Int64
 	unanswered time.Duration
 	giveUp     time.Duration // see Path.GiveUp; 0 for none
+	quiet      time.Duration // see KeepaliveAfter
 
 	mu       sync.Mutex
 	pending  *noise.HandshakeState
@@ -673,7 +685,7 @@ func (s *clientSession) timers() {
 			s.fail(errors.New(s.transport + ": the way to the server is gone"))
 			return
 		}
-		if now.Sub(time.Unix(0, s.lastSend.Load())) >= KeepaliveAfter {
+		if now.Sub(time.Unix(0, s.lastSend.Load())) >= s.quiet {
 			s.send(nil)
 		}
 		cur := s.cur.Load()
